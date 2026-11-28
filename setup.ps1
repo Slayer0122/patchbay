@@ -67,7 +67,7 @@ function Get-RunningPath([string]$name) {
     return $null
 }
 
-function Get-RegistryPaths([string]$pattern) {
+function Get-RegistryPaths([string]$pattern, [string]$exeName) {
     $roots = @(
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
@@ -80,14 +80,19 @@ function Get-RegistryPaths([string]$pattern) {
             foreach ($raw in @($app.DisplayIcon, $app.InstallLocation)) {
                 if (-not $raw) { continue }
                 $p = ([string]$raw -split ",")[0].Trim().Trim('"')
-                if ($p -and (Test-Path $p)) { return $p }
+                if (-not $p -or -not (Test-Path $p)) { continue }
+                if (Test-Path $p -PathType Leaf) {
+                    if ((Split-Path $p -Leaf) -ieq $exeName) { return $p }
+                } else {
+                    return $p
+                }
             }
         }
     }
     return $null
 }
 
-function Get-ShortcutTarget([string]$pattern) {
+function Get-ShortcutTarget([string]$pattern, [string]$exeName) {
     $dirs = @(
         (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
         (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
@@ -100,7 +105,9 @@ function Get-ShortcutTarget([string]$pattern) {
         foreach ($lnk in $lnks) {
             try {
                 $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
-                if ($target -and (Test-Path $target)) { return $target }
+                if ($target -and (Test-Path $target) -and ((Split-Path $target -Leaf) -ieq $exeName)) {
+                    return $target
+                }
             } catch { }
         }
     }
@@ -125,6 +132,17 @@ function Search-Exe([string]$base, [string]$name) {
     return $null
 }
 
+function Select-Exe([string]$title) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title = $title
+        $dlg.Filter = "可执行文件 (*.exe)|*.exe"
+        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.FileName }
+    } catch { }
+    return $null
+}
+
 # ---------- 找豆包 ----------
 function Get-Doubao {
     $running = Get-RunningPath "Doubao"
@@ -143,7 +161,7 @@ function Get-Doubao {
         if (Test-Path $p) { return (Resolve-DoubaoInner $p) }
     }
 
-    $reg = Get-RegistryPaths "Doubao|豆包"
+    $reg = Get-RegistryPaths "Doubao|豆包" "Doubao.exe"
     if ($reg) {
         if (Test-Path $reg -PathType Leaf) { return (Resolve-DoubaoInner $reg) }
         if (Test-Path $reg -PathType Container) {
@@ -154,7 +172,7 @@ function Get-Doubao {
         }
     }
 
-    $lnk = Get-ShortcutTarget "Doubao|豆包"
+    $lnk = Get-ShortcutTarget "Doubao|豆包" "Doubao.exe"
     if ($lnk) { return (Resolve-DoubaoInner $lnk) }
 
     $bases = @()
@@ -184,7 +202,7 @@ function Get-WorkBuddy {
         if (Test-Path $p) { return $p }
     }
 
-    $reg = Get-RegistryPaths "WorkBuddy|Work Buddy"
+    $reg = Get-RegistryPaths "WorkBuddy|Work Buddy" "WorkBuddy.exe"
     if ($reg) {
         if (Test-Path $reg -PathType Leaf) { return $reg }
         if (Test-Path $reg -PathType Container) {
@@ -195,7 +213,7 @@ function Get-WorkBuddy {
         }
     }
 
-    $lnk = Get-ShortcutTarget "WorkBuddy|Work Buddy"
+    $lnk = Get-ShortcutTarget "WorkBuddy|Work Buddy" "WorkBuddy.exe"
     if ($lnk) { return $lnk }
 
     $bases = @()
@@ -276,8 +294,36 @@ Write-Ok ("Python {0}：{1}" -f $py.Version, $py.Exe)
 Write-Step "2/4 查找豆包 / WorkBuddy"
 $doubao = Get-Doubao
 $workbuddy = Get-WorkBuddy
-if ($doubao) { Write-Ok "豆包：$doubao" } else { Write-Warn "没找到豆包桌面端，稍后可手动填 doubao_exe" }
-if ($workbuddy) { Write-Ok "WorkBuddy：$workbuddy" } else { Write-Warn "没找到 WorkBuddy，稍后可手动填 workbuddy_exe" }
+if ($doubao) { Write-Ok "豆包：$doubao" } else { Write-Warn "没找到豆包桌面端" }
+if ($workbuddy) { Write-Ok "WorkBuddy：$workbuddy" } else { Write-Warn "没找到 WorkBuddy" }
+
+if (-not $DryRun) {
+    if (-not $doubao) {
+        Write-Warn "请手动选择豆包内层 Application\app\Doubao.exe"
+        $pick = Select-Exe "选择豆包内层 Doubao.exe"
+        if ($pick) {
+            $pick = Resolve-DoubaoInner $pick
+            if ((Split-Path $pick -Leaf) -ieq "Doubao.exe") {
+                $doubao = $pick
+                Write-Ok "豆包：$doubao"
+            } else {
+                Write-Warn "选择的不是 Doubao.exe，已忽略"
+            }
+        }
+    }
+    if (-not $workbuddy) {
+        Write-Warn "请手动选择 WorkBuddy.exe"
+        $pick = Select-Exe "选择 WorkBuddy.exe"
+        if ($pick) {
+            if ((Split-Path $pick -Leaf) -ieq "WorkBuddy.exe") {
+                $workbuddy = $pick
+                Write-Ok "WorkBuddy：$workbuddy"
+            } else {
+                Write-Warn "选择的不是 WorkBuddy.exe，已忽略"
+            }
+        }
+    }
+}
 
 Write-Step "3/4 写入 patchbay.local.json"
 $cfg = Read-Config
