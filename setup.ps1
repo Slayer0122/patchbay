@@ -1,7 +1,8 @@
 ﻿param(
     [switch]$DryRun,
     [switch]$NoBind,
-    [switch]$NoPause
+    [switch]$NoPause,
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = "Stop"
@@ -370,6 +371,31 @@ function Test-Server([string]$url) {
     }
 }
 
+function New-DesktopShortcut([string]$python) {
+    try {
+        $desktop = [Environment]::GetFolderPath("Desktop")
+        if (-not $desktop) { $desktop = Join-Path $env:USERPROFILE "Desktop" }
+        $lnk = Join-Path $desktop "Patchbay.lnk"
+        $pyw = Join-Path (Split-Path $python -Parent) "pythonw.exe"
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($lnk)
+        if (Test-Path $pyw) {
+            $sc.TargetPath = $pyw
+            $sc.Arguments = "`"$Root\app.py`""
+        } else {
+            $sc.TargetPath = Join-Path $Root "Patchbay.cmd"
+        }
+        $sc.WorkingDirectory = $Root
+        $sc.Description = "Patchbay 跳线盘"
+        $icon = Join-Path $Root ".runtime\pb.ico"
+        if (Test-Path $icon) { $sc.IconLocation = "$icon,0" }
+        $sc.Save()
+        Write-Ok "已创建桌面快捷方式：Patchbay"
+    } catch {
+        Write-Warn "桌面快捷方式创建失败：$($_.Exception.Message)"
+    }
+}
+
 # ================= 主流程 =================
 Write-Host "Patchbay 一键配置" -ForegroundColor White
 Write-Host "目录：$Root" -ForegroundColor DarkGray
@@ -532,6 +558,8 @@ if ($NoBind) {
         Write-Warn "WorkBuddy：绑定未完成，请到界面查看"
     }
 }
+
+if (-not $NoShortcut) { New-DesktopShortcut $py.Exe }
 
 Write-Host ""
 Write-Host "完成。接下来：" -ForegroundColor White

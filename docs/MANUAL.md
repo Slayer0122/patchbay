@@ -55,7 +55,8 @@ python --version
   查找顺序是运行中的进程 → 常见安装目录 → 注册表卸载项 → 开始菜单快捷方式；
 - 写入或补全 `patchbay.local.json`；
 - 安装缺失的 Python 依赖；
-- 启动 Patchbay，调用本地 API 自动绑定并拉起两个客户端。
+- 启动 Patchbay，调用本地 API 自动绑定并拉起两个客户端；
+- 在桌面创建 **Patchbay** 快捷方式，以后直接双击它启动。
 
 绑定 WorkBuddy 会重启它，运行前先保存手头内容。若脚本找不到某个客户端，
 会弹出文件选择框；取消后也可以在 `patchbay.local.json` 里手动填路径，
