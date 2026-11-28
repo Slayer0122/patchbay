@@ -41,19 +41,91 @@ function Get-Python {
         } catch { }
     }
 
+    $paths = @()
     $local = $env:LOCALAPPDATA
     if ($local) {
         foreach ($v in @("Python312", "Python311", "Python310")) {
-            $exe = Join-Path $local "Programs\Python\$v\python.exe"
-            if (-not (Test-Path $exe)) { continue }
-            try {
-                $ver = & $exe -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
-                if ($LASTEXITCODE -eq 0 -and $ver -and ([version]$ver -ge [version]"3.10")) {
-                    return @{ Exe = $exe; Version = ([string]$ver).Trim() }
-                }
-            } catch { }
+            $paths += Join-Path $local "Programs\Python\$v\python.exe"
         }
     }
+    if ($env:ProgramFiles) {
+        foreach ($v in @("Python312", "Python311", "Python310")) {
+            $paths += Join-Path $env:ProgramFiles "$v\python.exe"
+        }
+    }
+    $paths += "C:\Python312\python.exe"
+    foreach ($exe in $paths) {
+        if (-not (Test-Path $exe)) { continue }
+        try {
+            $ver = & $exe -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $ver -and ([version]$ver -ge [version]"3.10")) {
+                return @{ Exe = $exe; Version = ([string]$ver).Trim() }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+function Get-PythonInstallerUrl([string]$version) {
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    if ($arch -eq "ARM64") {
+        return "https://www.python.org/ftp/python/$version/python-$version-arm64.exe"
+    }
+    if ($arch -eq "x86") {
+        return "https://www.python.org/ftp/python/$version/python-$version.exe"
+    }
+    return "https://www.python.org/ftp/python/$version/python-$version-amd64.exe"
+}
+
+function Install-Python {
+    $version = "3.12.10"
+    Write-Warn "没有找到 Python 3.10+，准备自动安装 Python $version"
+    Write-Host "  需要联网；按用户安装，通常不需要管理员权限。" -ForegroundColor DarkGray
+
+    # 优先 winget；没有或失败就用官方安装包
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+        Write-Host "  尝试 winget 安装..." -ForegroundColor DarkGray
+        try {
+            & winget install --id Python.Python.3.12 -e --source winget --scope user --silent `
+                --accept-package-agreements --accept-source-agreements | Out-Host
+            $py = Get-Python
+            if ($py) { Write-Ok "Python 已安装：$($py.Exe)"; return $py }
+        } catch { }
+        Write-Warn "winget 没有装成功，改用官方安装包"
+    }
+
+    $url = Get-PythonInstallerUrl $version
+    $out = Join-Path $env:TEMP (Split-Path $url -Leaf)
+    Write-Host "  下载：$url" -ForegroundColor DarkGray
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -TimeoutSec 300
+    } catch {
+        Write-Err "下载失败：$($_.Exception.Message)"
+        return $null
+    }
+
+    $sig = Get-AuthenticodeSignature $out
+    if ($sig.Status -ne "Valid" -or -not $sig.SignerCertificate -or
+        $sig.SignerCertificate.Subject -notmatch "Python Software Foundation") {
+        Write-Err "安装包签名校验失败，已停止"
+        return $null
+    }
+
+    Write-Host "  正在安装（可能需要一两分钟）..." -ForegroundColor DarkGray
+    $installArgs = "/quiet InstallAllUsers=0 PrependPath=1 Include_test=0 Include_launcher=1 Include_pip=1"
+    $proc = Start-Process -FilePath $out -ArgumentList $installArgs -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+        $py = Get-Python
+        if ($py) { Write-Ok "Python 已安装：$($py.Exe)"; return $py }
+        Write-Err "Python 安装程序退出码：$($proc.ExitCode)"
+        return $null
+    }
+
+    $py = Get-Python
+    if ($py) { Write-Ok "Python 已安装：$($py.Exe)"; return $py }
+    Write-Err "安装完成但没有找到 python.exe，请重启后重试"
     return $null
 }
 
@@ -282,9 +354,12 @@ Write-Host "目录：$Root" -ForegroundColor DarkGray
 
 Write-Step "1/4 查找 Python"
 $py = Get-Python
+if (-not $py -and -not $DryRun) {
+    $py = Install-Python
+}
 if (-not $py) {
-    Write-Err "没有找到 Python 3.10+"
-    Write-Host "  请先安装 Python 3.12，安装时勾选 Add Python to PATH：" -ForegroundColor Yellow
+    Write-Err "没有找到可用的 Python 3.10+"
+    Write-Host "  请手动安装 Python 3.12，安装时勾选 Add Python to PATH：" -ForegroundColor Yellow
     Write-Host "  https://www.python.org/downloads/windows/" -ForegroundColor Yellow
     if (-not $DryRun) { Start-Process "https://www.python.org/downloads/windows/" }
     exit 1

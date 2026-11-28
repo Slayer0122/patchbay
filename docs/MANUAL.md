@@ -44,13 +44,14 @@ python --version
 
 ### 3.1 一键配置（推荐）
 
-1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**。
+1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**；没有 Python 时脚本会自动下载并安装。
 2. 安装并登录豆包桌面端、WorkBuddy。
 3. 解压后双击 `setup.cmd`。
 
 脚本会自动：
 
-- 查找豆包内层 `Application\app\Doubao.exe` 与 WorkBuddy 的 `WorkBuddy.exe`；
+- 检测不到 Python 3.10+ 时，优先用 winget，失败则下载 python.org 官方安装包（约 27MB）按用户静默安装；
+- 查找豆包内层 `Application\app\Doubao.exe` 与 WorkBuddy `WorkBuddy.exe`，
   查找顺序是运行中的进程 → 常见安装目录 → 注册表卸载项 → 开始菜单快捷方式；
 - 写入或补全 `patchbay.local.json`；
 - 安装缺失的 Python 依赖；

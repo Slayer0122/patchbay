@@ -85,12 +85,13 @@ Patchbay 连接的是本机正在运行的应用，不下载浏览器。
 
 ## 一键配置（推荐）
 
-1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**
+1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**；没装也没关系，`setup.cmd` 会自动下载安装
 2. 安装并登录豆包桌面端、WorkBuddy
 3. 解压后双击 `setup.cmd`
 
 脚本会自动完成：
 
+- 检测不到 Python 3.12 时，自动用 winget 或 python.org 官方安装包安装
 - 查找豆包内层 `Application\app\Doubao.exe` 与 WorkBuddy 的 `WorkBuddy.exe`
 - 写入 `patchbay.local.json`
 - 安装缺失的 Python 依赖
