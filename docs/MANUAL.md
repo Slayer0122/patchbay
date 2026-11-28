@@ -42,6 +42,25 @@ python --version
 
 ## 3. 安装
 
+### 3.1 一键配置（推荐）
+
+1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**。
+2. 安装并登录豆包桌面端、WorkBuddy。
+3. 解压后双击 `setup.cmd`。
+
+脚本会自动：
+
+- 查找豆包内层 `Application\app\Doubao.exe` 与 WorkBuddy 的 `WorkBuddy.exe`；
+  查找顺序是运行中的进程 → 常见安装目录 → 注册表卸载项 → 开始菜单快捷方式；
+- 写入或补全 `patchbay.local.json`；
+- 安装缺失的 Python 依赖；
+- 启动 Patchbay，调用本地 API 自动绑定并拉起两个客户端。
+
+绑定 WorkBuddy 会重启它，运行前先保存手头内容。若脚本提示找不到某个客户端，
+按提示手动填路径即可，也可以继续用下面的手动安装。
+
+### 3.2 手动安装
+
 ```powershell
 git clone <仓库地址> patchbay
 cd patchbay
@@ -51,7 +70,7 @@ python -m pip install -r requirements.txt
 依赖包含 Playwright、pywebview、pystray、Pillow 与 pythonnet。
 **不需要** `playwright install`：Patchbay 连接本机已运行的应用，不下载浏览器内核。
 
-### 3.1 生成本机配置
+### 3.3 生成本机配置
 
 ```powershell
 copy config.example.json patchbay.local.json
@@ -70,7 +89,7 @@ notepad patchbay.local.json
 找不到路径时先不填也可以：`patchbay/config.py` 会按常见安装位置自动探测。
 探测不到时，界面会明确提示「请设置 PB_DOUBAO_EXE / workbuddy_exe」。
 
-### 3.2 两个 exe 的注意点
+### 3.4 两个 exe 的注意点
 
 - **豆包**：必须指向内层 `Application\app\Doubao.exe`。
   外层 Launcher 会把 `--remote-debugging-port` 参数吃掉，导致端口起不来。

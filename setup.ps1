@@ -1,0 +1,402 @@
+﻿param(
+    [switch]$DryRun,
+    [switch]$NoBind,
+    [switch]$NoPause
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $Root
+
+function Write-Step([string]$text) {
+    Write-Host ""
+    Write-Host "== $text ==" -ForegroundColor Cyan
+}
+
+function Write-Ok([string]$text) { Write-Host "  [OK] $text" -ForegroundColor Green }
+function Write-Warn([string]$text) { Write-Host "  [!] $text" -ForegroundColor Yellow }
+function Write-Err([string]$text) { Write-Host "  [X] $text" -ForegroundColor Red }
+
+# ---------- 找 Python ----------
+function Get-Python {
+    $probes = @(
+        @{ Exe = "py"; Args = @("-3.12") },
+        @{ Exe = "py"; Args = @("-3") },
+        @{ Exe = "python"; Args = @() },
+        @{ Exe = "python3"; Args = @() }
+    )
+    foreach ($p in $probes) {
+        $cmd = Get-Command $p.Exe -ErrorAction SilentlyContinue
+        if (-not $cmd) { continue }
+        if ($cmd.Source -and $cmd.Source -match "\\WindowsApps\\") { continue }
+        try {
+            $all = @($p.Args) + @("-c", "import sys; print(sys.executable); print('%d.%d' % sys.version_info[:2])")
+            $out = & $cmd.Source @all 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $out -or $out.Count -lt 2) { continue }
+            $exe = ([string]$out[0]).Trim()
+            $ver = ([string]$out[1]).Trim()
+            if ((Test-Path $exe) -and ([version]$ver -ge [version]"3.10")) {
+                return @{ Exe = $exe; Version = $ver }
+            }
+        } catch { }
+    }
+
+    $local = $env:LOCALAPPDATA
+    if ($local) {
+        foreach ($v in @("Python312", "Python311", "Python310")) {
+            $exe = Join-Path $local "Programs\Python\$v\python.exe"
+            if (-not (Test-Path $exe)) { continue }
+            try {
+                $ver = & $exe -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $ver -and ([version]$ver -ge [version]"3.10")) {
+                    return @{ Exe = $exe; Version = ([string]$ver).Trim() }
+                }
+            } catch { }
+        }
+    }
+    return $null
+}
+
+# ---------- 通用查找 ----------
+function Get-RunningPath([string]$name) {
+    try {
+        $p = Get-Process -Name $name -ErrorAction SilentlyContinue |
+             Where-Object { $_.Path } | Select-Object -First 1
+        if ($p -and $p.Path -and (Test-Path $p.Path)) { return $p.Path }
+    } catch { }
+    return $null
+}
+
+function Get-RegistryPaths([string]$pattern) {
+    $roots = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    foreach ($root in $roots) {
+        $apps = Get-ItemProperty -Path $root -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -and ($_.DisplayName -match $pattern) }
+        foreach ($app in $apps) {
+            foreach ($raw in @($app.DisplayIcon, $app.InstallLocation)) {
+                if (-not $raw) { continue }
+                $p = ([string]$raw -split ",")[0].Trim().Trim('"')
+                if ($p -and (Test-Path $p)) { return $p }
+            }
+        }
+    }
+    return $null
+}
+
+function Get-ShortcutTarget([string]$pattern) {
+    $dirs = @(
+        (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"),
+        (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs")
+    )
+    try { $wsh = New-Object -ComObject WScript.Shell } catch { return $null }
+    foreach ($dir in $dirs) {
+        if (-not (Test-Path $dir)) { continue }
+        $lnks = Get-ChildItem -Path $dir -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.BaseName -match $pattern }
+        foreach ($lnk in $lnks) {
+            try {
+                $target = $wsh.CreateShortcut($lnk.FullName).TargetPath
+                if ($target -and (Test-Path $target)) { return $target }
+            } catch { }
+        }
+    }
+    return $null
+}
+
+# 豆包必须用内层 Application\app\Doubao.exe，外层 Launcher 会吃掉调试参数
+function Resolve-DoubaoInner([string]$path) {
+    if (-not $path) { return $null }
+    if ($path -match '\\Application\\Doubao\.exe$') {
+        $inner = Join-Path (Split-Path $path -Parent) "app\Doubao.exe"
+        if (Test-Path $inner) { return $inner }
+    }
+    return $path
+}
+
+function Search-Exe([string]$base, [string]$name) {
+    if (-not $base -or -not (Test-Path $base)) { return $null }
+    $hit = Get-ChildItem -Path $base -Filter $name -Recurse -Depth 3 -ErrorAction SilentlyContinue |
+           Select-Object -First 1
+    if ($hit) { return $hit.FullName }
+    return $null
+}
+
+# ---------- 找豆包 ----------
+function Get-Doubao {
+    $running = Get-RunningPath "Doubao"
+    if ($running) { return (Resolve-DoubaoInner $running) }
+
+    $cands = @()
+    if ($env:LOCALAPPDATA) {
+        $cands += Join-Path $env:LOCALAPPDATA "Doubao\Application\app\Doubao.exe"
+        $cands += Join-Path $env:LOCALAPPDATA "Doubao\Application\Doubao.exe"
+        $cands += Join-Path $env:LOCALAPPDATA "Programs\Doubao\Doubao.exe"
+    }
+    if ($env:ProgramFiles) { $cands += Join-Path $env:ProgramFiles "Doubao\Doubao.exe" }
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) { $cands += Join-Path $pf86 "Doubao\Doubao.exe" }
+    foreach ($p in $cands) {
+        if (Test-Path $p) { return (Resolve-DoubaoInner $p) }
+    }
+
+    $reg = Get-RegistryPaths "Doubao|豆包"
+    if ($reg) {
+        if (Test-Path $reg -PathType Leaf) { return (Resolve-DoubaoInner $reg) }
+        if (Test-Path $reg -PathType Container) {
+            foreach ($rel in @("Doubao.exe", "Application\app\Doubao.exe", "Application\Doubao.exe", "app\Doubao.exe")) {
+                $q = Join-Path $reg $rel
+                if (Test-Path $q) { return (Resolve-DoubaoInner $q) }
+            }
+        }
+    }
+
+    $lnk = Get-ShortcutTarget "Doubao|豆包"
+    if ($lnk) { return (Resolve-DoubaoInner $lnk) }
+
+    $bases = @()
+    if ($env:LOCALAPPDATA) { $bases += Join-Path $env:LOCALAPPDATA "Doubao" }
+    if ($env:ProgramFiles) { $bases += Join-Path $env:ProgramFiles "Doubao" }
+    foreach ($b in $bases) {
+        $hit = Search-Exe $b "Doubao.exe"
+        if ($hit) { return (Resolve-DoubaoInner $hit) }
+    }
+    return $null
+}
+
+# ---------- 找 WorkBuddy ----------
+function Get-WorkBuddy {
+    $running = Get-RunningPath "WorkBuddy"
+    if ($running) { return $running }
+
+    $cands = @()
+    if ($env:LOCALAPPDATA) {
+        $cands += Join-Path $env:LOCALAPPDATA "Programs\WorkBuddy\WorkBuddy.exe"
+        $cands += Join-Path $env:LOCALAPPDATA "WorkBuddy\WorkBuddy.exe"
+    }
+    if ($env:ProgramFiles) { $cands += Join-Path $env:ProgramFiles "WorkBuddy\WorkBuddy.exe" }
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) { $cands += Join-Path $pf86 "WorkBuddy\WorkBuddy.exe" }
+    foreach ($p in $cands) {
+        if (Test-Path $p) { return $p }
+    }
+
+    $reg = Get-RegistryPaths "WorkBuddy|Work Buddy"
+    if ($reg) {
+        if (Test-Path $reg -PathType Leaf) { return $reg }
+        if (Test-Path $reg -PathType Container) {
+            foreach ($rel in @("WorkBuddy.exe", "WorkBuddy\WorkBuddy.exe")) {
+                $q = Join-Path $reg $rel
+                if (Test-Path $q) { return $q }
+            }
+        }
+    }
+
+    $lnk = Get-ShortcutTarget "WorkBuddy|Work Buddy"
+    if ($lnk) { return $lnk }
+
+    $bases = @()
+    if ($env:LOCALAPPDATA) {
+        $bases += Join-Path $env:LOCALAPPDATA "Programs"
+        $bases += Join-Path $env:LOCALAPPDATA "WorkBuddy"
+    }
+    foreach ($b in $bases) {
+        $hit = Search-Exe $b "WorkBuddy.exe"
+        if ($hit) { return $hit }
+    }
+    return $null
+}
+
+# ---------- 配置 ----------
+function Read-Config {
+    $path = Join-Path $Root "patchbay.local.json"
+    $cfg = @{}
+    if (-not (Test-Path $path)) { return $cfg }
+    try {
+        $obj = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($prop in $obj.PSObject.Properties) { $cfg[$prop.Name] = $prop.Value }
+    } catch {
+        Copy-Item $path "$path.bak" -Force -ErrorAction SilentlyContinue
+        Write-Warn "现有 patchbay.local.json 解析失败，已备份为 .bak，稍后重建"
+    }
+    return $cfg
+}
+
+function Save-Config($cfg) {
+    if ($cfg.Count -eq 0) { return }
+    $path = Join-Path $Root "patchbay.local.json"
+    $json = $cfg | ConvertTo-Json -Depth 5
+    [IO.File]::WriteAllText($path, $json + "`r`n", (New-Object Text.UTF8Encoding($false)))
+}
+
+# ---------- 依赖 ----------
+function Test-Dependencies([string]$python) {
+    & $python -c "import playwright, webview, pystray, PIL, clr" 2>$null
+    return $LASTEXITCODE -eq 0
+}
+
+function Install-Dependencies([string]$python) {
+    & $python -m pip --version 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warn "pip 不可用，尝试 ensurepip..."
+        & $python -m ensurepip --upgrade
+    }
+    $req = Join-Path $Root "requirements.txt"
+    & $python -m pip install --disable-pip-version-check -r $req
+    if ($LASTEXITCODE -ne 0) { throw "依赖安装失败" }
+}
+
+function Test-Server([string]$url) {
+    try {
+        Invoke-WebRequest -Uri "$url/" -UseBasicParsing -TimeoutSec 2 | Out-Null
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# ================= 主流程 =================
+Write-Host "Patchbay 一键配置" -ForegroundColor White
+Write-Host "目录：$Root" -ForegroundColor DarkGray
+
+Write-Step "1/4 查找 Python"
+$py = Get-Python
+if (-not $py) {
+    Write-Err "没有找到 Python 3.10+"
+    Write-Host "  请先安装 Python 3.12，安装时勾选 Add Python to PATH：" -ForegroundColor Yellow
+    Write-Host "  https://www.python.org/downloads/windows/" -ForegroundColor Yellow
+    if (-not $DryRun) { Start-Process "https://www.python.org/downloads/windows/" }
+    exit 1
+}
+Write-Ok ("Python {0}：{1}" -f $py.Version, $py.Exe)
+
+Write-Step "2/4 查找豆包 / WorkBuddy"
+$doubao = Get-Doubao
+$workbuddy = Get-WorkBuddy
+if ($doubao) { Write-Ok "豆包：$doubao" } else { Write-Warn "没找到豆包桌面端，稍后可手动填 doubao_exe" }
+if ($workbuddy) { Write-Ok "WorkBuddy：$workbuddy" } else { Write-Warn "没找到 WorkBuddy，稍后可手动填 workbuddy_exe" }
+
+Write-Step "3/4 写入 patchbay.local.json"
+$cfg = Read-Config
+$changed = $false
+if ($doubao -and (-not $cfg["doubao_exe"] -or -not (Test-Path ([string]$cfg["doubao_exe"])))) {
+    $cfg["doubao_exe"] = $doubao
+    $changed = $true
+}
+if ($workbuddy -and (-not $cfg["workbuddy_exe"] -or -not (Test-Path ([string]$cfg["workbuddy_exe"])))) {
+    $cfg["workbuddy_exe"] = $workbuddy
+    $changed = $true
+}
+if ($changed) {
+    Save-Config $cfg
+    Write-Ok "配置已写入"
+} else {
+    Write-Ok "配置已是最新"
+}
+
+if ($DryRun) {
+    Write-Host ""
+    Write-Host "DryRun：跳过依赖检查、启动与绑定。" -ForegroundColor DarkGray
+    exit 0
+}
+
+Write-Step "4/4 检查依赖"
+if (Test-Dependencies $py.Exe) {
+    Write-Ok "依赖已就绪"
+} else {
+    Write-Warn "缺少依赖，开始安装（首次可能需要几分钟）..."
+    Install-Dependencies $py.Exe
+    if (-not (Test-Dependencies $py.Exe)) {
+        throw "依赖安装后仍无法导入，请手动运行：python -m pip install -r requirements.txt"
+    }
+    Write-Ok "依赖安装完成"
+}
+
+Write-Step "启动 Patchbay"
+$port = 8765
+if ($cfg["ui_port"]) {
+    try { $port = [int]$cfg["ui_port"] } catch { }
+}
+$base = "http://127.0.0.1:$port"
+$started = $false
+if (-not (Test-Server $base)) {
+    $pyw = Join-Path (Split-Path $py.Exe -Parent) "pythonw.exe"
+    if (-not (Test-Path $pyw)) { $pyw = $py.Exe }
+    $startArgs = @{
+        FilePath = $pyw
+        ArgumentList = @("`"$Root\app.py`"")
+        WorkingDirectory = $Root
+    }
+    if ($pyw -eq $py.Exe) { $startArgs["WindowStyle"] = "Hidden" }
+    Start-Process @startArgs
+    $started = $true
+    Write-Host "  正在启动..." -ForegroundColor DarkGray
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        if (Test-Server $base) { break }
+    }
+}
+if (-not (Test-Server $base)) {
+    Write-Err "Patchbay 没有在 $base 启动"
+    Write-Host "  请手动运行 python app.py 查看报错；日志在 .runtime\app.log" -ForegroundColor Yellow
+    exit 1
+}
+Write-Ok "界面已就绪：$base"
+if (-not $started) { Start-Process $base }
+
+if ($NoBind) {
+    Write-Host ""
+    Write-Host "已跳过自动绑定，请到界面点「绑定」。" -ForegroundColor DarkGray
+} else {
+    Write-Step "绑定并拉起客户端"
+    Write-Warn "绑定 WorkBuddy 会重启它，请先保存手头内容"
+    try {
+        $body = [Text.Encoding]::UTF8.GetBytes('{"target":"doubao"}')
+        Invoke-RestMethod -Uri "$base/api/bind" -Method Post -Body $body -ContentType "application/json; charset=utf-8" | Out-Null
+        $body = [Text.Encoding]::UTF8.GetBytes('{"target":"workbuddy"}')
+        Invoke-RestMethod -Uri "$base/api/bind" -Method Post -Body $body -ContentType "application/json; charset=utf-8" | Out-Null
+    } catch {
+        Write-Warn "自动绑定请求失败，请到界面手动点「绑定」"
+    }
+
+    $d = $null
+    $w = $null
+    for ($i = 0; $i -lt 50; $i++) {
+        Start-Sleep -Seconds 2
+        try {
+            $st = Invoke-RestMethod -Uri "$base/api/state" -TimeoutSec 3
+            $d = $st.bound.doubao
+            $w = $st.bound.workbuddy
+            if ($d -and $w) { break }
+        } catch { break }
+    }
+    if ($d) {
+        if ($d.ok) { Write-Ok "豆包：已绑定" }
+        else {
+            Write-Warn ("豆包：失败 - " + $d.why)
+            Write-Host "  如果豆包已经开着，请完全退出后再在界面点一次「绑定」" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Warn "豆包：绑定未完成，请到界面查看"
+    }
+    if ($w) {
+        if ($w.ok) { Write-Ok "WorkBuddy：已绑定" }
+        else { Write-Warn ("WorkBuddy：失败 - " + $w.why) }
+    } else {
+        Write-Warn "WorkBuddy：绑定未完成，请到界面查看"
+    }
+}
+
+Write-Host ""
+Write-Host "完成。接下来：" -ForegroundColor White
+Write-Host "  1. 在左侧分别选中豆包和 WorkBuddy 的会话"
+Write-Host "  2. 点「新对话」，输入第一句话并回车"
+Write-Host ""
+
+if (-not $NoPause) {
+    Write-Host "按任意键关闭此窗口..." -ForegroundColor DarkGray
+    try { $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown") } catch { }
+}

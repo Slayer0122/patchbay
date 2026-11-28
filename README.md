@@ -19,6 +19,7 @@ Patchbay 把两个只能坐在 GUI 里的 AI 接进同一条回合流：组长�
 
 - **作者**：Slayer0122 · <507658606@qq.com>
 - **许可**：Apache License 2.0
+- **下载**：[最新 Release](https://github.com/Slayer0122/patchbay/releases/latest)
 - **平台**：Windows 10 / 11（依赖桌面客户端与 CDP，暂不支持其他系统）
 
 ---
@@ -82,7 +83,25 @@ Patchbay 连接的是本机正在运行的应用，不下载浏览器。
 
 ---
 
-## 快速开始
+## 一键配置（推荐）
+
+1. 安装 Python 3.12，安装时勾选 **Add Python to PATH**
+2. 安装并登录豆包桌面端、WorkBuddy
+3. 解压后双击 `setup.cmd`
+
+脚本会自动完成：
+
+- 查找豆包内层 `Application\app\Doubao.exe` 与 WorkBuddy 的 `WorkBuddy.exe`
+- 写入 `patchbay.local.json`
+- 安装缺失的 Python 依赖
+- 启动 Patchbay，并自动绑定、拉起两个客户端
+
+> 绑定 WorkBuddy 会重启它，先保存手头内容。若脚本提示找不到某个客户端，
+> 按提示手动填路径即可；下面的手动步骤仍然可用。
+
+---
+
+## 手动安装
 
 ```powershell
 git clone <仓库地址> patchbay
@@ -208,6 +227,8 @@ curl.exe -s http://127.0.0.1:8765/api/state -H "Authorization: Bearer $token"
 ```
 patchbay/
 ├─ app.py                 桌面壳（窗口 / 托盘 / 单实例）
+├─ setup.cmd              一键配置入口（双击）
+├─ setup.ps1              路径探测 / 配置 / 依赖 / 启动
 ├─ pb_web.py              本地 HTTP 服务与调度 Worker
 ├─ pb.py                  命令行入口
 ├─ patchbay/
