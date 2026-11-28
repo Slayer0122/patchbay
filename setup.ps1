@@ -87,13 +87,23 @@ function Install-Python {
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if ($winget) {
         Write-Host "  尝试 winget 安装..." -ForegroundColor DarkGray
+        $wingetLog = Join-Path $env:TEMP "patchbay-winget.log"
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
             & winget install --id Python.Python.3.12 -e --source winget --scope user --silent `
-                --accept-package-agreements --accept-source-agreements | Out-Host
+                --accept-package-agreements --accept-source-agreements *> $wingetLog
+            $code = $LASTEXITCODE
+        } catch {
+            $code = 1
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+        if ($code -eq 0) {
             $py = Get-Python
             if ($py) { Write-Ok "Python 已安装：$($py.Exe)"; return $py }
-        } catch { }
-        Write-Warn "winget 没有装成功，改用官方安装包"
+        }
+        Write-Warn "winget 没有装成功（日志：$wingetLog），改用官方安装包"
     }
 
     $url = Get-PythonInstallerUrl $version
@@ -324,19 +334,31 @@ function Save-Config($cfg) {
 
 # ---------- 依赖 ----------
 function Test-Dependencies([string]$python) {
-    & $python -c "import playwright, webview, pystray, PIL, clr" 2>$null
-    return $LASTEXITCODE -eq 0
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $python -c "import playwright, webview, pystray, PIL, clr" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
 }
 
 function Install-Dependencies([string]$python) {
-    & $python -m pip --version 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warn "pip 不可用，尝试 ensurepip..."
-        & $python -m ensurepip --upgrade
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $python -m pip --version 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "pip 不可用，尝试 ensurepip..."
+            & $python -m ensurepip --upgrade
+        }
+        $req = Join-Path $Root "requirements.txt"
+        & $python -m pip install --disable-pip-version-check -r $req
+        if ($LASTEXITCODE -ne 0) { throw "依赖安装失败" }
+    } finally {
+        $ErrorActionPreference = $prev
     }
-    $req = Join-Path $Root "requirements.txt"
-    & $python -m pip install --disable-pip-version-check -r $req
-    if ($LASTEXITCODE -ne 0) { throw "依赖安装失败" }
 }
 
 function Test-Server([string]$url) {
@@ -431,7 +453,7 @@ if (Test-Dependencies $py.Exe) {
     Write-Warn "缺少依赖，开始安装（首次可能需要几分钟）..."
     Install-Dependencies $py.Exe
     if (-not (Test-Dependencies $py.Exe)) {
-        throw "依赖安装后仍无法导入，请手动运行：python -m pip install -r requirements.txt"
+        throw "依赖安装后仍无法导入，请手动运行：`"$($py.Exe)`" -m pip install -r requirements.txt"
     }
     Write-Ok "依赖安装完成"
 }
