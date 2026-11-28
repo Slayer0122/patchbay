@@ -1,0 +1,262 @@
+# Patchbay · 跳线盘
+
+把两个只能坐在 GUI 里的 AI 接进同一条回合流：**豆包（小林）× WorkBuddy（小陈）**。
+你出题，它们接力；你 @谁，谁单独答；你开自动，它们自己判断该继续还是该等你拍板。
+每一句话都落盘，随时能翻旧账。
+
+> 不是自动编排器，是一张跳线盘：每个 harness 是一个带输入孔 / 输出孔的设备，
+> 插哪根线由人决定，但「谁有信号、信号是什么、卡在哪」由面板负责看清。
+
+- **作者**：Slayer0122 · <507658606@qq.com>
+- **许可**：Apache License 2.0
+- **平台**：Windows 10 / 11（依赖桌面客户端与 CDP，暂不支持其他系统）
+
+---
+
+## 它能做什么
+
+| 能力 | 说明 |
+|---|---|
+| 双向接力 | 豆包与 WorkBuddy 轮流接对方原话，正文不改写，只追加你的话 |
+| @ 直连 | 句首 `@小林` / `@豆包` / `@小陈` / `@WorkBuddy` / `@wb`，跳过接力单聊 |
+| 自动接力 | 模型在结尾写 `【交接】继续 / 一致 / 等老板`，Patchbay 据此停或续，默认最多 12 轮 |
+| 会话绑定 | 绑定两边各自的会话，话题与 harness 历史一一对应，重启可追溯 |
+| 全程落盘 | 每个 run 的 `turns/*.json`、`transcript.md`、`bind.json` 都存在 `runs/` |
+| 复盘记忆 | 让两边各写 3 条复盘，追加进 `memory/agents/*.md`；项目记忆可手工编辑 |
+| 组长接入 | 外部程序（如 Codex）用 Bearer token 调本地 API，可主持但不能替老板拍板 |
+| 桌面壳 | PyWebView 原生窗口 + 托盘 + 单实例；关窗只收托盘，不中断服务 |
+| 自愈 | 端口掉了自动带调试参数拉起豆包 / WorkBuddy，句柄失效自动重连 |
+
+---
+
+## 工作原理
+
+```
+┌─────────────────────────────┐
+│  浏览器 / PyWebView 窗口     │   http://127.0.0.1:8765
+│  web/index.html             │
+└──────────────┬──────────────┘
+               │ JSON API（同源校验）
+┌──────────────▼──────────────┐
+│  pb_web.py                  │  单 Worker 线程串行调度
+│  ┌────────────┬───────────┐ │
+│  │ relay 接力  │ auto 判定 │ │
+│  └────────────┴───────────┘ │
+└───────┬─────────────────┬───┘
+        │ Playwright      │ Playwright
+        │ CDP :9224       │ CDP :9223
+┌───────▼────────┐  ┌─────▼──────────┐
+│ 豆包桌面客户端  │  │ WorkBuddy 桌面 │
+│ （小林）        │  │ （小陈）        │
+└────────────────┘  └────────────────┘
+        runs/ · memory/ · .runtime/（均不入库）
+```
+
+Playwright 通过 CDP 直接操作两个客户端的渲染进程：不移动系统鼠标、不注入系统键盘。
+两个适配器共用 `patchbay/_pw.py` 里的单例（Playwright sync API 同进程只能启动一次）。
+
+---
+
+## 环境要求
+
+- Windows 10 / 11
+- Python 3.10+（建议 3.12）
+- [豆包桌面客户端](https://www.doubao.com/)（接力必需）
+- WorkBuddy 桌面客户端（接力必需；只 @ 豆包时可暂不装）
+- 两个客户端都已登录
+
+Python 依赖见 [requirements.txt](requirements.txt)。**不需要**执行 `playwright install`——
+Patchbay 连接的是本机正在运行的应用，不下载浏览器。
+
+---
+
+## 快速开始
+
+```powershell
+git clone <仓库地址> patchbay
+cd patchbay
+
+python -m pip install -r requirements.txt
+
+# 生成本机配置（此文件已被 .gitignore 忽略）
+copy config.example.json patchbay.local.json
+notepad patchbay.local.json      # 填 doubao_exe / workbuddy_exe
+```
+
+启动方式二选一：
+
+```powershell
+python app.py        # 桌面壳：原生窗口 + 托盘常驻（推荐）
+python pb_web.py     # 只起本地 Web 服务，用浏览器打开 http://127.0.0.1:8765
+```
+
+也可以在资源管理器双击 `Patchbay.cmd`。
+
+打开界面后：
+
+1. 点顶部的「绑定」让 Patchbay 拉起/连接两个客户端（豆包默认走桌面版 9224）。
+2. 在左侧列表选中两边要参与的会话（选中的会话会记进本次 run 的 `bind.json`）。
+3. 点「新对话」，在底部输入第一句话，回车发送——这一句就是话题，run 自动开始。
+4. 每轮跑完会停下；点「下一轮」才继续。输入框里写字再发送，会以「老板说：…」追加在对方意见末尾。
+5. 想让它自己跑，点「自动」；想单聊，先点输入框左侧的「私聊小陈 / 私聊小林」，或在开头写 `@小陈 …`。
+
+命令行也能跑：
+
+```powershell
+python pb.py check
+python pb.py run --seed "用三句话说明跳线盘的隐喻" --hops 4
+```
+
+---
+
+## 配置
+
+优先级：**环境变量 > `patchbay.local.json` > 自动探测 / 默认值**。
+
+配置文件路径默认是仓库根目录的 `patchbay.local.json`，可用 `PB_CONFIG` 指向别处。
+示例见 [config.example.json](config.example.json)。
+
+| JSON 键 | 环境变量 | 默认值 | 说明 |
+|---|---|---|---|
+| `runtime_dir` | `PB_RUNTIME_DIR` | `.runtime` | 运行数据目录（日志、token、浏览器 profile） |
+| `ui_port` | `PB_PORT` | `8765` | 本地 Web UI 端口 |
+| `leader_label` | `PB_LEADER_LABEL` | `组长（Codex）` | 外部接入方的显示名 |
+| `leader_token_file` | `PB_LEADER_TOKEN_FILE` | `.runtime/leader_token` | 组长凭据文件；删除即撤销 |
+| `doubao_cdp_port` | `PB_DOUBAO_CDP_PORT` | `9224` | 豆包桌面端调试端口 |
+| `doubao_exe` | `PB_DOUBAO_EXE` | 自动探测 | 豆包内层 `app\Doubao.exe` 路径 |
+| `edge_cdp_port` | `PB_EDGE_CDP_PORT` | `9222` | 豆包网页版调试端口（回退通道） |
+| `edge_profile` | `PB_EDGE_PROFILE` | `.runtime/edge-profile` | 网页版专用浏览器 profile |
+| `edge_url` | `PB_EDGE_URL` | `https://www.doubao.com/chat/` | 网页版起始地址 |
+| `edge_exe` | `PB_EDGE_EXE` | 自动探测 | Edge 可执行文件 |
+| `workbuddy_cdp_port` | `PB_WORKBUDDY_CDP_PORT` | `9223` | WorkBuddy 调试端口 |
+| `workbuddy_exe` | `PB_WORKBUDDY_EXE` | 自动探测 | WorkBuddy 可执行文件 |
+
+额外开关：
+
+- `PB_LEADER_TOKEN`：直接指定组长凭据，优先于凭据文件。
+- `PB_DOUBAO_WEB=1`：豆包改走网页版适配器（调试用，默认桌面版）。
+- `PB_HOOK_TEST=1`：鼠标侧键触发下一轮的干跑自检。
+
+修改端口后，启动脚本 `pb-start.cmd` / `start-workbuddy.cmd` 会读取对应环境变量；
+`patchbay.local.json` 里的端口不会被批处理脚本读取。
+
+---
+
+## 自动接力的停止规则
+
+自动模式每轮要求模型在**最后一行**单独写：
+
+```
+【交接】继续 —— 还有需要对方回答或处理的事
+【交接】一致 —— 这一版已认可，没有未决项
+【交接】等老板：<一句话说明要老板定什么>
+```
+
+- `继续` → 继续下一轮；
+- `一致` / `等老板` → 停止，并提示原因；
+- 模型没写标记时，只看回复结尾 400 字做兜底判断（拍板 / 收口 / 仍有未决项）；
+- 连续轮数上限 `AUTO_MAX = 12`，到顶自动停。
+
+这套规则是为了避免「我签 / 你定」这类词被误当开关，细节见 [patchbay/auto.py](patchbay/auto.py)。
+
+---
+
+## 组长（外部接入）
+
+外部程序（例如 Codex）可以主持讨论，但老板专属操作会被拒绝
+（新建、停止、自动开关、复盘、改记忆、改模型、切换豆包通道、批准）。
+
+```powershell
+$token = Get-Content .runtime\leader_token -Raw
+curl.exe -s http://127.0.0.1:8765/api/state -H "Authorization: Bearer $token"
+```
+
+组长可用的主要接口：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/state` | 当前状态、轮次、绑定、进度 |
+| GET | `/api/runs` | 历史话题列表 |
+| GET | `/api/run?id=` | 某次 run 的全部回合 |
+| GET | `/api/sessions?target=` | 某侧会话列表 |
+| GET | `/api/models?target=` | 某侧模型列表 |
+| GET | `/api/memory?kind=&target=` | 读记忆 |
+| POST | `/api/bind` | 绑定某侧 |
+| POST | `/api/start` | 开始新话题（组长会记作 leader 发言） |
+| POST | `/api/next` | 推进一轮，可带 `interject` |
+| POST | `/api/open` | 切换某侧会话 |
+
+老板额外可用：`/api/new`、`/api/stop`、`/api/auto`、`/api/retro`、`/api/memory`（写）、
+`/api/model`、`/api/doubao_mode`、`/api/approve`。
+
+---
+
+## 目录结构
+
+```
+patchbay/
+├─ app.py                 桌面壳（窗口 / 托盘 / 单实例）
+├─ pb_web.py              本地 HTTP 服务与调度 Worker
+├─ pb.py                  命令行入口
+├─ patchbay/
+│  ├─ config.py           集中配置（本文件不含个人路径）
+│  ├─ relay.py            接力 / @点名 / 适配器缓存
+│  ├─ auto.py             自动接力停止判定
+│  ├─ memory.py           复盘记忆读写
+│  ├─ store.py            run 落盘
+│  ├─ _pw.py              Playwright 单例
+│  ├─ _desk.py            豆包桌面端拉起
+│  ├─ _wb.py              WorkBuddy 拉起
+│  ├─ _edge.py            豆包网页版回退通道
+│  └─ adapters/           doubao / doubao_desk / workbuddy / base / extract
+├─ web/index.html         单页 UI
+├─ docs/                  设计稿、实测记录、说明书
+├─ config.example.json    配置模板
+├─ patchbay.local.json    本机配置（gitignore）
+├─ runs/                  对话产物（gitignore）
+├─ memory/                记忆库（gitignore）
+└─ .runtime/               Cookies / token / profile / 日志（gitignore）
+```
+
+---
+
+## 数据、隐私与安全
+
+- 本地 HTTP 服务只绑定 `127.0.0.1`，并校验 `Host` / `Origin` 同源，降低 DNS rebinding
+  与恶意网页跨站 POST 的风险。
+- 无 `Authorization` 的请求视为本机老板；带正确 Bearer token 视为组长；其余一律 401。
+- `.runtime/` 可能包含**登录 Cookie、组长 token、浏览器 profile**；`runs/` 与 `memory/`
+  是**真实对话与记忆**。这三处已全部 gitignore，不要提交、不要打包分享。
+- 组长 token 存在 `.runtime/leader_token`，删除文件即刻失效；也可用 `PB_LEADER_TOKEN` 指定。
+- 自动化操作第三方客户端可能违反其服务条款，使用前请自行确认；本项目与豆包、WorkBuddy
+  的开发商无任何关联。
+
+---
+
+## 已知限制
+
+- **仅 Windows**：依赖 Win32 窗口、任务栏最小化、WMI 拉起客户端。
+- **选择器脆弱**：适配器依赖客户端当前版本的 DOM 结构；客户端改版后可能需要更新选择器。
+- **单 Worker 串行**：同一时刻只跑一轮，Playwright 同步对象不允许跨线程。
+- **无自动化测试 / CI**：目前靠 `python pb.py check` 与实跑验证。
+- **`runs/` 不会自动清理**：长期使用请自行归档或删除。
+- 端口冲突时请改 `PB_*_CDP_PORT` / `PB_PORT`，并确保客户端以对应端口启动。
+
+---
+
+## 文档
+
+- [docs/MANUAL.md](docs/MANUAL.md) —— 完整说明书：安装、绑定、模式、组长、排障、备份
+- [docs/PROJECT.md](docs/PROJECT.md) —— 立项书与边界
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 架构与待决问题
+- [docs/DEV-V1.md](docs/DEV-V1.md) —— v1 开发记录与实现要点
+- [docs/DIALOGUE-PATTERNS.md](docs/DIALOGUE-PATTERNS.md) —— 对话协议与接力规则
+- [docs/PROBE-RESULTS.md](docs/PROBE-RESULTS.md) —— 两个客户端的实测记录
+
+---
+
+## 许可
+
+Copyright 2026 Slayer0122
+
+以 Apache License 2.0 授权，全文见 [LICENSE](LICENSE)；版权与免责声明见 [NOTICE](NOTICE)。

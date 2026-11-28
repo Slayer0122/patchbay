@@ -1,0 +1,117 @@
+"""Patchbay 集中配置：目录、端口、外部程序位置。
+
+优先级：环境变量 > patchbay.local.json > 自动探测 / 默认值。
+源码里不写死用户名和安装盘符；本机路径放在被 .gitignore 忽略的
+patchbay.local.json 里。
+"""
+import json
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOCAL_CONFIG = Path(os.environ.get("PB_CONFIG") or (ROOT / "patchbay.local.json"))
+
+
+def _load_local() -> dict:
+    try:
+        data = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_LOCAL = _load_local()
+
+
+def _value(key: str, env: str, default=None):
+    v = os.environ.get(env)
+    if v not in (None, ""):
+        return v
+    v = _LOCAL.get(key)
+    if v not in (None, ""):
+        return v
+    return default
+
+
+def _path(key: str, env: str, default: Path) -> Path:
+    p = Path(str(_value(key, env, str(default)))).expanduser()
+    # 相对路径统一按仓库根目录解析，避免从别处启动时落到当前工作目录
+    return p if p.is_absolute() else (ROOT / p)
+
+
+def _first_file(candidates) -> str:
+    for p in candidates:
+        try:
+            if p and Path(p).is_file():
+                return str(p)
+        except Exception:
+            continue
+    return ""
+
+
+def _find_edge() -> str:
+    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    return _first_file([
+        Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+    ])
+
+
+def _find_doubao() -> str:
+    local = os.environ.get("LOCALAPPDATA") or ""
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    cands = []
+    if local:
+        cands += [
+            Path(local) / "Doubao" / "Application" / "app" / "Doubao.exe",
+            Path(local) / "Doubao" / "Application" / "Doubao.exe",
+            Path(local) / "Programs" / "Doubao" / "Doubao.exe",
+        ]
+    cands.append(Path(pf) / "Doubao" / "Doubao.exe")
+    return _first_file(cands)
+
+
+def _find_workbuddy() -> str:
+    local = os.environ.get("LOCALAPPDATA") or ""
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    cands = []
+    if local:
+        cands += [
+            Path(local) / "Programs" / "WorkBuddy" / "WorkBuddy.exe",
+            Path(local) / "WorkBuddy" / "WorkBuddy.exe",
+        ]
+    cands.append(Path(pf) / "WorkBuddy" / "WorkBuddy.exe")
+    return _first_file(cands)
+
+
+def _int(key: str, env: str, default: int) -> int:
+    try:
+        return int(_value(key, env, default))
+    except (TypeError, ValueError):
+        return int(default)
+
+
+# ---------- 目录 ----------
+RUNTIME_DIR = _path("runtime_dir", "PB_RUNTIME_DIR", ROOT / ".runtime")
+WEB_DIR = ROOT / "web"
+
+# ---------- 本地 UI / 组长凭据 ----------
+UI_PORT = _int("ui_port", "PB_PORT", 8765)
+LEADER_LABEL = str(_value("leader_label", "PB_LEADER_LABEL", "组长（Codex）"))
+LEADER_TOKEN_FILE = _path("leader_token_file", "PB_LEADER_TOKEN_FILE",
+                          RUNTIME_DIR / "leader_token")
+
+# ---------- 豆包桌面端 ----------
+DOUBAO_CDP_PORT = _int("doubao_cdp_port", "PB_DOUBAO_CDP_PORT", 9224)
+DOUBAO_EXE = str(_value("doubao_exe", "PB_DOUBAO_EXE", "") or _find_doubao())
+
+# ---------- 豆包网页版（自动化 Edge） ----------
+EDGE_CDP_PORT = _int("edge_cdp_port", "PB_EDGE_CDP_PORT", 9222)
+EDGE_PROFILE = _path("edge_profile", "PB_EDGE_PROFILE", RUNTIME_DIR / "edge-profile")
+EDGE_URL = str(_value("edge_url", "PB_EDGE_URL", "https://www.doubao.com/chat/"))
+EDGE_EXE = str(_value("edge_exe", "PB_EDGE_EXE", "") or _find_edge())
+
+# ---------- WorkBuddy 桌面端 ----------
+WORKBUDDY_CDP_PORT = _int("workbuddy_cdp_port", "PB_WORKBUDDY_CDP_PORT", 9223)
+WORKBUDDY_EXE = str(_value("workbuddy_exe", "PB_WORKBUDDY_EXE", "") or _find_workbuddy())

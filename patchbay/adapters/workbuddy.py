@@ -1,0 +1,677 @@
+"""WorkBuddy 桌面端适配器（CDP 版）。
+
+通道：WorkBuddy 是 Electron 应用，启动时带 --remote-debugging-port=9223，
+      就能像豆包一样用 Playwright 直接操作渲染进程里的 DOM。
+      不移动系统鼠标、不注入系统键盘，也不依赖窗口尺寸。
+
+启动方式：
+    WorkBuddy.exe --remote-debugging-port=9223
+    （路径用 PB_WORKBUDDY_EXE 或 patchbay.local.json 配置）
+
+实测要点：
+- 输入框是唯一的 div[contenteditable='true']（class 形如 _editable_xxx）。
+- 发送按钮是 button[aria-label='发送']，空内容时 disabled。
+- 发出去以页面上出现这句提问为准（echo）。
+- 完成判定：新回答帧内出现 .conversation-finished-footer，且不再带
+  processing / streaming 标记。data-status 在生成过程中也会写成 complete，
+  不能单独信；文本“稳定 1 秒”也可能只是中间思考段，不能当完成。
+"""
+
+import re
+import time
+
+from ..adapters.base import Adapter, Turn
+from .. import config
+from . import extract
+
+CDP = f"http://127.0.0.1:{config.WORKBUDDY_CDP_PORT}"
+COMPOSER = "div[contenteditable='true']"
+SEND = "button[aria-label='发送']"
+
+
+# 零宽字符：WorkBuddy 的编辑器会插入 U+FEFF，直接比对会失配
+_ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u200e\u200f\ufeff\u00a0"))
+
+# 回显匹配忽略 Markdown 标记：渲染后的正文会丢掉 ## / ** / ` 等
+_MD_MARKS = re.compile(r"[#*`>_~\[\]()|!\\+-]")
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "").translate(_ZW))
+
+
+def _plain(s: str) -> str:
+    return _MD_MARKS.sub("", _norm(s))
+
+
+class WorkBuddyAdapter(Adapter):
+    name = "workbuddy"
+
+    def __init__(self, cdp: str = CDP, timeout: int = 240):
+        self.cdp = cdp
+        self.default_timeout = timeout
+        self._pw = None
+        self._browser = None
+        self._page = None
+
+    # ---------- 连接 ----------
+    def _alive(self, page) -> bool:
+        try:
+            page.evaluate("() => 1")
+            return True
+        except Exception:
+            return False
+
+    def _open_page(self):
+        from .._pw import playwright
+        self._pw = playwright()
+        self._browser = self._pw.chromium.connect_over_cdp(self.cdp)
+        page = None
+        for ctx in self._browser.contexts:
+            for p in ctx.pages:
+                if "app.asar/renderer" in (p.url or "") or "WorkBuddy" in (p.title() or ""):
+                    page = p
+                    break
+            if page:
+                break
+        if page is None:
+            raise RuntimeError("没有找到 WorkBuddy 页面")
+        page.set_default_timeout(20000)
+        self._page = page
+        return page
+
+    def _connect(self):
+        if self._page is not None:
+            if self._alive(self._page):
+                return self._page
+            self._page = None
+        try:
+            return self._open_page()
+        except Exception as first:
+            # 端口没了 —— Patchbay 自己把 WorkBuddy 拉起来（带调试端口，并最小化到任务栏）
+            try:
+                from .._wb import ensure
+            except Exception:
+                raise
+            if not ensure():
+                raise RuntimeError(f"连不上 WorkBuddy（9223 没起来）：{first}")
+            self._page = None
+            return self._open_page()
+
+    def ready(self) -> tuple[bool, str]:
+        try:
+            page = self._connect()
+        except Exception as e:
+            return False, str(e)
+        try:
+            page.wait_for_selector(COMPOSER, timeout=15000)
+        except Exception:
+            return False, "没有找到输入框（窗口可能还在加载）"
+        return True, "ok"
+
+    # ---------- 读 ----------
+    @staticmethod
+    def _last_reply(page) -> str:
+        try:
+            extract.ensure(page)
+            return page.evaluate(
+                """
+                () => {
+                  const frames = [...document.querySelectorAll('.cr-frame--left[data-cr-frame]')];
+                  const last = frames[frames.length - 1];
+                  if (!last || !window.__pbDomToGfm) return '';
+                  return [...last.querySelectorAll('.cr-markdown')]
+                    .filter(e => !(e.parentElement && e.parentElement.closest('.cr-markdown')))
+                    .filter(e => !e.closest('.cr-collapse, .cr-process-row, [class*="thinking"]'))
+                    .map(e => window.__pbDomToGfm(e))
+                    .filter(Boolean)
+                    .join('\\n\\n');
+                }
+                """
+            ) or ""
+        except Exception:
+            return ""
+
+    # 用户帧：发送回显只认“发送后新长出来的这一帧”，不再扫全页
+    USER_FRAME_JS = """() => {
+      const rows = [...document.querySelectorAll('.cr-frame--right[data-cr-frame]')];
+      const last = rows[rows.length - 1];
+      if (!last) return {id: '', text: ''};
+      return {
+        id: last.getAttribute('data-cr-frame-id') || '',
+        text: (last.innerText || '').slice(0, 4000),
+      };
+    }"""
+
+    # ---------- 发送 ----------
+    def _send(self, page, prompt: str):
+        composer = page.query_selector(COMPOSER)
+        if not composer:
+            raise RuntimeError("输入框消失")
+        composer.click()
+        time.sleep(0.3)
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Delete")
+        time.sleep(0.2)
+        page.keyboard.insert_text(prompt)
+        if not page.query_selector(SEND):
+            raise RuntimeError("没找到发送按钮")
+        try:
+            page.wait_for_function("""() => {
+              const b = document.querySelector("button[aria-label='发送']");
+              return b && !b.disabled;
+            }""", timeout=2500, polling=50)
+        except Exception:
+            raise RuntimeError("send_disabled_after_typing")
+        page.click(SEND)
+
+    # 只看最后一条回答帧：必须读完这一帧自己的 markdown，不能拿页面里上一条回答顶包
+    FRAME_STATE_JS = """() => {
+      const frames = [...document.querySelectorAll('.cr-frame--left[data-cr-frame]')];
+      const last = frames[frames.length - 1];
+      if (!last) return {id: '', md: '', processing: true, finished: false, progress: null};
+      const md = window.__pbCollectMarkdown
+        ? [...last.querySelectorAll('.cr-markdown')]
+            .filter(e => !(e.parentElement && e.parentElement.closest('.cr-markdown')))
+            .filter(e => !e.closest('.cr-collapse, .cr-process-row, [class*="thinking"]'))
+            .map(e => window.__pbDomToGfm(e))
+            .filter(Boolean)
+            .join('\\n\\n')
+        : '';
+      const steps = [...last.querySelectorAll('.cr-process-row')].map(r => {
+        const h = r.querySelector('.cr-collapse__header') || r.querySelector('.cr-collapse__title');
+        return {
+          title: h ? (h.innerText || h.textContent || '').trim().replace(/\\s+/g, ' ') : '',
+          active: r.classList.contains('cr-collapse--streaming') || !!r.querySelector('.animate-spin'),
+        };
+      }).filter(x => x.title);
+      const statusEl = last.querySelector('.cr-agent__processing-status');
+      const estimateEl = last.querySelector('.cr-agent__name-suffix');
+      const tipEl = last.querySelector('[class*="_tipText_"]');
+      return {
+        id: last.getAttribute('data-cr-frame-id') || '',
+        md,
+        processing: !!last.querySelector(
+          '.cr-agent--processing, .cr-collapse--streaming, .conversation-streaming-footer'),
+        finished: last.querySelectorAll("[class*='conversation-finished-footer']").length > 0,
+        extract_missing: !window.__pbDomToGfm,
+        progress: {
+          steps,
+          statusText: statusEl ? (statusEl.innerText || '').trim() : '',
+          estimate: estimateEl ? (estimateEl.innerText || '').trim() : '',
+          tip: tipEl ? (tipEl.innerText || '').trim() : '',
+        },
+      };
+    }"""
+
+    @staticmethod
+    def _progress(st: dict, elapsed_ms: int) -> dict:
+        p = st.get("progress") or {}
+        merged = []
+        for row in p.get("steps") or []:
+            text = (row.get("title") or "").strip()[:120]
+            if not text:
+                continue
+            if re.fullmatch(r"已(完成|处理)\s*\d+.*", text):
+                continue
+            if text == "继续处理任务过程":
+                continue
+            active = bool(row.get("active"))
+            if merged and merged[-1]["text"] == text:
+                merged[-1]["count"] += 1
+                merged[-1]["active"] = merged[-1]["active"] or active
+            else:
+                merged.append({"text": text, "count": 1, "active": active})
+        steps = merged[-5:]
+        active = next((x for x in reversed(steps) if x["active"]), None)
+        if active:
+            phase, label, step = "tool", "执行中", active["text"]
+        elif steps:
+            phase, label, step = "thinking", "思考中", steps[-1]["text"]
+        else:
+            phase, label = "thinking", "思考中"
+            step = (p.get("tip") or p.get("statusText") or "").strip()
+        source = "dom" if (steps or p.get("statusText") or p.get("tip")) else "fallback"
+        return {
+            "phase": phase,
+            "label": label,
+            "step": step[:200],
+            "steps": steps,
+            "elapsed_ms": elapsed_ms,
+            "estimate": (p.get("estimate") or "").strip(),
+            "tip": (p.get("tip") or "").strip(),
+            "source": source,
+            "frame_id": st.get("id") or "",
+        }
+
+    STOP_JS = """() => {
+      const frames = [...document.querySelectorAll('.cr-frame--left[data-cr-frame]')];
+      const f = frames[frames.length - 1];
+      const processing = !!(f && f.querySelector(
+        '.cr-agent--processing, .cr-collapse--streaming, .conversation-streaming-footer'));
+      if (!processing) return {ok: true, already: true};
+      const visible = el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const btn = document.querySelector('.cr-send-button--stop') ||
+        [...document.querySelectorAll('button')].find(b =>
+          /停止|中断/.test(
+            (b.getAttribute('aria-label') || '') + ' ' + (b.title || '') + ' ' + (b.innerText || '')
+          ) && visible(b));
+      if (!btn) return {ok: false, why: 'no_stop_button'};
+      btn.click();
+      return {ok: true, clicked: true};
+    }"""
+
+    @staticmethod
+    def _processing(page) -> bool:
+        try:
+            return bool(page.evaluate("""() => {
+              const frames = [...document.querySelectorAll('.cr-frame--left[data-cr-frame]')];
+              const f = frames[frames.length - 1];
+              return !!(f && f.querySelector(
+                '.cr-agent--processing, .cr-collapse--streaming, .conversation-streaming-footer'));
+            }"""))
+        except Exception:
+            return False
+
+    def stop(self, page) -> bool:
+        """点 harness 自己的停止键；WorkBuddy 的停止键可能要点两次确认。"""
+        if not self._processing(page):
+            # 可能刚发出、新帧还没长出来，稍等再看一次
+            time.sleep(0.6)
+            if not self._processing(page):
+                return True
+        for _ in range(2):
+            try:
+                res = page.evaluate(self.STOP_JS)
+            except Exception:
+                res = {}
+            if res.get("already"):
+                return True
+            if not res.get("ok"):
+                break
+            # 第一次点击后短等；如果弹出二次确认，紧接着再点一次
+            time.sleep(0.8)
+            if not self._processing(page):
+                return True
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            time.sleep(0.3)
+            if not self._processing(page):
+                return True
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            time.sleep(0.3)
+            if not self._processing(page):
+                return True
+        return False
+
+    def _interrupted(self, t0, t0_ts, prompt, reason="用户停止") -> Turn:
+        return Turn(
+            id="", agent=self.name, prompt=prompt, output="", status="interrupted",
+            started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            duration_ms=int((time.time() - t0_ts) * 1000),
+            raw_ref="", extra={"reason": reason},
+        )
+
+    # ---------- 回答 ----------
+    def ask(self, prompt: str, timeout: int = 0, on_progress=None, should_stop=None) -> Turn:
+        timeout = timeout or self.default_timeout
+        t0 = time.strftime("%Y-%m-%dT%H:%M:%S")
+        t0_ts = time.time()
+        try:
+            page = self._connect()
+        except Exception as e:
+            return self._fail(t0, t0_ts, prompt, "error", str(e))
+
+        if should_stop and should_stop():
+            return self._interrupted(t0, t0_ts, prompt)
+
+        try:
+            extract.ensure(page)
+        except Exception as e:
+            return self._fail(t0, t0_ts, prompt, "error", f"extract_unavailable: {e}")
+
+        try:
+            frame_before = page.evaluate(self.FRAME_STATE_JS)
+        except Exception:
+            frame_before = {}
+        try:
+            user_before = page.evaluate(self.USER_FRAME_JS)
+        except Exception:
+            user_before = {"id": "", "text": ""}
+
+        try:
+            self._send(page, prompt)
+        except Exception as e:
+            return self._fail(t0, t0_ts, prompt, "error", str(e))
+        sent_ts = time.time()
+
+        # 只认发送后新长出来的用户帧；没有用户帧结构时才退回整页文本
+        key = _plain(prompt)[:16]
+        echoed = False
+        for _ in range(40):
+            if should_stop and should_stop():
+                ok = self.stop(page)
+                return self._interrupted(
+                    t0, t0_ts, prompt,
+                    "用户停止" if ok else "用户停止（harness 未确认停止）",
+                )
+            time.sleep(0.4)
+            try:
+                u = page.evaluate(self.USER_FRAME_JS)
+            except Exception:
+                u = {"id": "", "text": ""}
+            if u.get("id"):
+                if u.get("id") != (user_before.get("id") or "") and key and key in _plain(u.get("text", "")):
+                    echoed = True
+                    break
+                continue
+            txt = page.evaluate("() => document.body.innerText") or ""
+            if key and key in _plain(txt):
+                echoed = True
+                break
+        if not echoed:
+            return self._fail(t0, t0_ts, prompt, "error", "send_not_registered")
+        echoed_ts = time.time()
+
+        deadline = time.time() + timeout
+        reply = ""
+        frame_id = ""
+        finish_ts = 0.0
+        done_ts = 0.0
+        while time.time() < deadline:
+            if should_stop and should_stop():
+                ok = self.stop(page)
+                return self._interrupted(
+                    t0, t0_ts, prompt,
+                    "用户停止" if ok else "用户停止（harness 未确认停止）",
+                )
+            time.sleep(0.5)
+            st = page.evaluate(self.FRAME_STATE_JS)
+            if st.get("extract_missing"):
+                try:
+                    extract.ensure(page)
+                except Exception:
+                    pass
+            if on_progress:
+                try:
+                    on_progress(self._progress(st, int((time.time() - t0_ts) * 1000)))
+                except Exception:
+                    pass
+            # 必须是发送之后新长出来的回答帧，旧帧里的内容一律不要
+            if not st.get("id") or st.get("id") == (frame_before.get("id") or ""):
+                continue
+            # 还在思考/执行工具时不能收：中间状态也会渲染出 markdown
+            if st.get("processing") or not st.get("finished"):
+                continue
+            if not (st.get("md") or "").strip():
+                continue
+            # 完成后复核一次，避免最终文本还在往 markdown 里落
+            if should_stop and should_stop():
+                ok = self.stop(page)
+                return self._interrupted(
+                    t0, t0_ts, prompt,
+                    "用户停止" if ok else "用户停止（harness 未确认停止）",
+                )
+            time.sleep(0.3)
+            st2 = page.evaluate(self.FRAME_STATE_JS)
+            if st2.get("id") != st.get("id") or st2.get("processing"):
+                continue
+            reply = (st2.get("md") or "").strip()
+            if reply:
+                frame_id = st2.get("id") or ""
+                finish_ts = time.time()
+                done_ts = finish_ts
+                break
+        done_ts = done_ts or time.time()
+
+        if not reply:
+            return self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增回复")
+        base = finish_ts or done_ts
+        return Turn(
+            id="", agent=self.name, prompt=prompt, output=reply, status="ok",
+            started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            duration_ms=int((time.time() - t0_ts) * 1000),
+            raw_ref="", extra={
+                "len": len(reply),
+                "send_ms": int((sent_ts - t0_ts) * 1000),
+                "echo_ms": int((echoed_ts - sent_ts) * 1000),
+                "model_ms": int((base - echoed_ts) * 1000),
+                "settle_ms": int((done_ts - base) * 1000),
+                "capture": {
+                    "v": 2,
+                    "src": "workbuddy",
+                    "frame_id": frame_id,
+                    "md_len": len(reply),
+                    "has_table": extract.has_table(reply),
+                    "has_code": extract.has_code(reply),
+                },
+            },
+        )
+
+    def now(self) -> str:
+        page = self._connect()
+        return self._last_reply(page)
+
+    # ---------- 模型 ----------
+    def current_model(self) -> str:
+        page = self._connect()
+        el = page.query_selector(".cr-model-selector__trigger-label")
+        if el:
+            return (el.inner_text() or "").strip()
+        el = page.query_selector(".cr-model-selector__trigger")
+        return (el.inner_text() or "").strip() if el else ""
+
+    @staticmethod
+    def _model_names(page):
+        out = []
+        for e in page.query_selector_all(
+                ".cr-model-selector__item-name, .cr-model-selector__item-text"):
+            t = (e.inner_text() or "").strip()
+            if not t:
+                continue
+            name = t.splitlines()[0].strip()
+            # 快速/均衡/极致是速度档位，不是模型
+            if not name or name in ("快速", "均衡", "极致"):
+                continue
+            if name not in out:
+                out.append(name)
+        return out
+
+    @staticmethod
+    def _scroll_model_list(page) -> bool:
+        return bool(page.evaluate("""() => {
+          const e = document.querySelector('.cr-model-selector__list');
+          if (!e) return false;
+          if (e.scrollTop + e.clientHeight >= e.scrollHeight - 2) return false;
+          e.scrollTop = Math.min(e.scrollHeight, e.scrollTop + e.clientHeight * 0.8);
+          return true;
+        }"""))
+
+    def models(self):
+        page = self._connect()
+        trigger = page.query_selector(".cr-model-selector__trigger")
+        if not trigger:
+            raise RuntimeError("没有找到 WorkBuddy 模型选择器")
+        trigger.click()
+        page.wait_for_timeout(500)
+        out = []
+        try:
+            for _ in range(15):
+                for n in self._model_names(page):
+                    if n not in out:
+                        out.append(n)
+                page.wait_for_timeout(250)
+                if not self._scroll_model_list(page):
+                    break
+            return out
+        finally:
+            # 无论读取是否成功，都把 harness 的菜单收起来，避免残留
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+                visible = page.evaluate("""() => {
+                  const e = document.querySelector('.cr-model-selector__list');
+                  if (!e) return false;
+                  const r = e.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                }""")
+                if visible:
+                    page.click(".cr-model-selector__trigger")
+            except Exception:
+                pass
+
+    def set_model(self, name: str) -> str:
+        page = self._connect()
+        trigger = page.query_selector(".cr-model-selector__trigger")
+        if not trigger:
+            raise RuntimeError("没有找到 WorkBuddy 模型选择器")
+        if self.current_model() == name:
+            return name
+        trigger.click()
+        page.wait_for_timeout(500)
+        page.evaluate(
+            "() => { const e = document.querySelector('.cr-model-selector__list'); if (e) e.scrollTop = 0; }"
+        )
+        target = None
+        for _ in range(15):
+            for e in page.query_selector_all(
+                    ".cr-model-selector__item-name, .cr-model-selector__item-text"):
+                t = (e.inner_text() or "").strip()
+                if not t or t.splitlines()[0].strip() != name:
+                    continue
+                try:
+                    e.scroll_into_view_if_needed(timeout=2000)
+                except Exception:
+                    pass
+                target = e
+                break
+            if target is not None:
+                break
+            page.wait_for_timeout(250)
+            if not self._scroll_model_list(page):
+                break
+        if target is None:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise RuntimeError(f"菜单里没有模型：{name}")
+        target.click()
+        page.wait_for_timeout(900)
+        cur = self.current_model()
+        if cur != name:
+            # 个别行要点击父容器才生效
+            try:
+                parent = target.evaluate_handle(
+                    "el => el.closest('[class*=item-content]') || el.parentElement"
+                )
+                el = parent.as_element()
+                if el:
+                    el.click()
+                    page.wait_for_timeout(900)
+                    cur = self.current_model()
+            except Exception:
+                pass
+        if cur != name:
+            try:
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            raise RuntimeError(f"切换后显示的是：{cur or '空'}")
+        return cur
+
+    # ---------- 会话列表 / 切换 ----------
+    def sessions(self):
+        page = self._connect()
+        data = page.evaluate("""async (limit) => {
+            try {
+                const r = await window.wb.conversations.list({limit});
+                const items = (r && r.items) || [];
+                return items.map(c => ({
+                    id: c.id, title: c.title || '（无标题）',
+                    at: c.updatedAt || 0, space: c.spaceId || ''
+                }));
+            } catch (e) { return {error: String(e)}; }
+        }""", 60)
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(data["error"])
+        return data
+
+    def current_session(self):
+        page = self._connect()
+        try:
+            return page.evaluate("() => window.wb.conversations.currentId || ''")
+        except Exception:
+            return ""
+
+    def _cur_id(self, page):
+        try:
+            return str(page.evaluate("() => window.wb.conversations.currentId || ''"))
+        except Exception:
+            return ""
+
+    def _ensure_sidebar(self, page):
+        sb = page.query_selector(".conversation-sidebar")
+        if sb:
+            try:
+                if int(sb.evaluate("e => e.offsetWidth || 0")) > 60:
+                    return
+            except Exception:
+                pass
+        btn = page.query_selector("[aria-label='展开侧边栏']")
+        if btn:
+            btn.click()
+            page.wait_for_timeout(1200)
+
+    def open_session(self, sid):
+        page = self._connect()
+        title = ""
+        for c in self.sessions():
+            if str(c["id"]) == str(sid):
+                title = c["title"]
+                break
+        if not title:
+            raise RuntimeError(f"找不到 id={sid} 的会话")
+
+        self._ensure_sidebar(page)
+        hits = page.query_selector_all("[class*='titleStatic']")
+        targets = [h for h in hits if (h.inner_text() or "").strip() == title]
+        if not targets:
+            raise RuntimeError(f"侧边栏里没有「{title}」这一条")
+
+        for h in targets:
+            row = h.evaluate_handle("e => { let p = e; for (let i = 0; i < 4 && p.parentElement; i++) p = p.parentElement; return p; }").as_element()
+            (row or h).click()
+            for _ in range(10):
+                page.wait_for_timeout(300)
+                if self._cur_id(page) == str(sid):
+                    break
+            if self._cur_id(page) == str(sid):
+                if not page.query_selector(COMPOSER):
+                    raise RuntimeError("切换会话后没有找到输入框")
+                return True
+        raise RuntimeError(f"点了「{title}」但没切过去")
+
+
+    def _fail(self, t0, t0_ts, prompt, status, reason) -> Turn:
+        return Turn(
+            id="", agent=self.name, prompt=prompt, output="", status=status,
+            started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            duration_ms=int((time.time() - t0_ts) * 1000),
+            raw_ref="", extra={"reason": reason},
+        )
+
+    def close(self):
+        try:
+            if self._pw:
+                self._pw.stop()
+        except Exception:
+            pass

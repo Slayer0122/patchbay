@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patchbay"
+version = "0.1.0"
+description = "把 GUI-only AI harness 接成可观测、可重放、可编排的回合流"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [
+  { name = "Slayer0122", email = "507658606@qq.com" }
+]
+keywords = ["ai", "harness", "automation", "playwright", "cdp", "windows"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Win32 (MS Windows)",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: User Interfaces",
+]
+dependencies = [
+  "playwright>=1.40",
+  "pywebview>=5.0",
+  "pystray>=0.19",
+  "Pillow>=10.0",
+  "pythonnet>=3.0; sys_platform == 'win32'",
+]
+
+[tool.setuptools]
+packages = ["patchbay", "patchbay.adapters"]

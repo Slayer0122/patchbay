@@ -1,0 +1,33 @@
+Patchbay
+Copyright 2026 Slayer0122 <507658606@qq.com>
+
+This product is licensed under the Apache License, Version 2.0.
+You may obtain a copy of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+
+Unofficial / 非官方声明
+-----------------------
+
+Patchbay is an independent, unofficial project. It is not affiliated with,
+endorsed by, or sponsored by ByteDance (Doubao) or WorkBuddy, nor by any of
+their affiliates. "Doubao", "WorkBuddy" and all related product names and
+marks are the property of their respective owners.
+
+Patchbay automates desktop applications through their local debugging
+interfaces. Such automation may be subject to the terms of service of those
+applications. You are solely responsible for reviewing and complying with
+those terms before use.
+
+Patchbay 是独立的非官方项目，与豆包（字节跳动）、WorkBuddy 及其关联公司
+没有隶属、背书或赞助关系。相关产品名称与商标归各自权利人所有。
+
+Patchbay 通过本地调试接口操作第三方桌面应用，此类自动化行为可能受对应应用
+服务条款的约束。使用前请自行确认并遵守相关条款，风险自负。

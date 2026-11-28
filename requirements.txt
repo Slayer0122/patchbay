@@ -1,0 +1,7 @@
+# Windows 10/11，Python 3.10+（推荐 3.12）
+playwright>=1.40
+pywebview>=5.0
+pystray>=0.19
+Pillow>=10.0
+# pywebview 在 Windows 上用 EdgeChromium 渲染，需要 pythonnet
+pythonnet>=3.0; sys_platform == "win32"

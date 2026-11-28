@@ -1,0 +1,11 @@
+{
+  "workbuddy_exe": "C:\\Program Files\\WorkBuddy\\WorkBuddy.exe",
+  "doubao_exe": "C:\\Users\\<you>\\AppData\\Local\\Doubao\\Application\\app\\Doubao.exe",
+  "edge_exe": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "runtime_dir": ".runtime",
+  "ui_port": 8765,
+  "doubao_cdp_port": 9224,
+  "workbuddy_cdp_port": 9223,
+  "edge_cdp_port": 9222,
+  "leader_label": "组长（Codex）"
+}

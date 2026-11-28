@@ -1,0 +1,1271 @@
+"""Patchbay 本地 Web UI（v1）。
+
+启动：
+    python pb_web.py
+然后浏览器打开 http://127.0.0.1:8765
+"""
+
+import json
+import os
+import queue
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+from patchbay import relay, memory, auto as automode, config  # noqa: E402
+from patchbay.adapters.base import Turn  # noqa: E402
+from patchbay.store import RunStore  # noqa: E402
+
+PORT = config.UI_PORT
+WEB = str(config.WEB_DIR)
+LOCK = threading.Lock()
+WORKER = None   # 服务端只用一个 Worker，/api/sessions 也要借它的适配器
+
+STATE = {
+    "status": "未开始",
+    "run_id": "",
+    "bound": {},
+    "models": {"doubao": "", "workbuddy": ""},
+    "turns": [],
+    "speaker": "doubao",
+    "last_output": "",
+    "busy": False,
+    "busy_agent": None,
+    "busy_since": None,
+    "progress": None,
+    "stopping": False,
+    "pending": 0,
+    "worker_cmd": "",
+    "worker_since": None,
+    "auto": False,
+    "auto_rounds": 0,
+    "auto_max": automode.AUTO_MAX,
+    "auto_sign": 0,
+    "auto_stop": None,
+}
+
+# 模型选项缓存：打开一次 harness 菜单要几秒，10 分钟内直接复用
+MODEL_CACHE = {}
+MODEL_TTL = 600
+
+CMD = queue.Queue()
+CANCEL = threading.Event()
+STOP = threading.Event()
+
+# 组长（Codex 等外部接入方）凭据：本机文件，删掉即撤销，重启后重新生成。
+LEADER_LABEL = config.LEADER_LABEL
+LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
+
+# 老板专属操作：组长可以主持（绑定/续会/点名/读记录），但不能替老板拍板或改环境。
+LEADER_BLOCKED = {
+    "/api/new", "/api/stop", "/api/auto", "/api/retro",
+    "/api/memory", "/api/model", "/api/doubao_mode", "/api/approve",
+}
+
+
+def ensure_leader_token():
+    """准备组长凭据：优先环境变量，其次 .runtime/leader_token（没有就生成一个）。"""
+    tok = (os.environ.get("PB_LEADER_TOKEN") or "").strip()
+    if tok:
+        return tok
+    try:
+        with open(LEADER_TOKEN_FILE, encoding="utf-8") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except Exception:
+        pass
+    try:
+        os.makedirs(os.path.dirname(LEADER_TOKEN_FILE), exist_ok=True)
+        tok = secrets.token_urlsafe(32)
+        with open(LEADER_TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(tok + "\n")
+        return tok
+    except Exception:
+        return ""
+
+
+def current_leader_token():
+    """每次现读文件：删掉凭据文件即刻失效。"""
+    tok = (os.environ.get("PB_LEADER_TOKEN") or "").strip()
+    if tok:
+        return tok
+    try:
+        with open(LEADER_TOKEN_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def role_from_auth(header):
+    """没带 Authorization = 本机 UI（老板）；组长凭据 = leader；其他 = None（拒绝）。"""
+    raw = (header or "").strip()
+    if not raw:
+        return "boss"
+    if raw.lower().startswith("bearer "):
+        tok = raw[7:].strip()
+        expected = current_leader_token()
+        if tok and expected and secrets.compare_digest(tok, expected):
+            return "leader"
+    return None
+
+
+def role_say(role):
+    return (LEADER_LABEL if role == "leader" else "老板") + "说："
+
+
+def role_agent(role):
+    return "leader" if role == "leader" else "host"
+
+
+def auto_beep():
+    """自动任务收尾提示音：两声短音，播放失败不影响主流程。"""
+    try:
+        import winsound
+    except Exception:
+        return
+
+    def play():
+        try:
+            winsound.Beep(880, 140)
+            winsound.Beep(1320, 220)
+        except Exception:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            except Exception:
+                pass
+
+    threading.Thread(target=play, daemon=True).start()
+
+
+class Worker(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.adapters = {}
+        self.store = None
+        self._desk_up = False
+        self._desk_next_try = 0.0  # 桌面端拉起失败后的下次重试时间
+        self._desk_note = ""
+
+    def _ad(self, name):
+        if name == "doubao":
+            from patchbay import _desk
+            now = time.time()
+            # 每轮都验端口：桌面端随时可能退出，不能靠 10 秒缓存蒙混过去
+            up = _desk.port_alive(timeout=0.8)
+            if not up and now >= self._desk_next_try:
+                self._desk_next_try = now + 30
+                with LOCK:
+                    STATE["doubao_channel"] = "桌面端启动中…"
+                    if STATE["busy"]:
+                        STATE["status"] = "豆包桌面端启动中…"
+                try:
+                    ok, why = _desk.ensure(wait=60)
+                except Exception as exc:
+                    ok, why = False, str(exc)
+                self._desk_note = "" if ok else why
+                up = _desk.port_alive(timeout=0.8)
+                with LOCK:
+                    if STATE["busy"]:
+                        STATE["status"] = "doubao 正在生成…"
+            self._desk_up = up
+            cur = self.adapters.get(name)
+            if cur is not None and not str(getattr(cur, "cdp", "")).endswith(f":{config.DOUBAO_CDP_PORT}"):
+                # 旧版本可能缓存过网页版适配器，统一换回桌面版
+                self.adapters.pop(name, None)
+                relay._CACHE.pop(name, None)
+                with LOCK:
+                    MODEL_CACHE.pop(name, None)
+        if name not in self.adapters:
+            self.adapters[name] = relay.get_adapter(name)
+        if name == "doubao":
+            with LOCK:
+                if self._desk_up:
+                    STATE["doubao_channel"] = f"桌面版 {config.DOUBAO_CDP_PORT}"
+                elif self._desk_note:
+                    STATE["doubao_channel"] = "桌面端未就绪：" + self._desk_note[:80]
+                else:
+                    STATE["doubao_channel"] = "桌面端未就绪"
+        return self.adapters[name]
+
+    @staticmethod
+    def set_status(text):
+        with LOCK:
+            STATE["status"] = text
+
+    def run(self):
+        while True:
+            kind, payload = CMD.get()
+            # 每接一条新指令就解除"停止"状态，否则停止过后一条指令会被吞掉
+            CANCEL.clear()
+            if kind == "next" and payload.get("auto"):
+                with LOCK:
+                    auto_on = bool(STATE["auto"])
+                if not auto_on:
+                    continue        # 自动已关，丢掉排队的自动接力
+            with LOCK:
+                STATE["worker_cmd"] = kind
+                STATE["worker_since"] = time.time()
+            try:
+                if kind == "bind":
+                    self.on_bind(payload)
+                elif kind == "start":
+                    self.on_start(payload.get("topic", ""), payload.get("bind"),
+                                  payload.get("role") or "boss")
+                elif kind == "next":
+                    self.on_next(payload.get("interject", ""), payload.get("bind") or {},
+                                 payload.get("role") or "boss")
+                elif kind == "host":
+                    self.on_host(payload.get("text", ""), payload.get("agent") or "host")
+                elif kind == "new":
+                    self.on_new()
+                elif kind == "open":
+                    self.on_open(payload)
+                elif kind == "retro":
+                    self.on_retro()
+                elif kind == "sessions":
+                    self.on_sessions(payload)
+                elif kind == "models":
+                    self.on_models(payload)
+                elif kind == "model":
+                    self.on_model(payload)
+                elif kind == "doubao_mode":
+                    self.on_doubao_mode(payload)
+                elif kind == "recover":
+                    self.on_recover(payload)
+                elif kind == "noop":
+                    self.set_status("已停止")
+            except Exception as e:
+                self.set_status(f"错误：{e}")
+            finally:
+                with LOCK:
+                    STATE["worker_cmd"] = ""
+                    STATE["worker_since"] = None
+
+    def on_bind(self, name):
+        self.set_status(f"绑定 {name} …")
+        if name == "doubao":
+            from patchbay import _desk
+            ok, why = _desk.ensure()
+            if not ok:
+                with LOCK:
+                    STATE["bound"][name] = {"ok": False, "why": why}
+                    STATE["status"] = f"{name}：失败 {why}"
+                return
+            self.adapters.pop("doubao", None)   # 换了通道就重建适配器
+            relay._CACHE.pop("doubao", None)
+        ok, why = self._ad(name).ready()
+        with LOCK:
+            STATE["bound"][name] = {"ok": ok, "why": why}
+            STATE["status"] = f"{name}：{'已绑定' if ok else '失败 ' + why}"
+
+    def _host_turn(self, text: str, agent: str = "host"):
+        """主持人的话也作为一轮记进页面和流水：老板记 host，组长记 leader。"""
+        turn = Turn(
+            id="", agent=agent, prompt="", output=text, status="ok",
+            started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            duration_ms=0, raw_ref="", extra={},
+        )
+        if self.store:
+            self.store.save(turn)
+        with LOCK:
+            STATE["turns"].append({
+                "id": turn.id, "agent": agent, "status": "ok",
+                "output": text, "ms": 0, "reason": "", "prompt": "",
+            })
+        return turn
+
+    def on_host(self, text, agent="host"):
+        """HTTP 侧要往会议记录里补一条主持发言（如老板批准开工）时走这里。"""
+        text = (text or "").strip()
+        if text:
+            self._host_turn(text, agent=agent)
+
+    def on_start(self, topic, bind=None, role="boss"):
+        self.store = RunStore(ROOT)
+        # 记下这段话题绑的是两边哪个会话，重启后靠它把历史和 harness 对上
+        self.store.bind({
+            "topic": topic,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "ts": int(time.time()),
+            "bind": bind or {},
+        })
+        with LOCK:
+            STATE["run_id"] = self.store.run_id
+            STATE["turns"] = []
+            STATE["speaker"] = "workbuddy"
+            STATE["last_output"] = ""
+            STATE["busy"] = False
+            STATE["busy_agent"] = None
+            STATE["busy_since"] = None
+            STATE["progress"] = None
+            STATE["stopping"] = False
+            STATE["auto_rounds"] = 0
+            STATE["auto_sign"] = 0
+            STATE["auto_stop"] = None
+            STATE["status"] = f"开始，run={self.store.run_id}"
+        STOP.clear()
+        # 话题先给小陈；之后两人轮流接对方的原话。
+        leader = role == "leader"
+        self._host_turn(("话题：" if not leader else role_say(role)) + topic,
+                        agent=role_agent(role))
+        self._ask("workbuddy", (role_say(role) + topic) if leader else topic)
+
+    def on_doubao_mode(self, mode):
+        self.set_status(f"豆包切到 {mode} 模式…")
+        try:
+            from patchbay import _edge
+            ok = _edge.restart(mode)
+            with LOCK:
+                MODEL_CACHE.pop("doubao", None)
+            ad = self._ad("doubao")
+            ad._page = None      # 换了个浏览器，旧页面句柄作废
+            ok2, why = ad.ready()
+            with LOCK:
+                STATE["bound"]["doubao"] = {"ok": ok2, "why": why}
+                STATE["status"] = (f"豆包 {mode} 模式就绪" if (ok and ok2)
+                                   else f"豆包 {mode} 模式失败：{why if ok else '端口没起来'}")
+        except Exception as e:
+            with LOCK:
+                STATE["status"] = f"切换模式失败：{e}"
+
+    def on_sessions(self, payload):
+        target, ev, box = payload
+        try:
+            ad = self._ad(target)
+            box["items"] = ad.sessions()
+            box["current"] = ad.current_session()
+            try:
+                model = ad.current_model()
+            except Exception:
+                model = ""
+            with LOCK:
+                STATE["bound"][target] = {"ok": True, "why": "会话列表正常"}
+                if model:
+                    STATE["models"][target] = model
+        except Exception as e:
+            box["error"] = str(e)
+            with LOCK:
+                STATE["bound"][target] = {"ok": False, "why": str(e)[:120]}
+        finally:
+            ev.set()
+
+    def on_models(self, payload):
+        target, ev, box = payload
+        try:
+            ad = self._ad(target)
+            box["current"] = ad.current_model()
+            box["items"] = ad.models()
+            with LOCK:
+                STATE["models"][target] = box["current"]
+                MODEL_CACHE[target] = {"items": box["items"], "at": time.time()}
+        except Exception as e:
+            box["error"] = str(e)
+        finally:
+            ev.set()
+
+    def on_model(self, payload):
+        target, name, ev, box = payload
+        try:
+            ad = self._ad(target)
+            box["current"] = ad.set_model(name)
+            with LOCK:
+                STATE["models"][target] = box["current"]
+                STATE["status"] = f"{target} 模型：{box['current']}"
+        except Exception as e:
+            box["error"] = str(e)
+            with LOCK:
+                STATE["status"] = f"切换模型失败：{e}"
+        finally:
+            ev.set()
+
+    def on_open(self, payload):
+        target, sid = payload["target"], payload["id"]
+        self.set_status(f"切换 {target} 会话…")
+        try:
+            self._ad(target).open_session(sid)
+            with LOCK:
+                STATE["status"] = f"{target} 已切到会话 {sid}"
+        except Exception as e:
+            with LOCK:
+                STATE["status"] = f"切换失败：{e}"
+
+    def on_next(self, interject, bind=None, role="boss"):
+        raw_all = (interject or "").strip()
+        target, direct_text = relay.parse_mention(raw_all)
+        leader = role == "leader"
+        say = role_say(role)
+        host_agent = role_agent(role)
+
+        # 没有正在进行的 run：第一条消息直接开新会话，不再要求先点「开始」
+        if not self.store:
+            text = direct_text.strip() if target else raw_all
+            if not text:
+                self.set_status("输入一句话开始新对话")
+                return
+            self.store = RunStore(ROOT)
+            self.store.bind({
+                "topic": text,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "ts": int(time.time()),
+                "bind": bind or {},
+            })
+            with LOCK:
+                STATE["run_id"] = self.store.run_id
+                STATE["turns"] = []
+                STATE["speaker"] = "workbuddy"
+                STATE["last_output"] = ""
+                STATE["busy"] = False
+                STATE["busy_agent"] = None
+                STATE["busy_since"] = None
+                STATE["progress"] = None
+                STATE["stopping"] = False
+                STATE["auto_rounds"] = 0
+                STATE["auto_sign"] = 0
+                STATE["auto_stop"] = None
+                STATE["status"] = f"开始，run={self.store.run_id}"
+            STOP.clear()
+            if target:
+                self._host_turn(say + raw_all, agent=host_agent)
+                self._ask(target, (say + text) if leader else text, direct=True)
+            else:
+                self._host_turn(("话题：" if not leader else say) + text,
+                                agent=host_agent)
+                self._ask("workbuddy", (say + text) if leader else text)
+            return
+
+        # @某人 = 单聊：跳过模板包装，只发给他，另一个模型不动
+        if target:
+            text = direct_text.strip()
+            if not text:
+                self.set_status(f"@{target} 后面没有内容")
+                return
+            self._host_turn(say + raw_all, agent=host_agent)
+            self._ask(target, (say + text) if leader else text, direct=True)
+            return
+        with LOCK:
+            who = STATE["speaker"]
+            last = STATE["last_output"]
+            raw = raw_all
+            if raw:
+                # 老板/组长插话 = 新指令，轮数从这一轮重新算
+                STATE["auto_rounds"] = 0
+                STATE["auto_sign"] = 0
+                STATE["auto_stop"] = None
+        # 纯接力：对方原话直接发过去，只有插话时才附一句署名。
+        text = last.strip()
+        if raw:
+            text = (text + "\n\n" if text else "") + say + raw
+        if raw:
+            self._host_turn(say + raw, agent=host_agent)
+        if not text.strip():
+            self.set_status("没有可发送的内容")
+            return
+        self._ask(who, text)
+
+    def on_new(self):
+        """新对话：研讨会上一场有内容时先在后台安静复盘，再清空实时会话。"""
+        old = self.store
+        with LOCK:
+            turns = len(STATE["turns"])
+        # 复盘期间 run_id 还是旧的，前端用「新对话」占位屏蔽旧 run 的重新渲染
+        if old is not None and turns >= 2:
+            self.set_status("正在复盘上一场…")
+            self.on_retro(store=old, quiet=True)
+        self.store = None
+        with LOCK:
+            STATE["run_id"] = ""
+            STATE["turns"] = []
+            STATE["speaker"] = "doubao"
+            STATE["last_output"] = ""
+            STATE["busy"] = False
+            STATE["busy_agent"] = None
+            STATE["busy_since"] = None
+            STATE["progress"] = None
+            STATE["stopping"] = False
+            STATE["auto_rounds"] = 0
+            STATE["auto_sign"] = 0
+            STATE["auto_stop"] = None
+            STATE["status"] = "新对话，输入第一条消息开始"
+        STOP.clear()
+
+    @staticmethod
+    def _bound_sid(store, name):
+        try:
+            with open(os.path.join(store.dir, "bind.json"), encoding="utf-8") as f:
+                bind = (json.load(f) or {}).get("bind", {}) or {}
+            return str((bind.get(name) or {}).get("id") or "").strip()
+        except Exception:
+            return ""
+
+    def _set_progress(self, name, token, p):
+        with LOCK:
+            if STATE.get("busy_agent") != name:
+                return
+            if STATE.get("stopping"):
+                return
+            cur = STATE.get("progress") or {}
+            if cur.get("token") and cur["token"] != token:
+                return
+            q = dict(p or {})
+            q["agent"] = name
+            q["token"] = token
+            q["updated_at"] = time.time()
+            q["steps"] = (q.get("steps") or [])[:5]
+            if "started_at" not in q and cur.get("started_at"):
+                q["started_at"] = cur["started_at"]
+            STATE["progress"] = q
+
+    def _ask(self, name, text, direct=False, quiet=False, store=None, timeout=0):
+        # WorkBuddy / 豆包都可能跑长任务（抓日志、改代码）；统一给 15 分钟，
+        # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
+        timeout = timeout or 900
+        if CANCEL.is_set():
+            self.set_status("已停止")
+            STOP.clear()
+            return
+        STOP.clear()
+        run_store = store or self.store
+        token = uuid.uuid4().hex
+        started = time.time()
+        with LOCK:
+            auto_on = bool(STATE["auto"])
+            STATE["busy"] = True
+            STATE["busy_agent"] = name
+            STATE["busy_since"] = started
+            STATE["stopping"] = False
+            STATE["progress"] = {
+                "agent": name,
+                "token": token,
+                "started_at": started,
+                "phase": "waiting",
+                "label": "准备中",
+                "step": "",
+                "steps": [],
+                "source": "fallback",
+                "updated_at": started,
+            }
+        self.set_status(f"{name} 正在生成…")
+        t0 = started
+        handoff = None
+        try:
+            ad = self._ad(name)
+            # 两边都必须回到绑定的会话再发；切不过去就报错，不能发到当前碰巧打开的会话
+            if run_store is not None:
+                sid = self._bound_sid(run_store, name)
+                if sid:
+                    try:
+                        cur = str(ad.current_session() or "").strip()
+                    except Exception:
+                        cur = ""
+                    if cur != sid:
+                        try:
+                            ad.open_session(sid)
+                        except Exception as exc:
+                            raise RuntimeError(f"session_switch_failed: {exc}")
+                        try:
+                            cur2 = str(ad.current_session() or "").strip()
+                        except Exception:
+                            cur2 = ""
+                        if cur2 != sid:
+                            raise RuntimeError(
+                                f"session_switch_failed: 当前 {cur2 or '未知'} != 绑定 {sid}"
+                            )
+
+            def on_progress(p):
+                self._set_progress(name, token, p)
+
+            send_text = text
+            if not quiet:
+                # 记录里只留用户/对方的原话，约束只发给 harness
+                send_text = text.rstrip() + "\n\n" + relay.role_guard(name)
+                if auto_on:
+                    send_text += "\n\n" + relay.auto_guard()
+            turn = ad.ask(send_text, timeout=timeout, on_progress=on_progress,
+                          should_stop=STOP.is_set)
+            if not quiet:
+                turn.prompt = text
+                if auto_on:
+                    handoff = automode.parse_marker(turn.output)
+                    if handoff:
+                        turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
+                        turn.output = automode.strip_marker(turn.output)
+                        turn.extra["len"] = len(turn.output)
+        except Exception as exc:
+            turn = Turn(
+                id="", agent=name, prompt=text, output="", status="error",
+                started_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
+                ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                duration_ms=int((time.time() - t0) * 1000),
+                raw_ref="", extra={"reason": str(exc) or "adapter_error"},
+            )
+        finally:
+            with LOCK:
+                STATE["busy"] = False
+                STATE["busy_agent"] = None
+                STATE["busy_since"] = None
+                STATE["progress"] = None
+                STATE["stopping"] = False
+        if direct:
+            turn.extra["direct"] = True
+            turn.extra["mention"] = name
+        target = run_store
+        target.save(turn)
+        if quiet:
+            # 复盘跑在上一场的 store 上，不污染新对话的轮次与说话人
+            with LOCK:
+                if turn.status == "ok":
+                    STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+            with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
+                f.write(turn.output or "")
+            return turn
+        with LOCK:
+            STATE["turns"].append({
+                "id": turn.id, "agent": name, "status": turn.status,
+                "output": turn.output, "ms": turn.duration_ms,
+                "reason": turn.extra.get("reason", ""),
+                "prompt": text[:600],
+            })
+            # 指示灯只表示连接可用性：成功一轮能证明连接正常；
+            # 超时/生成失败不代表断联，不要把指示器染红。
+            if turn.status == "ok":
+                STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+            if turn.status == "ok":
+                STATE["last_output"] = turn.output
+                STATE["speaker"] = relay.other(name)
+                STATE["status"] = f"第 {len(STATE['turns'])} 轮完成，轮到 {STATE['speaker']}"
+            elif turn.status == "interrupted":
+                STATE["status"] = f"{name} 已停止"
+            else:
+                STATE["status"] = f"{name} {turn.status}：{turn.extra.get('reason','')}"
+        with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
+            f.write(turn.output or "")
+        with LOCK:
+            auto_now = bool(STATE["auto"])
+        if auto_now and not quiet and not direct:
+            self._auto_after(turn, handoff)
+        return turn
+
+    def _auto_stop(self, reason, detail=""):
+        with LOCK:
+            STATE["auto"] = False
+            STATE["auto_stop"] = {
+                "reason": reason,
+                "detail": (detail or "").strip()[:120],
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            tip = f"自动模式已停：{reason}"
+            if STATE["auto_stop"]["detail"]:
+                tip += f"（{STATE['auto_stop']['detail']}）"
+            STATE["status"] = tip
+        auto_beep()
+
+    def _auto_after(self, turn, handoff):
+        """自动模式：本轮成功后决定继续接力还是停。"""
+        with LOCK:
+            if not STATE["auto"]:
+                return
+            if turn.status != "ok":
+                reason = f"回合 {turn.status}"
+                detail = str(turn.extra.get("reason") or "")
+                rounds = STATE["auto_rounds"]
+                max_rounds = STATE["auto_max"]
+            else:
+                rounds = int(STATE["auto_rounds"]) + 1
+                STATE["auto_rounds"] = rounds
+                max_rounds = int(STATE["auto_max"] or automode.AUTO_MAX)
+        if turn.status != "ok":
+            self._auto_stop(reason, detail)
+            return
+
+        decision = handoff or automode.fallback_stop(turn.output)
+        if decision:
+            kind, detail = decision
+            if kind == "boss":
+                self._auto_stop("等老板", detail)
+                return
+            if kind == "agree":
+                with LOCK:
+                    if not STATE["auto"]:
+                        return
+                    STATE["auto_sign"] = int(STATE["auto_sign"] or 0) + 1
+                    sign = STATE["auto_sign"]
+                if sign >= 2:
+                    self._auto_stop("双方一致", detail)
+                    return
+            else:
+                with LOCK:
+                    STATE["auto_sign"] = 0
+        else:
+            with LOCK:
+                STATE["auto_sign"] = 0
+
+        if rounds >= max_rounds:
+            self._auto_stop(f"达到 {max_rounds} 轮上限")
+            return
+
+        with LOCK:
+            if not STATE["auto"]:
+                return
+        CMD.put(("next", {"interject": "", "bind": {}, "auto": True}))
+
+    def on_recover(self, payload):
+        """补抓：回合因“没抓到文本”超时后，从页面把已有的回答取回来写回记录。"""
+        rid, tid = payload.get("run_id", ""), payload.get("tid", "")
+        with LOCK:
+            if STATE["run_id"] != rid:
+                return
+        store = RunStore(ROOT, run_id=rid)
+        path = os.path.join(store.dir, "turns", f"{tid}.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            return
+        name = raw.get("agent", "")
+        if name != "doubao":
+            return
+        if raw.get("status") != "timeout" or (raw.get("output") or "").strip():
+            return
+        try:
+            ad = self._ad(name)
+            fetch = getattr(ad, "fetch", None)
+            if not callable(fetch):
+                return
+            sid = self._bound_sid(store, name)
+            if sid:
+                cur = str(ad.current_session() or "")
+                if cur != sid:
+                    # 页面已经切走，不能为了补旧回合把当前会话拽回去
+                    RECOVER[f"{rid}/{tid}"] = {
+                        "tries": RECOVER_MAX, "first": time.time(), "gave_up": True,
+                    }
+                    with LOCK:
+                        if STATE["run_id"] == rid:
+                            STATE["status"] = f"{tid} 所在会话已切走，放弃补抓"
+                    return
+            prior = []
+            for it in RunStore.load_turns(ROOT, rid):
+                if it.get("id") == tid:
+                    break
+                if it.get("agent") == name:
+                    prior.append(it.get("prompt") or "")
+            out = fetch(raw.get("prompt") or "", prior_prompts=prior)
+        except Exception:
+            out = ""
+        if not out:
+            with LOCK:
+                if STATE["run_id"] == rid:
+                    STATE["status"] = f"{tid} 暂未抓到，稍后重试"
+            return
+        extra = dict(raw.get("extra") or {})
+        reason = str(extra.get("reason") or "")
+        extra.update({
+            "len": len(out),
+            "reason": "",
+            "recovered": True,
+            "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "original_status": "timeout",
+            "original_reason": reason,
+        })
+        store.patch_turn(tid, output=out, status="ok", extra=extra)
+        store.rebuild_transcript()
+        with open(os.path.join(store.dir, "raw", f"{tid}.txt"), "w", encoding="utf-8") as f:
+            f.write(out)
+        with LOCK:
+            if STATE["run_id"] != rid:
+                return
+            arr = STATE["turns"]
+            idx = next((i for i, x in enumerate(arr) if x.get("id") == tid), -1)
+            if idx >= 0:
+                arr[idx].update({"status": "ok", "output": out, "reason": ""})
+            STATE["status"] = f"已自动补抓 {tid}（{len(out)} 字）"
+            # 补的是最后一轮：接着往下轮，否则下一条会拿旧话重发
+            if idx >= 0 and idx == len(arr) - 1:
+                STATE["last_output"] = out
+                STATE["speaker"] = relay.other(name)
+                STATE["status"] = f"已自动补抓 {tid}，轮到 {STATE['speaker']}"
+
+    def on_retro(self, store=None, quiet=False):
+        """研讨会结束：两个模型各写三条复盘，追加到角色成长记录。"""
+        store = store or self.store
+        if not store:
+            self.set_status("还没有可复盘的研讨会")
+            return
+        topic = ""
+        try:
+            with open(os.path.join(store.dir, "bind.json"), encoding="utf-8") as f:
+                topic = json.load(f).get("topic", "")
+        except Exception:
+            pass
+        if not quiet:
+            with LOCK:
+                speaker = STATE["speaker"]
+                last = STATE["last_output"]
+        results = {}
+        for name in ("doubao", "workbuddy"):
+            self.set_status(f"复盘：{name} 正在写成长记录…")
+            try:
+                turn = self._ask(name, relay.retro_prompt(name),
+                                 direct=True, quiet=quiet, store=store, timeout=90)
+            except Exception as e:
+                results[name] = f"error: {e}"
+                continue
+            if turn and turn.status == "ok" and (turn.output or "").strip():
+                try:
+                    memory.append_growth(name, topic or "未命名", turn.output)
+                    results[name] = "ok"
+                except Exception as e:
+                    results[name] = f"write_error: {e}"
+            else:
+                results[name] = turn.status if turn else "fail"
+        if quiet:
+            self.set_status("上一场复盘完成，可以开始新对话")
+            return
+        with LOCK:
+            STATE["speaker"] = speaker
+            STATE["last_output"] = last
+            STATE["status"] = "复盘完成：" + "，".join(f"{n}={r}" for n, r in results.items())
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _role(self):
+        """本机 UI 不带凭据=老板；带组长凭据=leader；错误凭据=拒绝。"""
+        return role_from_auth(self.headers.get("Authorization") or "")
+
+    def _local_request_ok(self):
+        """只接受本机 UI 的请求：Host 必须是 127.0.0.1/localhost，
+        浏览器带 Origin 时必须同源。挡住 DNS rebinding 与跨站 POST。"""
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and host not in hosts:
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in {f"http://{h}" for h in hosts}:
+            return False
+        return True
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._local_request_ok():
+            self._json({"ok": False, "error": "forbidden origin"}, 403)
+            return
+        path = self.path.split("?")[0]
+        role = self._role()
+        if path.startswith("/api/") and role is None:
+            self._json({"ok": False, "error": "凭据无效"}, 401)
+            return
+        if path in ("/", "/index.html"):
+            with open(os.path.join(WEB, "index.html"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/api/sessions":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            target = (q.get("target") or [""])[0]
+            if target not in ("doubao", "workbuddy"):
+                self._json({"error": "unknown target"}, 400)
+                return
+            # Playwright 的同步对象只能在创建它的线程里用，所以借 worker 线程跑
+            ev = threading.Event()
+            box = {}
+            CMD.put(("sessions", (target, ev, box)))
+            ev.wait(25)
+            if not box:
+                self._json({"ok": False, "error": "后台忙，等一轮跑完再刷新"})
+                return
+            if "error" in box:
+                self._json({"ok": False, "error": box["error"]})
+                return
+            self._json({"ok": True, "items": box["items"], "current": box["current"]})
+            return
+        if path == "/api/models":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            target = (q.get("target") or [""])[0]
+            if target not in ("doubao", "workbuddy"):
+                self._json({"error": "unknown target"}, 400)
+                return
+            refresh = (q.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
+            if not refresh:
+                with LOCK:
+                    c = MODEL_CACHE.get(target)
+                    if c and c.get("items") and time.time() - c.get("at", 0) < MODEL_TTL:
+                        self._json({"ok": True,
+                                    "current": STATE["models"].get(target, ""),
+                                    "items": c["items"], "cached": True})
+                        return
+            ev = threading.Event()
+            box = {}
+            CMD.put(("models", (target, ev, box)))
+            ev.wait(20)
+            if not box:
+                self._json({"ok": False, "error": "后台忙，等一轮跑完再试"})
+                return
+            if "error" in box:
+                self._json({"ok": False, "error": box["error"]})
+                return
+            self._json({"ok": True, "current": box.get("current", ""),
+                        "items": box.get("items", []), "cached": False})
+            return
+        if path == "/api/memory":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            kind = (q.get("kind") or ["agent"])[0]
+            target = (q.get("target") or [""])[0]
+            if kind == "project":
+                text = memory.read("projects", memory.DEFAULT_PROJECT)
+            elif kind == "agent" and target in ("doubao", "workbuddy"):
+                text = memory.read("agents", target)
+            else:
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            self._json({"ok": True, "kind": kind, "target": target, "text": text})
+            return
+        if path == "/api/state":
+            with LOCK:
+                STATE["pending"] = CMD.qsize()
+                data = dict(STATE)
+            data["role"] = role
+            self._json(data)
+            return
+        if path == "/api/runs":
+            self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
+            return
+        if path == "/api/run":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            rid = (q.get("id") or [""])[0]
+            if not rid:
+                self._json({"ok": False, "error": "缺 id"}, 400)
+                return
+            meta = {}
+            try:
+                with open(os.path.join(ROOT, "runs", rid, "bind.json"), encoding="utf-8") as f:
+                    meta = json.load(f)
+            except Exception:
+                meta = {}
+            self._json({"ok": True, "run_id": rid, "bind": meta.get("bind", {}),
+                        "turns": RunStore.load_turns(ROOT, rid)})
+            return
+        self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if not self._local_request_ok():
+            self._json({"ok": False, "error": "forbidden origin"}, 403)
+            return
+        path = self.path.split("?")[0]
+        role = self._role()
+        if role is None:
+            self._json({"ok": False, "error": "凭据无效"}, 401)
+            return
+        if role == "leader" and path in LEADER_BLOCKED:
+            self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            payload = {}
+
+        if path == "/api/bind":
+            with LOCK:
+                MODEL_CACHE.pop(payload.get("target", ""), None)
+            CMD.put(("bind", payload.get("target", "")))
+        elif path == "/api/model":
+            target = payload.get("target", "")
+            name = (payload.get("name") or "").strip()
+            if target not in ("doubao", "workbuddy") or not name:
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            ev = threading.Event()
+            box = {}
+            CMD.put(("model", (target, name, ev, box)))
+            ev.wait(20)
+            if not box:
+                self._json({"ok": False, "error": "后台忙，等一轮跑完再试"})
+                return
+            if "error" in box:
+                self._json({"ok": False, "error": box["error"]})
+                return
+            self._json({"ok": True, "current": box.get("current", "")})
+            return
+        elif path == "/api/auto":
+            on = bool(payload.get("on"))
+            with LOCK:
+                STATE["auto"] = on
+                STATE["auto_rounds"] = 0
+                STATE["auto_sign"] = 0
+                STATE["auto_stop"] = None
+                STATE["status"] = "自动模式已开启" if on else "自动模式已关闭"
+            self._json({"ok": True, "auto": on})
+            return
+        elif path == "/api/memory":
+            kind = payload.get("kind")
+            target = payload.get("target", "")
+            text = payload.get("text", "")
+            if not isinstance(text, str):
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            try:
+                if kind == "project":
+                    memory.write("projects", memory.DEFAULT_PROJECT, text)
+                elif kind == "agent" and target in ("doubao", "workbuddy"):
+                    memory.write("agents", target, text)
+                else:
+                    self._json({"ok": False, "error": "参数不对"}, 400)
+                    return
+            except ValueError as e:
+                self._json({"ok": False, "error": str(e)}, 400)
+                return
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, 500)
+                return
+            self._json({"ok": True})
+            return
+        elif path == "/api/start":
+            topic = (payload.get("topic") or "").strip()
+            if not topic:
+                self._json({"error": "空话题"}, 400)
+                return
+            # 开新话题是权威指令：清掉队列里的一切，解除停止状态
+            while not CMD.empty():
+                try:
+                    CMD.get_nowait()
+                except queue.Empty:
+                    break
+            CANCEL.clear()
+            CMD.put(("start", {"topic": topic, "bind": payload.get("bind"),
+                               "role": role}))
+        elif path == "/api/doubao_mode":
+            m = payload.get("mode", "")
+            if m not in ("headless", "visible"):
+                self._json({"ok": False, "error": "mode 只能 headless / visible"}, 400)
+                return
+            CMD.put(("doubao_mode", m))
+        elif path == "/api/open":
+            target = payload.get("target", "")
+            sid = payload.get("id", "")
+            if target not in ("doubao", "workbuddy") or not sid:
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            CMD.put(("open", {"target": target, "id": sid}))
+        elif path == "/api/retro":
+            with LOCK:
+                rid = STATE["run_id"]
+            if not rid:
+                self._json({"ok": False, "error": "还没有可复盘的研讨会"}, 400)
+                return
+            CMD.put(("retro", {}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/next":
+            with LOCK:
+                busy = STATE["busy"]
+            if not CMD.empty():
+                self._json({"ok": False, "error": "已有一条指令在排队"}, 409)
+                return
+            CMD.put(("next", {
+                "interject": payload.get("interject", ""),
+                "bind": payload.get("bind") or {},
+                "role": role,
+            }))
+            if busy:
+                self._json({"ok": True, "queued": True})
+                return
+        elif path == "/api/approve":
+            # 老板专属：把「批准开工」记进当前会议，作为最终裁定的服务端凭据。
+            note = (payload.get("note") or "").strip()
+            with LOCK:
+                rid = STATE["run_id"]
+            if not rid:
+                self._json({"ok": False, "error": "还没有进行中的会议"}, 400)
+                return
+            CMD.put(("host", {
+                "text": "老板批准开工" + (("：" + note) if note else ""),
+                "agent": "host",
+            }))
+            self._json({"ok": True})
+            return
+        elif path == "/api/new":
+            # 新对话是权威指令：丢掉排队，下一条消息重新开 run
+            while not CMD.empty():
+                try:
+                    CMD.get_nowait()
+                except queue.Empty:
+                    break
+            CANCEL.clear()
+            CMD.put(("new", {}))
+        elif path == "/api/stop":
+            while not CMD.empty():
+                try:
+                    CMD.get_nowait()
+                except queue.Empty:
+                    break
+            stopping = False
+            with LOCK:
+                stopping = bool(STATE["busy"])
+                if stopping:
+                    STATE["stopping"] = True
+                    p = STATE.get("progress")
+                    if p:
+                        p = dict(p)
+                        p["phase"] = "stopping"
+                        p["label"] = "正在停止"
+                        p["step"] = ""
+                        p["source"] = "fallback"
+                        STATE["progress"] = p
+            CANCEL.set()
+            STOP.set()
+            CMD.put(("noop", ""))
+            self._json({"ok": True, "stopping": stopping})
+            return
+        else:
+            self._json({"error": "not found"}, 404)
+            return
+        self._json({"ok": True})
+
+
+DESK_LOG = str(config.RUNTIME_DIR / "desk.log")
+WATCHDOG = {"started": False}
+RECOVER = {}             # "run_id/tid" -> {"tries", "next", "first", "gave_up"}
+RECOVER_MAX = 60         # 单条最多试 60 次
+RECOVER_TTL = 30 * 60    # 超过 30 分钟不再试
+
+
+def _desk_log(msg):
+    try:
+        os.makedirs(os.path.dirname(DESK_LOG), exist_ok=True)
+        with open(DESK_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
+
+def _desk_watchdog():
+    """豆包桌面端掉线就自动拉回来，并把掉线/恢复时间记进 desk.log。"""
+    from patchbay import _desk
+    was_up = True
+    while True:
+        time.sleep(5)
+        try:
+            up = _desk.port_alive(timeout=0.5)
+        except Exception:
+            up = False
+        if up:
+            was_up = True
+            continue
+        if was_up:
+            _desk_log(f"{config.DOUBAO_CDP_PORT} 掉线，开始拉起桌面端")
+            was_up = False
+        try:
+            ok, why = _desk.ensure(wait=45)
+        except Exception as e:
+            ok, why = False, str(e)
+        _desk_log(f"桌面端拉起{'成功' if ok else '失败：' + why}")
+        if ok:
+            was_up = True
+        else:
+            time.sleep(30)
+
+
+def _recover_watchdog():
+    """定时扫描当前 run：豆包回合超时且没文本时，自动从页面补抓。
+
+    ask() 在 15 分钟到期才落盘，所以这里补的是“回答其实已经生成、
+    只是当时没匹配上”的那一类。补抓走 Worker 队列，不并发操作页面。
+    """
+    while True:
+        time.sleep(15)
+        try:
+            with LOCK:
+                rid = STATE.get("run_id") or ""
+                busy = bool(STATE.get("busy"))
+                turns = list(STATE.get("turns") or [])
+            if not rid or busy or not CMD.empty() or STOP.is_set():
+                continue
+            now = time.time()
+            for t in reversed(turns):     # 最新的超时回合最可能还在页面上
+                if t.get("agent") != "doubao":
+                    continue
+                if t.get("status") != "timeout" or (t.get("output") or "").strip():
+                    continue
+                k = f"{rid}/{t.get('id')}"
+                st = RECOVER.setdefault(k, {"tries": 0, "first": now})
+                if st["tries"] >= RECOVER_MAX or now - st["first"] > RECOVER_TTL:
+                    if not st.get("gave_up"):
+                        st["gave_up"] = True
+                        with LOCK:
+                            STATE["status"] = (
+                                f"{t.get('id')} 自动补抓失败，回答可能已不在页面上"
+                            )
+                    continue
+                if now < st.get("next", 0):
+                    continue
+                st["tries"] += 1
+                st["next"] = now + (15 if st["tries"] <= 8 else 60)
+                with LOCK:
+                    STATE["status"] = f"豆包上一条超时，正在自动补抓 {t.get('id')}…"
+                CMD.put(("recover", {"run_id": rid, "tid": t.get("id")}))
+                break
+        except Exception:
+            pass
+
+
+def start_server(port=None):
+    """起服务并把 serve_forever 丢到后台线程，返回 srv。桌面壳用这个。"""
+    global WORKER
+    memory.ensure()
+    os.makedirs(config.RUNTIME_DIR, exist_ok=True)
+    try:
+        from patchbay import _edge
+        STATE["doubao_mode"] = _edge.mode()
+    except Exception:
+        STATE["doubao_mode"] = "visible"
+    WORKER = Worker()
+    WORKER.start()
+    ensure_leader_token()
+    if not WATCHDOG["started"]:
+        WATCHDOG["started"] = True
+        threading.Thread(target=_desk_watchdog, daemon=True).start()
+        threading.Thread(target=_recover_watchdog, daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", port or PORT), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"Patchbay UI: http://127.0.0.1:{port or PORT}", flush=True)
+    print("组长凭据：" + ("环境变量 PB_LEADER_TOKEN"
+                       if os.environ.get("PB_LEADER_TOKEN") else LEADER_TOKEN_FILE),
+          flush=True)
+    return srv
+
+
+def main():
+    start_server()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
