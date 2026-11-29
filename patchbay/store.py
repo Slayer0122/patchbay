@@ -3,7 +3,33 @@
 import json
 import os
 import re
+import threading
 import time
+
+_RUN_ID_LOCK = threading.Lock()
+_RUN_ID_STAMP = ""
+_RUN_ID_SEQ = 0
+
+
+def fork_enabled() -> bool:
+    """分叉/合并特性总开关；默认关闭，老路径行为不变。"""
+    return (os.environ.get("PB_FORK") or "").strip() == "1"
+
+
+def _new_run_id(root: str) -> str:
+    """PB_FORK=1 时的 run_id：秒级时间 + 三位毫秒 + 同毫秒递增序号。"""
+    global _RUN_ID_STAMP, _RUN_ID_SEQ
+    with _RUN_ID_LOCK:
+        now = time.time()
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{int(now * 1000) % 1000:03d}"
+        if stamp != _RUN_ID_STAMP:
+            _RUN_ID_STAMP = stamp
+            _RUN_ID_SEQ = 0
+        while True:
+            _RUN_ID_SEQ += 1
+            rid = f"{stamp}-{_RUN_ID_SEQ}"
+            if not os.path.isdir(os.path.join(root, "runs", rid)):
+                return rid
 
 
 def _clean_title(raw: str, limit: int = 20) -> str:
@@ -17,10 +43,16 @@ def _clean_title(raw: str, limit: int = 20) -> str:
 
 class RunStore:
     def __init__(self, root: str, run_id: str | None = None):
-        self.run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
+        self.fork = fork_enabled()
+        self.run_id = run_id or (
+            _new_run_id(root) if self.fork else time.strftime("%Y%m%d-%H%M%S")
+        )
         self.dir = os.path.join(root, "runs", self.run_id)
         os.makedirs(os.path.join(self.dir, "turns"), exist_ok=True)
         os.makedirs(os.path.join(self.dir, "raw"), exist_ok=True)
+        if self.fork:
+            os.makedirs(os.path.join(self.dir, "snapshots"), exist_ok=True)
+            os.makedirs(os.path.join(self.dir, "merges"), exist_ok=True)
         self.n = 0
 
     def save(self, turn) -> str:
