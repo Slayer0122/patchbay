@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0c0e">
 <title>赞助 Patchbay · 跳线盘</title>
-<meta name="description" content="Patchbay 的赞助页：微信赞赏码、档位说明，以及付款后留名的登记入口。">
+<meta name="description" content="Patchbay 的赞助页：微信赞赏码、档位说明，以及付款后发邮件留名的入口。">
 <style>
   :root {
     --bg: #0b0c0e;
@@ -124,6 +124,19 @@
     width: 5px; height: 5px; border-radius: 2px; background: var(--green-deep);
   }
 
+  .wall { margin-top: 8px; }
+  .wall-row {
+    display: flex; flex-wrap: wrap; gap: 3px 10px; align-items: baseline;
+    padding: 11px 0; border-bottom: 1px dashed var(--line);
+  }
+  .wall-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .wall-name { color: var(--fg); font-weight: 600; font-size: 13.5px; }
+  .wall-name a { color: var(--fg); }
+  .wall-name a:hover { color: var(--green); }
+  .wall-meta { color: var(--mut); font: 10.5px/1.5 var(--mono); letter-spacing: .04em; }
+  .wall-msg { flex-basis: 100%; color: var(--dim); font-size: 12.5px; }
+  .wall-empty { color: var(--mut); font-size: 13px; }
+
   .quote {
     margin: 6px 0 18px; padding: 12px 16px; border-left: 2px solid var(--gold);
     background: #14130f; border-radius: 0 10px 10px 0;
@@ -201,7 +214,7 @@
       <div class="steps">
         <span><b>1</b>扫码</span>
         <span><b>2</b>付款，备注留名</span>
-        <span><b>3</b>回来点一下，登记</span>
+        <span><b>3</b>发邮件留名</span>
       </div>
     </section>
 
@@ -210,8 +223,8 @@
       <div class="pay-info">
         <h2>微信赞赏码</h2>
         <p>金额随意，预设 <span class="amounts">1 / 6 / 10 / 20 / 50 / 100</span> 元。</p>
-        <p>想进名单，付款备注里写一句名字；忘了写也没事，付完点下面。</p>
-        <a class="btn" href="#/thanks">我付好了，去留名 →</a>
+        <p>想进名单，付款备注里写一句名字；忘了写也没事，付完把昵称和主页发到 <a href="mailto:507658606@qq.com">507658606@qq.com</a>。</p>
+        <a class="btn" href="#/thanks">我付好了，去发邮件 →</a>
         <p class="tiny">微信赞赏码没有支付回调，网页不会自动知道你付了——这一步只能你自己点，不用截图。</p>
       </div>
     </section>
@@ -220,59 +233,67 @@
       <h2 class="sec">档位</h2>
       <p class="muted">一次性赞赏，不是订阅。金额只是预设，给多给少都记同一个名字。</p>
       <table>
-        <thead><tr><th>金额</th><th>名单里的样子</th></tr></thead>
+        <thead><tr><th>金额</th><th>名单里会显示</th></tr></thead>
         <tbody>
           <tr><td>¥1 / 6 / 10</td><td>名字进名单</td></tr>
-          <tr><td>¥20 / 50</td><td>名字进名单，可带一个链接</td></tr>
-          <tr><td>¥100</td><td>名单置顶，Issue 优先看（不承诺工期）</td></tr>
+          <tr><td>¥20 / 50</td><td>名字进名单，还能挂一个主页链接（GitHub 主页或博客）</td></tr>
+          <tr><td>¥100</td><td>名单排在最前面；你提的问题会先看，不保证多久修好</td></tr>
         </tbody>
       </table>
-      <p class="tiny">学生党不用给，提一个能复现的 Issue 就是帮忙。</p>
+      <p class="tiny">学生党不用给，提一个能复现的问题就是帮忙。</p>
     </section>
 
     <section class="card">
       <h2 class="sec">规则</h2>
       <ul class="rules">
-        <li>不想公开就写「匿名老板」，名单照记，不写链接。</li>
+        <li>不想公开就写「匿名老板」，名单照记，不挂主页链接。</li>
         <li>只记名字、档位、时间和你愿意留的一句话；金额不进仓库。</li>
         <li>赞助不换功能排期，也不换代码评审的宽松程度。</li>
         <li>反悔随时说，名单当天撤，不用解释。</li>
       </ul>
     </section>
+
+    <section class="card">
+      <h2 class="sec">赞助者</h2>
+      <div class="wall" id="wall">
+        <p class="wall-empty">名单读取中…</p>
+      </div>
+      <p class="tiny" id="wall-note">名单按加入顺序排列，最后更新于加载时。</p>
+    </section>
   </main>
 
-  <!-- ===== 视图：感谢 / 留名 ===== -->
+  <!-- ===== 视图：感谢 / 邮件留名 ===== -->
   <main class="view" id="view-thanks" hidden>
     <section class="hero">
       <div class="eyebrow">Thanks · 谢谢</div>
-      <h1>钱收到了，<br>名字还想听你自己说。</h1>
-      <p class="lead">名单是我手动加的，不会自动出现。核对完微信账单，我就把你写进去。</p>
+      <h1>谢谢，<br>名字还想听你自己说。</h1>
+      <p class="lead">名单是我手动加的，不会自动出现。核对完微信账单，我就把你写进去。把下面的内容发到 507658606@qq.com 就行。</p>
     </section>
 
     <section class="card">
-      <h2 class="sec">留个名字</h2>
+      <h2 class="sec">把名字发我邮箱</h2>
       <form id="form" novalidate>
         <label>称呼
           <input id="f-name" type="text" maxlength="24" placeholder="名字或昵称；留空就写「匿名老板」" autocomplete="nickname">
         </label>
-        <label>主页链接（可选）
-          <input id="f-url" type="url" maxlength="200" placeholder="https://github.com/yourname" autocomplete="url">
+        <label>主页链接（可选，会挂在名单里的名字上）
+          <input id="f-url" type="url" maxlength="200" placeholder="https://github.com/你的名字" autocomplete="url">
         </label>
         <label>想留一句话（可选）
           <textarea id="f-msg" rows="2" maxlength="60" placeholder="一句会出现在名单留言栏的话"></textarea>
         </label>
         <label class="check"><input id="f-anon" type="checkbox"> 匿名，只写「匿名老板」</label>
         <div class="actions">
-          <button class="btn" type="submit">生成赞助登记 →</button>
+          <button class="btn" type="submit">发邮件登记 →</button>
           <button class="btn ghost" type="button" id="copy">复制登记内容</button>
         </div>
-        <p class="tiny">「生成赞助登记」会打开 GitHub 新建 Issue 页面，内容已经填好，点 Submit 就发给我。没登录 GitHub 的话，点「复制」发邮件到 507658606@qq.com 也一样。</p>
+        <p class="tiny">点「发邮件登记」会打开你的邮箱，收件人是 <a href="mailto:507658606@qq.com">507658606@qq.com</a>，标题和正文已经填好。没装邮箱或打不开，就点「复制登记内容」，自己粘到邮件或微信发我。</p>
       </form>
     </section>
 
     <section class="card">
       <h2 class="sec">名单在哪看</h2>
-      <p class="muted">项目里的 <a href="SPONSORS.md">docs/SPONSORS.md</a> 和应用顶部「赞助」面板，都读同一份 <span class="amounts">docs/sponsors.json</span>。</p>
+      <p class="muted">项目里的 <a href="https://github.com/Slayer0122/patchbay/blob/main/docs/SPONSORS.md">docs/SPONSORS.md</a> 和应用顶部「赞助」面板，都读同一份 <span class="amounts">docs/sponsors.json</span>。</p>
       <p class="muted">改主意了、想撤名字，发邮件说一声，当天处理。</p>
       <a class="btn ghost" href="#/">← 回到赞助页</a>
     </section>
@@ -280,7 +301,7 @@
 
   <footer>
     <a href="https://github.com/Slayer0122/patchbay">项目主页</a>
-    <a href="SPONSORS.md">文字版赞助页</a>
+    <a href="https://github.com/Slayer0122/patchbay/blob/main/docs/SPONSORS.md">文字版赞助页</a>
     <a href="https://github.com/Slayer0122/patchbay/blob/main/LICENSE">Apache-2.0</a>
     <span class="sp"></span>
     <span>507658606@qq.com</span>
@@ -322,32 +343,32 @@
   function payload() {
     var anon = anonEl.checked;
     var name = anon ? '匿名老板' : (nameEl.value.trim() || '匿名老板');
-    var url = urlEl.value.trim();
+    var url = anon ? '' : urlEl.value.trim();
     var msg = msgEl.value.trim();
     var title = '[赞助] ' + name;
     var lines = ['赞助登记（微信赞赏码）', '', '称呼：' + name];
     if (url) lines.push('主页：' + url);
     if (msg) lines.push('留言：' + msg);
-    lines.push('', '（提交后由作者核对账单，手动写进 docs/sponsors.json）');
+    lines.push('', '（这封邮件由赞助页生成，作者核对账单后手动写进名单）');
     return { title: title, body: lines.join('\n') };
   }
 
-  function issueUrl(p) {
-    return 'https://github.com/Slayer0122/patchbay/issues/new?title=' +
+  function mailtoUrl(p) {
+    return 'mailto:507658606@qq.com?subject=' +
       encodeURIComponent(p.title) + '&body=' + encodeURIComponent(p.body);
   }
 
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     var p = payload();
-    window.open(issueUrl(p), '_blank', 'noopener');
-    toast('已打开 GitHub 登记页');
+    window.location.href = mailtoUrl(p);
+    toast('已打开邮件，点发送就行');
   });
 
   document.getElementById('copy').addEventListener('click', function () {
     var p = payload();
     var text = p.title + '\n\n' + p.body;
-    var done = function () { toast('已复制，发邮件给 507658606@qq.com 就行'); };
+    var done = function () { toast('已复制，粘到邮件里发到 507658606@qq.com 就行'); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, function () { fallback(text, done); });
     } else {
@@ -372,6 +393,80 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { toastEl.classList.remove('show'); }, 2400);
   }
+
+  /* 公开名单：读同一份 docs/sponsors.json */
+  (function () {
+    var wall = document.getElementById('wall');
+    var note = document.getElementById('wall-note');
+    if (!wall) return;
+
+    function row(it) {
+      var r = document.createElement('div');
+      r.className = 'wall-row';
+
+      var n = document.createElement('span');
+      n.className = 'wall-name';
+      var name = String(it.name || '').trim();
+      var url = String(it.url || '').trim();
+      if (/^https?:\/\//i.test(url)) {
+        var a = document.createElement('a');
+        a.href = url;
+        a.target = '_blank';
+        a.rel = 'noreferrer noopener';
+        a.textContent = name;
+        n.appendChild(a);
+      } else {
+        n.textContent = name;
+      }
+      r.appendChild(n);
+
+      if (it.tier) {
+        var t = document.createElement('span');
+        t.className = 'wall-meta';
+        t.textContent = String(it.tier);
+        r.appendChild(t);
+      }
+      if (it.since) {
+        var s = document.createElement('span');
+        s.className = 'wall-meta';
+        s.textContent = String(it.since);
+        r.appendChild(s);
+      }
+      if (it.message) {
+        var m = document.createElement('span');
+        m.className = 'wall-msg';
+        m.textContent = String(it.message);
+        r.appendChild(m);
+      }
+      return r;
+    }
+
+    fetch('sponsors.json', { cache: 'no-store' })
+      .then(function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json(); })
+      .then(function (data) {
+        var items = (data && data.supporters) || [];
+        wall.textContent = '';
+        if (!items.length) {
+          var empty = document.createElement('p');
+          empty.className = 'wall-empty';
+          empty.textContent = '还没有人赞助。';
+          wall.appendChild(empty);
+        } else {
+          items.forEach(function (it) { wall.appendChild(row(it)); });
+        }
+        note.textContent = (items.length ? '共 ' + items.length + ' 位' : '名单为空')
+          + (data && data.updated ? ' · 更新于 ' + data.updated : '')
+          + ' · 名单按加入顺序排列';
+      })
+      .catch(function () {
+        wall.textContent = '';
+        var err = document.createElement('p');
+        err.className = 'wall-empty';
+        err.textContent = '名单暂时读不到，稍后再刷新。';
+        wall.appendChild(err);
+        note.textContent = '数据来自 docs/sponsors.json';
+      });
+  })();
 })();
 </script>
 </body>
