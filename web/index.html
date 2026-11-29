@@ -293,6 +293,66 @@
   footer .qdot { width:6px; height:6px; border-radius:50%; flex:0 0 auto; background:#3a3b3e; }
   footer .qdot.wb { background:#4a6b9a; }
   footer .qdot.doubao { background:#3d7f5c; }
+
+  /* ---------- 分叉双列（PB_FORK=1 且主线 frozen 时才出现） ---------- */
+  .lineage { align-self:stretch; display:flex; align-items:center; gap:8px;
+    font-size:11px; color:#8b8d93; padding:7px 12px; border:1px solid #2a2d31;
+    border-radius:9px; background:#16181b; }
+  .lineage .tag { color:#8fd0aa; border:1px solid #3d7f5c; background:#1d2a22;
+    border-radius:999px; padding:1px 8px; font-size:10.5px; }
+  .lineage .mono { color:#b9bdc3; font-family:Consolas,"Cascadia Mono",monospace; }
+  .fork-line { align-self:stretch; display:flex; align-items:center; gap:10px;
+    color:#6f7276; font-size:11px; margin:6px 0 2px; }
+  .fork-line::before, .fork-line::after { content:''; flex:1; border-top:1px dashed #3a3d42; }
+  .fork-cols { align-self:stretch; display:flex; gap:12px; align-items:flex-start;
+    animation:forkIn .18s ease-out; }
+  @keyframes forkIn { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+  .lane-col { flex:1 1 0; min-width:0; display:flex; flex-direction:column; gap:8px;
+    border:1px solid #26272a; border-radius:12px; background:#131416; padding:10px 10px 12px;
+    cursor:pointer; transition:border-color .15s, box-shadow .15s; }
+  .lane-col:hover { border-color:#33373c; }
+  .lane-col.focus { border-color:#3d7f5c; box-shadow:0 0 0 3px rgba(95,168,127,.08); }
+  .lane-col[data-lane="workbuddy"].focus { border-color:#4a6b9a; box-shadow:0 0 0 3px rgba(74,107,154,.10); }
+  .lane-head { display:flex; align-items:center; gap:7px; font-size:12px; color:#c8c9cc;
+    padding:0 2px 2px; }
+  .lane-head .dot { margin-right:0; }
+  .lane-head .meta { color:#5f6267; font-size:10.5px; margin-left:auto;
+    font-family:Consolas,"Cascadia Mono",monospace; }
+  .lane-body { display:flex; flex-direction:column; gap:8px; min-height:30px; }
+  .lane-body .row { max-width:100%; }
+  .lane-body .row.left, .lane-body .row.right { align-self:stretch; }
+  .lane-busy { display:flex; align-items:center; gap:7px; color:#8b8d91; font-size:12px;
+    padding:8px 10px; border:1px dashed #303338; border-radius:9px; }
+  .lane-busy .spin { width:9px; height:9px; border-radius:50%; border:2px solid #34363a;
+    border-top-color:#5fa87f; animation:spin .8s linear infinite; }
+  .lane-empty { color:#55585c; font-size:11.5px; padding:8px 10px; }
+
+  /* 输入框左下的“发往”分段控件，只跟双列联动 */
+  footer #sendto { display:flex; gap:2px; padding:2px; border:1px solid #2a2d31;
+    border-radius:10px; background:#121315; flex:0 0 auto; align-self:flex-end; }
+  footer #sendto button { border:0; background:transparent; color:#8b8d91; padding:7px 10px;
+    border-radius:8px; font-size:12px; }
+  footer #sendto button.on { background:#223328; color:#8fd3ae; }
+  footer #sendto button[data-to="workbuddy"].on { background:#1a2230; color:#a9c2e8; }
+  footer #sendto button[data-to="both"].on { background:#26221a; color:#d9b26a; }
+  footer .quick[hidden], footer #sendto[hidden] { display:none; }
+
+  /* 分叉弹窗 */
+  .fork-panel { width:620px; }
+  .fork-panel .fork-grid { display:flex; gap:12px; }
+  .fork-panel .fork-col { flex:1 1 0; display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .fork-panel .fork-col label { font-size:11.5px; color:#9a9da2; }
+  .fork-panel .fork-col label b { color:#8fd0aa; font-weight:600; }
+  .fork-panel .fork-col[data-lane="workbuddy"] label b { color:#a9c2e8; }
+  .fork-panel textarea { min-height:150px; flex:0 0 auto; }
+  .fork-panel .fork-err { color:#c98a8a; font-size:11.5px; min-height:16px; }
+  .fork-panel .mem-foot button:disabled { opacity:.4; cursor:default; }
+
+  /* 窄窗：双列转上下 */
+  @media (max-width: 520px) {
+    .fork-cols { flex-direction:column; }
+    .lane-col { width:100%; }
+  }
 </style>
 </head>
 <body>
@@ -338,6 +398,9 @@
     <button id="memory-btn" title="查看和编辑两人的复盘记录与项目笔记">记忆</button>
     <button id="retro-btn" title="让两位各写三条复盘，追加到成长记录">复盘</button>
     <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
+    <button id="fork-btn" hidden title="给两条 lane 各写一个任务，分叉并行">分叉</button>
+    <button id="merge-btn" hidden title="两侧都完成后合并并做一次互评">合并</button>
+    <button id="fork-cancel" hidden title="两侧都还没有产出时可取消分支">取消分支</button>
     <span id="chinfo" class="muted"></span>
     <span class="spacer"></span>
     <span id="runid"></span>
@@ -355,6 +418,11 @@
       <button class="quick-row" data-target="doubao" title="只和小林说话；再点一次退出私聊">
         <span class="qdot doubao"></span><span>私聊小林</span>
       </button>
+    </div>
+    <div id="sendto" hidden title="双列时分开发送；点某一列会自动切到那一列">
+      <button data-to="doubao">豆包</button>
+      <button data-to="workbuddy">WB</button>
+      <button data-to="both">双发</button>
     </div>
     <textarea id="inter" rows="1" placeholder="给两位模型发消息；Enter 发送"></textarea>
     <button class="primary" id="send" title="发送（Enter）" aria-label="发送">↑</button>
@@ -1456,6 +1524,315 @@ function initSideScrollbars() {
   });
 }
 
+/* ---------- 分叉双列（仅 /api/state 带 runs[] 时启用；关开关完全走旧单列） ---------- */
+const FORK = {
+  active: false, parentId: '', byLane: {doubao: null, workbuddy: null},
+  childTurns: {doubao: [], workbuddy: []}, busy: {doubao: false, workbuddy: false},
+  focus: 'doubao', sendTo: 'doubao', loadedKey: {}, produced: false,
+  lastState: null,
+};
+let forkMask = null;
+
+function forkInfo(s) {
+  if (!Array.isArray(s.runs)) return null;
+  const activeId = s.active_run || s.run_id || '';
+  const active = s.runs.find(r => r.run_id === activeId);
+  if (!active) return null;
+  const children = s.runs.filter(r => r.kind === 'direct');
+  const byLane = {};
+  for (const lane of ['doubao', 'workbuddy']) {
+    byLane[lane] = children.find(r => (r.lanes || []).some(l => l.lane === lane)) || null;
+  }
+  return {active, children, byLane,
+          mode: active.state === 'frozen' || active.state === 'disputed'};
+}
+
+/* 双列里不走逐字动画：直接落最终文本；在跑的一侧只显示“正在生成…” */
+function paintLaneTurn(box, t) {
+  const row = rowFor(t.agent);
+  if (t.agent !== 'host' && t.agent !== 'leader') {
+    const sec = Math.round((t.ms || 0) / 1000);
+    const done = el('div', 'think done');
+    done.appendChild(el('div', 'spin'));
+    done.appendChild(el('span', '', t.status === 'ok' ? '思考已完成'
+      : t.status === 'interrupted' ? '已停止' : '没答上来'));
+    if (sec) done.appendChild(el('span', 'sec', sec + 's'));
+    row.appendChild(done);
+  }
+  const text = t.status === 'ok' ? t.output
+    : t.status === 'interrupted'
+      ? (t.reason && t.reason !== '用户停止' ? `（${t.reason}）` : '（已停止）')
+    : `（${t.status}：${t.reason || '失败'}）`;
+  const b = bubble('');
+  row.appendChild(b);
+  box.appendChild(row);
+  if (t.status === 'ok') renderMarkdown(b, text);
+  else b.textContent = text;
+}
+
+async function loadLane(lane, child) {
+  if (!child) return;
+  const key = child.run_id + '|' + (child.busy ? '1' : '0');
+  if (FORK.loadedKey[lane] === key) return;
+  FORK.loadedKey[lane] = key;
+  try {
+    const d = await api('/api/run?id=' + encodeURIComponent(child.run_id));
+    FORK.childTurns[lane] = d && d.turns ? d.turns : [];
+    if (FORK.childTurns[lane].length) FORK.produced = true;
+  } catch (e) { /* 下一轮轮询再试 */ }
+  FORK.busy[lane] = !!child.busy;
+  if (FORK.active && FORK.lastState) renderForkView(FORK.lastState, false);
+}
+
+function paintSendTo() {
+  document.querySelectorAll('#sendto button').forEach(b => {
+    b.classList.toggle('on', b.dataset.to === FORK.sendTo);
+  });
+}
+
+function setSendTo(to) {
+  FORK.sendTo = to;
+  if (to !== 'both') FORK.focus = to;
+  paintSendTo();
+  document.querySelectorAll('.lane-col').forEach(c => {
+    c.classList.toggle('focus', c.dataset.lane === FORK.focus);
+  });
+}
+
+function setForkFocus(lane) {
+  FORK.focus = lane;
+  setSendTo(lane);
+  const inter = document.getElementById('inter');
+  inter.placeholder = `发往${lane === 'doubao' ? '豆包' : 'WB'}；Enter 发送`;
+  inter.focus();
+}
+
+function makeLane(info, lane) {
+  const child = info.byLane[lane];
+  const col = el('section', 'lane-col' + (FORK.focus === lane ? ' focus' : ''));
+  col.dataset.lane = lane;
+  const head = el('div', 'lane-head');
+  head.appendChild(el('span', 'dot' + (child && child.busy ? ' ok' : '')));
+  head.appendChild(el('span', '', lane === 'doubao' ? '豆包' : 'WB'));
+  head.appendChild(el('span', 'meta', child ? child.run_id : '等待 lane run'));
+  col.appendChild(head);
+  const body = el('div', 'lane-body');
+  const turns = FORK.childTurns[lane] || [];
+  if (child && child.busy) {
+    const busy = el('div', 'lane-busy');
+    busy.appendChild(el('span', 'spin'));
+    busy.appendChild(el('span', '', '正在生成…'));
+    body.appendChild(busy);
+  } else if (!turns.length) {
+    body.appendChild(el('div', 'lane-empty', child ? '还没有产出' : '这一侧尚未建立 run'));
+  } else {
+    for (const t of turns) paintLaneTurn(body, t);
+  }
+  col.appendChild(body);
+  col.onclick = () => setForkFocus(lane);
+  return col;
+}
+
+function renderForkView(s, firstTime) {
+  const info = forkInfo(s);
+  if (!info || !info.mode) return false;
+  FORK.lastState = s;
+  const firstShow = firstTime !== undefined ? firstTime : !FORK.active;
+  const prevScroll = chat.scrollTop;
+  streamSeq++;                       // 取消单列里没跑完的逐字动画
+  chat.innerHTML = '';
+
+  const band = el('div', 'lineage');
+  band.appendChild(el('span', 'tag', '分叉中'));
+  band.appendChild(el('span', '', '主线 × 两条 lane 零交流'));
+  band.appendChild(el('span', 'spacer'));
+  band.appendChild(el('span', 'mono', info.active.run_id));
+  chat.appendChild(band);
+
+  for (const t of (s.turns || [])) paintLaneTurn(chat, t);
+  const line = el('div', 'fork-line');
+  line.appendChild(el('span', '', '分叉点'));
+  chat.appendChild(line);
+
+  const cols = el('div', 'fork-cols');
+  cols.appendChild(makeLane(info, 'doubao'));
+  cols.appendChild(makeLane(info, 'workbuddy'));
+  chat.appendChild(cols);
+
+  FORK.active = true;
+  FORK.parentId = info.active.run_id;
+  FORK.byLane = info.byLane;
+  FORK.busy = {
+    doubao: !!(info.byLane.doubao && info.byLane.doubao.busy),
+    workbuddy: !!(info.byLane.workbuddy && info.byLane.workbuddy.busy),
+  };
+  if (firstShow) {
+    // 裂开只用 transform/淡入；滚动条钉在分叉点上方约三分之一处
+    const top = line.getBoundingClientRect().top - chat.getBoundingClientRect().top
+      + chat.scrollTop;
+    chat.scrollTop = Math.max(0, top - Math.round(chat.clientHeight * 0.35));
+  } else {
+    chat.scrollTop = prevScroll;
+  }
+  return true;
+}
+
+function updateForkUI(s) {
+  FORK.lastState = s;
+  const info = forkInfo(s);
+  const active = info ? info.active : null;
+  const forkBtn = document.getElementById('fork-btn');
+  forkBtn.hidden = !Array.isArray(s.runs) || !active || active.kind !== 'discuss';
+  const lanes = (active && active.lanes) || [];
+  const idle = active && !s.busy && !s.stopping && (s.pending || 0) === 0
+    && lanes.length >= 2 && lanes.every(l => !l.busy);
+  forkBtn.disabled = !(idle && active.state === 'running');
+
+  const mode = !!info && info.mode;
+  const mergeBtn = document.getElementById('merge-btn');
+  const cancelBtn = document.getElementById('fork-cancel');
+  mergeBtn.hidden = !mode;
+  cancelBtn.hidden = !mode;
+  document.getElementById('sendto').hidden = !mode;
+  document.getElementById('quick').hidden = mode;
+  // 主线自身的 lane 与分叉子 run 的 lane 任一侧在跑，都不允许合并/取消
+  const childBusy = (info ? info.children : []).some(
+    r => (r.lanes || []).some(l => l.busy));
+  const laneBusy = lanes.some(l => l.busy) || childBusy;
+  mergeBtn.disabled = !mode || s.busy || laneBusy || (s.pending || 0) > 0;
+  cancelBtn.disabled = !mode || laneBusy || FORK.produced;
+
+  if (mode) {
+    for (const lane of ['doubao', 'workbuddy']) {
+      if (info.byLane[lane]) loadLane(lane, info.byLane[lane]);
+    }
+    if (!FORK.active) {
+      FORK.focus = 'doubao';
+      FORK.sendTo = 'doubao';
+      FORK.loadedKey = {};
+      FORK.produced = false;
+      FORK.childTurns = {doubao: [], workbuddy: []};
+      renderForkView(s, true);
+      paintSendTo();
+    }
+    return true;
+  }
+  if (FORK.active) {
+    FORK.active = false;
+    FORK.loadedKey = {};
+    FORK.produced = false;
+    lastCount = -1;
+    lastSig = null;
+  }
+  return false;
+}
+
+function closeForkDialog() {
+  if (forkMask) { forkMask.remove(); forkMask = null; }
+}
+
+function openForkDialog() {
+  if (forkMask) return;
+  const s = FORK.lastState || {};
+  const parent = s.active_run || s.run_id || '';
+  forkMask = el('div', 'mask');
+  const panel = el('div', 'mem-panel fork-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '分叉：给两条 lane 分工'));
+  head.appendChild(el('span', 'sub', '两侧都必填；分叉后零交流'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeForkDialog;
+  head.appendChild(x);
+  panel.appendChild(head);
+
+  const grid = el('div', 'fork-grid');
+  const areas = {};
+  for (const [lane, label] of [['doubao', '左列 · 豆包'], ['workbuddy', '右列 · WB']]) {
+    const col = el('div', 'fork-col');
+    col.dataset.lane = lane;
+    const lab = el('label', '', label + '（必填）');
+    const ta = document.createElement('textarea');
+    ta.spellcheck = false;
+    ta.placeholder = lane === 'doubao' ? '这一侧具体做什么…' : '这一侧具体做什么…';
+    col.appendChild(lab);
+    col.appendChild(ta);
+    grid.appendChild(col);
+    areas[lane] = ta;
+  }
+  panel.appendChild(grid);
+
+  const err = el('div', 'fork-err');
+  panel.appendChild(err);
+  const foot = el('div', 'mem-foot');
+  foot.appendChild(el('span', 'hint', '两条 lane 各自独占一台 harness，分叉期间互不可见'));
+  const ok = el('button', 'primary', '开始分叉');
+  ok.id = 'fork-ok';
+  ok.disabled = true;
+  const sync = () => {
+    ok.disabled = !(areas.doubao.value.trim() && areas.workbuddy.value.trim());
+  };
+  areas.doubao.addEventListener('input', sync);
+  areas.workbuddy.addEventListener('input', sync);
+  ok.onclick = async () => {
+    ok.disabled = true;
+    err.textContent = '';
+    try {
+      const r = await api('/api/fork', {
+        parent_id: parent,
+        tasks: {doubao: areas.doubao.value.trim(), workbuddy: areas.workbuddy.value.trim()},
+      });
+      if (!r || r.ok === false || r.error) {
+        err.textContent = '分叉失败：' + ((r && r.error) || '未知');
+        sync();
+        return;
+      }
+      closeForkDialog();
+      addSys('已分叉，等待两侧产出…');
+    } catch (e) {
+      err.textContent = '分叉失败：' + e;
+      sync();
+    }
+  };
+  foot.appendChild(ok);
+  panel.appendChild(foot);
+  forkMask.appendChild(panel);
+  document.body.appendChild(forkMask);
+  areas.doubao.focus();
+}
+
+function forkAction(path) {
+  const s = FORK.lastState || {};
+  const parent = FORK.parentId || s.active_run || s.run_id || '';
+  api(path, {parent_id: parent}).then(r => {
+    if (!r) return;
+    if (r.ok === false || r.error) addSys('操作失败：' + (r.error || '未知'), true);
+    else addSys(path.indexOf('cancel') >= 0 ? '已取消分支' : '合并中…');
+  }).catch(e => addSys('操作失败：' + e, true));
+}
+
+function sendFork(text) {
+  const targets = FORK.sendTo === 'both' ? ['doubao', 'workbuddy'] : [FORK.sendTo];
+  let sent = 0;
+  for (const lane of targets) {
+    const child = FORK.byLane[lane];
+    if (!child) continue;
+    sent++;
+    api('/api/next', {interject: text, run_id: child.run_id, bind: SEL}).then(r => {
+      if (r && (r.ok === false || r.error)) {
+        addSys(`发往${lane === 'doubao' ? '豆包' : 'WB'}失败：` + (r.error || ''), true);
+      }
+    });
+  }
+  if (!sent) addSys('分叉还没建立 lane run，稍等再发', true);
+}
+
+document.getElementById('fork-btn').onclick = openForkDialog;
+document.getElementById('merge-btn').onclick = () => forkAction('/api/merge');
+document.getElementById('fork-cancel').onclick = () => forkAction('/api/fork/cancel');
+document.querySelectorAll('#sendto button').forEach(b => {
+  b.onclick = () => setSendTo(b.dataset.to);
+});
+
 /* ---------- 主循环 ---------- */
 let lastCount = -1;
 let lastSig = null;   // 回合内容指纹：补抓文本写回后状态不变，也要重绘
@@ -1481,6 +1858,7 @@ async function poll() {
                     : '未检测，点「绑定」可检查';
     }
     paintModels(s);
+    const forkMode = updateForkUI(s);
     const queued = (s.pending || 0) > 0;
     document.getElementById('next').disabled = queued;
     document.getElementById('send').disabled = queued;
@@ -1520,7 +1898,7 @@ async function poll() {
     // 只有正在看当前 run 时才跟着实时渲染；翻旧记录时不打扰。
     // 回合数不变但内容变了（例如超时回合被自动补抓）也要重绘。
     const sig = s.turns.map(t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
-    if (!NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
+    if (!forkMode && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
         (s.turns.length !== lastCount || sig !== lastSig)) {
       const grew = lastCount >= 0;
       lastCount = s.turns.length;
@@ -1536,7 +1914,7 @@ async function poll() {
       });
       chat.scrollTop = chat.scrollHeight;
     }
-    if (!s.run_id || s.run_id === CUR_RUN) {
+    if (!forkMode && (!s.run_id || s.run_id === CUR_RUN)) {
       renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
     }
   } catch (e) { /* 服务没起就静默 */ }
@@ -1653,6 +2031,10 @@ document.getElementById('send').onclick = () => {
   document.getElementById('golive').hidden = true;
   document.getElementById('inter').value = '';
   autoGrow();
+  if (FORK.active) {
+    sendFork(v);
+    return;
+  }
   sendRight(v);
   post('/api/next', {interject: addressed(v), bind: SEL});
 };
@@ -1663,6 +2045,10 @@ document.getElementById('next').onclick = () => {
   const v = document.getElementById('inter').value.trim();
   document.getElementById('inter').value = '';
   autoGrow();
+  if (FORK.active) {
+    if (v) sendFork(v);
+    return;
+  }
   if (v) sendRight(v);
   post('/api/next', {interject: addressed(v), bind: SEL});
 };
