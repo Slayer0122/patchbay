@@ -348,6 +348,16 @@
   .fork-panel .fork-err { color:#c98a8a; font-size:11.5px; min-height:16px; }
   .fork-panel .mem-foot button:disabled { opacity:.4; cursor:default; }
 
+  .dispute-bar { align-self:stretch; display:flex; gap:8px; align-items:center;
+    flex-wrap:wrap; padding:9px 12px; margin-top:10px; border:1px solid #4a3b2a;
+    background:#1c1812; border-radius:10px; font-size:12px; color:#d9b26a; }
+  .dispute-bar .spacer { flex:1; }
+  .dispute-bar button { padding:6px 10px; font-size:12px; }
+  .merge-panel { width:460px; }
+  .merge-panel .merge-body { font-size:13px; color:#c8c9cc; line-height:1.8;
+    padding:2px 2px 8px; white-space:pre-wrap; }
+  .merge-panel .merge-hint { color:#6f7276; font-size:11px; }
+
   /* 窄窗：双列转上下 */
   @media (max-width: 520px) {
     .fork-cols { flex-direction:column; }
@@ -1529,9 +1539,10 @@ const FORK = {
   active: false, parentId: '', byLane: {doubao: null, workbuddy: null},
   childTurns: {doubao: [], workbuddy: []}, busy: {doubao: false, workbuddy: false},
   focus: 'doubao', sendTo: 'doubao', loadedKey: {}, produced: false,
-  lastState: null,
+  lastState: null, viewState: '',
 };
 let forkMask = null;
+let mergeMask = null;
 
 function forkInfo(s) {
   if (!Array.isArray(s.runs)) return null;
@@ -1659,7 +1670,27 @@ function renderForkView(s, firstTime) {
   cols.appendChild(makeLane(info, 'workbuddy'));
   chat.appendChild(cols);
 
+  if (info.active.state === 'disputed') {
+    const bar = el('div', 'dispute-bar');
+    bar.appendChild(el('span', '', '互评判为分歧，请老板裁决：'));
+    const mk = (label, choice) => {
+      const b = el('button', '', label);
+      b.onclick = (e) => {
+        e.stopPropagation();
+        api('/api/dispute', {parent_id: FORK.parentId, choice}).then(r => {
+          if (!r || r.ok === false) addSys('裁决失败：' + ((r && r.error) || '未知'), true);
+        });
+      };
+      bar.appendChild(b);
+    };
+    mk('采豆包 A', 'A');
+    mk('采 WB B', 'B');
+    mk('回研讨会', 'REOPEN');
+    chat.appendChild(bar);
+  }
+
   FORK.active = true;
+  FORK.viewState = info.active.state;
   FORK.parentId = info.active.run_id;
   FORK.byLane = info.byLane;
   FORK.busy = {
@@ -1699,8 +1730,10 @@ function updateForkUI(s) {
   const childBusy = (info ? info.children : []).some(
     r => (r.lanes || []).some(l => l.busy));
   const laneBusy = lanes.some(l => l.busy) || childBusy;
-  mergeBtn.disabled = !mode || s.busy || laneBusy || (s.pending || 0) > 0;
-  cancelBtn.disabled = !mode || laneBusy || FORK.produced;
+  const disputed = !!info && info.active.state === 'disputed';
+  mergeBtn.disabled = !mode || disputed || s.busy || laneBusy || (s.pending || 0) > 0;
+  mergeBtn.title = disputed ? '已判分歧，请先裁决' : '两侧都完成后合并并做一次互评';
+  cancelBtn.disabled = !mode || disputed || laneBusy || FORK.produced;
 
   if (mode) {
     for (const lane of ['doubao', 'workbuddy']) {
@@ -1714,11 +1747,15 @@ function updateForkUI(s) {
       FORK.childTurns = {doubao: [], workbuddy: []};
       renderForkView(s, true);
       paintSendTo();
+    } else if (FORK.viewState !== info.active.state) {
+      renderForkView(s, false);      // frozen → disputed 时补出裁决条
     }
+    FORK.viewState = info.active.state;
     return true;
   }
   if (FORK.active) {
     FORK.active = false;
+    FORK.viewState = '';
     FORK.loadedKey = {};
     FORK.produced = false;
     lastCount = -1;
@@ -1800,6 +1837,54 @@ function openForkDialog() {
   areas.doubao.focus();
 }
 
+function closeMergeDialog() {
+  if (mergeMask) { mergeMask.remove(); mergeMask = null; }
+}
+
+function openMergeDialog() {
+  if (mergeMask) return;
+  const count = lane => (FORK.childTurns[lane] || []).length;
+  mergeMask = el('div', 'mask');
+  const panel = el('div', 'mem-panel merge-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '确认合并'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeMergeDialog;
+  head.appendChild(x);
+  panel.appendChild(head);
+  panel.appendChild(el('div', 'merge-body',
+    `豆包 ${count('doubao')} 轮 / WB ${count('workbuddy')} 轮，确认双方都完成？`));
+  panel.appendChild(el('div', 'merge-hint',
+    '合并会冻结两侧快照并做一次互评；任一侧还在生成或补抓未完成时不能合并。'));
+  const foot = el('div', 'mem-foot');
+  foot.appendChild(el('span', 'hint', ''));
+  const cancel = el('button', '', '再等等');
+  cancel.onclick = closeMergeDialog;
+  const ok = el('button', 'primary', '确认合并');
+  ok.id = 'merge-ok';
+  ok.onclick = async () => {
+    ok.disabled = true;
+    try {
+      const r = await api('/api/merge', {parent_id: FORK.parentId});
+      if (!r || r.ok === false || r.error) {
+        addSys('合并失败：' + ((r && r.error) || '未知'), true);
+        ok.disabled = false;
+        return;
+      }
+      closeMergeDialog();
+      addSys('已提交合并，等互评结果…');
+    } catch (e) {
+      addSys('合并失败：' + e, true);
+      ok.disabled = false;
+    }
+  };
+  foot.appendChild(cancel);
+  foot.appendChild(ok);
+  panel.appendChild(foot);
+  mergeMask.appendChild(panel);
+  document.body.appendChild(mergeMask);
+}
+
 function forkAction(path) {
   const s = FORK.lastState || {};
   const parent = FORK.parentId || s.active_run || s.run_id || '';
@@ -1827,7 +1912,7 @@ function sendFork(text) {
 }
 
 document.getElementById('fork-btn').onclick = openForkDialog;
-document.getElementById('merge-btn').onclick = () => forkAction('/api/merge');
+document.getElementById('merge-btn').onclick = openMergeDialog;
 document.getElementById('fork-cancel').onclick = () => forkAction('/api/fork/cancel');
 document.querySelectorAll('#sendto button').forEach(b => {
   b.onclick = () => setSendTo(b.dataset.to);

@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -21,7 +22,9 @@ sys.path.insert(0, ROOT)
 
 from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
-from patchbay.store import RunStore, bind_sessions, fork_enabled, load_bind  # noqa: E402
+from patchbay.store import (  # noqa: E402
+    RunMeta, RunStore, bind_sessions, fork_enabled, load_bind, verify_snapshot,
+)
 
 PORT = config.UI_PORT
 WEB = str(config.WEB_DIR)
@@ -311,6 +314,88 @@ def _public_runs() -> list:
         })
     return rows
 
+
+BLOCKING_KINDS = ("事实错误", "与主线前提矛盾", "违反老板约束", "不可执行")
+
+
+def _latest_fork(records: list) -> dict | None:
+    forks = [r for r in records if r.get("kind") == "fork"]
+    return forks[-1] if forks else None
+
+
+def _fork_children(parent_id: str):
+    store = RunStore(ROOT, run_id=parent_id)
+    fork = _latest_fork(store.records())
+    if not fork:
+        return None, {}
+    children = {}
+    for lane, cid in zip(("doubao", "workbuddy"), fork.get("fork_ref") or []):
+        if cid:
+            children[lane] = cid
+    return fork, children
+
+
+def _run_busy(run_id: str) -> bool:
+    rec = RUNS.get(run_id)
+    if rec is not None:
+        return bool(rec.get("busy") or any(
+            lane.get("busy") for lane in rec.get("lanes", {}).values()))
+    return False
+
+
+def _merge_block_reason(parent_id: str) -> str:
+    """合并前置：主线 frozen、两侧 state=idle 且补抓完成（SPEC W8）。"""
+    if not FORK:
+        return "PB_FORK 未开启"
+    if not parent_id:
+        return "缺 parent_id"
+    store = RunStore(ROOT, run_id=parent_id)
+    meta = RunMeta.load(store.dir, parent_id)
+    if meta.kind != "discuss":
+        return "direct run 不可合并"
+    if meta.state != "frozen":
+        return f"主线不是 frozen（当前 {meta.state}）"
+    fork, children = _fork_children(parent_id)
+    if not fork or len(children) != 2:
+        return "找不到这一轮分叉的两侧 run"
+    if store.patch_pending:
+        return "主线还有补抓在途"
+    for lane, cid in children.items():
+        cstore = RunStore(ROOT, run_id=cid)
+        cmeta = RunMeta.load(cstore.dir, cid)
+        if cmeta.parent_id != parent_id or cmeta.fork_seq != fork.get("seq"):
+            return f"{lane} 子 run 血统不符"
+        if cmeta.state != "running":
+            return f"{lane} 子 run 状态 {cmeta.state}"
+        if _run_busy(cid):
+            return f"{lane} 还在生成"
+        if cstore.patch_pending:
+            return f"{lane} 还有补抓在途"
+    for r in store.records():
+        if r.get("kind") == "merge" and r.get("fork_ref") == fork.get("fork_ref"):
+            return "这一轮分叉已经合并过"
+    return ""
+
+
+def _cancel_block_reason(parent_id: str) -> str:
+    if not FORK:
+        return "PB_FORK 未开启"
+    store = RunStore(ROOT, run_id=parent_id)
+    meta = RunMeta.load(store.dir, parent_id)
+    if meta.kind != "discuss" or meta.state != "frozen":
+        return "主线不在可分叉状态"
+    _, children = _fork_children(parent_id)
+    if len(children) != 2:
+        return "找不到两侧 run"
+    for lane, cid in children.items():
+        cstore = RunStore(ROOT, run_id=cid)
+        cmeta = RunMeta.load(cstore.dir, cid)
+        if cmeta.state != "running":
+            return f"{lane} 子 run 状态 {cmeta.state}"
+        if _run_busy(cid) or cstore.patch_pending or cstore._lane_turns(lane):
+            return f"{lane} 已产生结果，不能取消"
+    return ""
+
 # 组长（Codex 等外部接入方）凭据：本机文件，删掉即撤销，重启后重新生成。
 LEADER_LABEL = config.LEADER_LABEL
 LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
@@ -509,6 +594,16 @@ class Worker(threading.Thread):
                     self.on_doubao_mode(payload)
                 elif kind == "recover":
                     self.on_recover(payload)
+                elif kind == "fork":
+                    self.on_fork(payload)
+                elif kind == "merge":
+                    self.on_merge(payload)
+                elif kind == "dispute":
+                    self.on_dispute(payload)
+                elif kind == "fork_cancel":
+                    self.on_fork_cancel(payload)
+                elif kind == "conclude":
+                    self.on_conclude(payload)
                 elif kind == "noop":
                     self.set_status("已停止")
             except Exception as e:
@@ -732,6 +827,11 @@ class Worker(threading.Thread):
             self._host_turn(say + raw_all, agent=host_agent)
             self._ask(target, (say + text) if leader else text, direct=True)
             return
+        if FORK and self.store is not None:
+            meta = RunMeta.load(self.store.dir, self.store.run_id)
+            if meta.state in ("frozen", "disputed", "merged"):
+                self.set_status(f"主线 {meta.state}，先合并/裁决再继续")
+                return
         with LOCK:
             who = STATE["speaker"]
             last = STATE["last_output"]
@@ -835,7 +935,8 @@ class Worker(threading.Thread):
                 q["started_at"] = cur["started_at"]
             STATE["progress"] = q
 
-    def _ask(self, name, text, direct=False, quiet=False, store=None, timeout=0):
+    def _ask(self, name, text, direct=False, quiet=False, store=None, timeout=0,
+             persist=True):
         # WorkBuddy / 豆包都可能跑长任务（抓日志、改代码）；统一给 15 分钟，
         # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
         timeout = timeout or 900
@@ -946,6 +1047,9 @@ class Worker(threading.Thread):
                                     "busy_since": None, "progress": None,
                                     "stopping": False})
         _sync_active()
+        if not persist:
+            # 互评这类内部问句不落盘，避免污染 lane 的段序列
+            return turn
         if direct:
             turn.extra["direct"] = True
             turn.extra["mention"] = name
@@ -1194,6 +1298,340 @@ class Worker(threading.Thread):
             STATE["last_output"] = last
             STATE["status"] = "复盘完成：" + "，".join(f"{n}={r}" for n, r in results.items())
         _sync_active()
+
+    # ---------- W8：分叉 / 合并 / 互评 / 分歧 ----------
+    @staticmethod
+    def _child_bind(parent, lane):
+        if parent is None:
+            return "", ""
+        for item in load_bind(parent.dir)["lanes"]:
+            if item["lane"] == lane:
+                return item.get("session_id") or "", item.get("title") or ""
+        return "", ""
+
+    @staticmethod
+    def _new_child(parent, lane, task, fork_seq):
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        child = RunStore(ROOT)
+        meta = RunMeta(run_id=child.run_id, kind="direct", parent_id=parent.run_id,
+                       fork_seq=fork_seq, origin_lane=lane, state="running",
+                       topic=(task or "")[:120], created_at=now, updated_at=now)
+        meta.save(child.dir)
+        child.meta = meta
+        sid, title = Worker._child_bind(parent, lane)
+        child.bind({
+            "topic": meta.topic, "at": now, "ts": int(time.time()),
+            "lanes": [{"lane": lane, "session_id": sid, "title": title}],
+            "broadcast_shared": [],
+        })
+        return child
+
+    def on_fork(self, payload):
+        parent = self.store
+        if parent is None:
+            self.set_status("没有可分叉的主线")
+            return
+        meta = RunMeta.load(parent.dir, parent.run_id)
+        if meta.kind != "discuss":
+            self.set_status("direct run 不可再分叉")
+            return
+        if meta.state != "running":
+            self.set_status(f"主线状态 {meta.state}，不可分叉")
+            return
+        tasks = payload.get("tasks") or {}
+        a = (tasks.get("doubao") or "").strip()
+        b = (tasks.get("workbuddy") or "").strip()
+        if not a or not b:
+            self.set_status("两侧任务都必填")
+            return
+        fork_seq = parent.n + 1
+        made = []
+        try:
+            cd = self._new_child(parent, "doubao", a, fork_seq)
+            made.append(cd)
+            cw = self._new_child(parent, "workbuddy", b, fork_seq)
+            made.append(cw)
+            rec = parent.write_turn({
+                "kind": "fork", "lane": "host", "agent": "host", "status": "ok",
+                "output": f"分叉：豆包「{a[:40]}」/ WB「{b[:40]}」",
+                "fork_ref": [cd.run_id, cw.run_id],
+            }, next_state="frozen")
+            if rec.get("seq") != fork_seq:
+                raise RuntimeError("fork_seq 与分叉点不一致")
+        except Exception as e:
+            for c in made:
+                shutil.rmtree(c.dir, ignore_errors=True)
+                with LOCK:
+                    RUNS.pop(c.run_id, None)
+            parent.set_state("running")
+            _sync_active()
+            self.set_status(f"分叉失败：{e}")
+            return
+        _ensure_run(cd.run_id, cd)
+        _ensure_run(cw.run_id, cw)
+        with LOCK:
+            rec_parent = RUNS.get(parent.run_id)
+            if rec_parent is not None:
+                rec_parent["state"] = "frozen"
+        _sync_active()
+        self.set_status("已分叉，两条 lane 开始执行…")
+        # 单执行 Worker 串行驱动两条 lane；数据与队列仍按 run 隔离
+        self._ask("doubao", a, direct=True, store=cd)
+        self._ask("workbuddy", b, direct=True, store=cw)
+        self.set_status("两侧已产出，等待合并")
+
+    @staticmethod
+    def _snapshot_text(snapshots: dict) -> str:
+        parts = []
+        for lane in ("doubao", "workbuddy"):
+            path = snapshots.get(lane)
+            turns = []
+            if path and os.path.isfile(path):
+                turns = verify_snapshot(path).get("turns") or []
+            body = "\n\n".join((t.get("output") or "").strip() for t in turns).strip()
+            parts.append(f"【{'豆包' if lane == 'doubao' else 'WB'}】\n{body or '（无产出）'}")
+        return "\n\n".join(parts)
+
+    def _review_lane(self, lane, snapshots, child_store):
+        prompt = (
+            "只做一次互评，不要继续原任务，也不要改写任何产出。下面是分叉期间两条 lane 的冻结产出：\n\n"
+            + self._snapshot_text(snapshots)
+            + "\n\n只输出一个 JSON 对象，不要输出 JSON 之外的任何文字：\n"
+            '{"blocking": [{"type": "事实错误|与主线前提矛盾|违反老板约束|不可执行", '
+            '"detail": "一句话"}], "minor": ["一句话"], "verdict": "统一|分歧"}\n'
+            "blocking 只允许上面四类；其余问题一律放进 minor。"
+        )
+        turn = self._ask(lane, prompt, quiet=True, persist=False,
+                         store=child_store, timeout=180)
+        if turn is None or turn.status != "ok":
+            raise RuntimeError(f"{lane} 互评失败：{getattr(turn, 'status', 'no-turn')}")
+        text = turn.output or ""
+        i, j = text.find("{"), text.rfind("}")
+        if i < 0 or j <= i:
+            raise RuntimeError(f"{lane} 互评不是 JSON")
+        data = json.loads(text[i:j + 1])
+        if not isinstance(data, dict):
+            raise RuntimeError(f"{lane} 互评结构不对")
+        return data
+
+    @staticmethod
+    def _judge_reviews(reviews: dict):
+        blocking, minor = [], []
+        for lane, rev in reviews.items():
+            items = rev.get("blocking") or []
+            if isinstance(items, (str, dict)):
+                items = [items]
+            for it in items:
+                text = (str(it.get("type") or it.get("detail") or "")
+                        if isinstance(it, dict) else str(it))
+                entry = {"lane": lane, "item": it}
+                if any(k in text for k in BLOCKING_KINDS):
+                    blocking.append(entry)
+                else:
+                    minor.append(entry)
+            more = rev.get("minor") or []
+            if isinstance(more, (str, dict)):
+                more = [more]
+            for it in more:
+                minor.append({"lane": lane, "item": it})
+        return ("disputed" if blocking else "unified"), blocking, minor
+
+    @staticmethod
+    def _merge_summary(snapshots: dict) -> str:
+        parts = ["合并：两侧已统一。"]
+        for lane in ("doubao", "workbuddy"):
+            path = snapshots.get(lane)
+            turns = verify_snapshot(path).get("turns") or [] if path else []
+            body = "\n\n".join((t.get("output") or "").strip() for t in turns).strip()
+            parts.append(f"【{'豆包' if lane == 'doubao' else 'WB'}】\n{body[:1500] or '（无产出）'}")
+        return "\n\n".join(parts)
+
+    def on_merge(self, payload):
+        parent = self.store
+        pid = payload.get("parent_id") or ""
+        if parent is None or parent.run_id != pid:
+            self.set_status("合并的 parent 不是当前主线")
+            return
+        reason = _merge_block_reason(pid)
+        if reason:
+            self.set_status("合并前置不满足：" + reason)
+            return
+        fork, children = _fork_children(pid)
+        fork_seq = int(fork["seq"])
+        snapshots = {}
+        try:
+            for lane, cid in children.items():
+                path = os.path.join(parent.dir, "snapshots",
+                                    f"{fork_seq:04d}-{lane}.json")
+                if os.path.isfile(path):
+                    verify_snapshot(path)
+                else:
+                    child = RunStore(ROOT, run_id=cid)
+                    path = parent.write_snapshot(
+                        fork_seq, lane, turns=child._lane_turns(lane), run_id=cid)
+                snapshots[lane] = path
+        except Exception as e:
+            self.set_status(f"快照冻结失败：{e}")
+            return
+        self.set_status("快照已冻结，两侧互评中…")
+        try:
+            reviews = {}
+            for lane, cid in children.items():
+                reviews[lane] = self._review_lane(
+                    lane, snapshots, RunStore(ROOT, run_id=cid))
+        except Exception as e:
+            self.set_status(f"互评失败，主线保持 frozen：{e}")
+            return
+        verdict, blocking, minor = self._judge_reviews(reviews)
+        merge_seq = parent.n + 1
+        summary = (self._merge_summary(snapshots) if verdict == "unified"
+                   else "合并：互评判分歧，等待老板选择")
+        data = {
+            "merge_seq": merge_seq,
+            "fork_seq": fork_seq,
+            "parent_id": pid,
+            "state": verdict,
+            "chosen": None,
+            "children": children,
+            "snapshots": {lane: os.path.relpath(path, parent.dir)
+                          for lane, path in snapshots.items()},
+            "reviews": reviews,
+            "blocking": blocking,
+            "minor": minor,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        parent.write_merge(merge_seq, data)
+        next_state = "running" if verdict == "unified" else "disputed"
+        parent.write_turn({
+            "kind": "merge", "lane": "host", "agent": "host", "status": "ok",
+            "output": summary,
+            "fork_ref": [children["doubao"], children["workbuddy"]],
+        }, next_state=next_state)
+        for cid in children.values():
+            RunStore(ROOT, run_id=cid).set_state("merged")
+        with LOCK:
+            rec = RUNS.get(pid)
+            if rec is not None:
+                rec["state"] = next_state
+            for cid in children.values():
+                cr = RUNS.get(cid)
+                if cr is not None:
+                    cr["state"] = "merged"
+                    cr["busy"] = False
+                    for lane in cr["lanes"].values():
+                        lane["busy"] = False
+                        lane["pending"] = 0
+            if verdict == "unified":
+                STATE["last_output"] = summary
+                STATE["speaker"] = "doubao"
+                STATE["stopping"] = False
+        _sync_active()
+        self.set_status("合并完成：统一，继续讨论" if verdict == "unified"
+                        else "互评判分歧，等待老板选择")
+
+    def on_dispute(self, payload):
+        parent = self.store
+        pid = payload.get("parent_id") or ""
+        choice = payload.get("choice") or ""
+        if parent is None or parent.run_id != pid:
+            self.set_status("裁决的 parent 不是当前主线")
+            return
+        if choice not in ("A", "B", "REOPEN"):
+            self.set_status("choice 只能是 A / B / REOPEN")
+            return
+        meta = RunMeta.load(parent.dir, parent.run_id)
+        if meta.state != "disputed":
+            self.set_status(f"主线不是 disputed（当前 {meta.state}）")
+            return
+        merges = [r for r in parent.records() if r.get("kind") == "merge"]
+        if not merges:
+            self.set_status("找不到待裁决的 merge 记录")
+            return
+        seq = int(merges[-1]["seq"])
+        data = parent.read_merge(seq)
+        data["chosen"] = choice
+        data["state"] = "chosen"
+        data["decided_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        parent.write_merge(seq, data)
+        if choice in ("A", "B"):
+            lane = "doubao" if choice == "A" else "workbuddy"
+            path = data.get("snapshots", {}).get(lane)
+            if path:
+                path = os.path.join(parent.dir, path)
+                body = "\n\n".join(
+                    (t.get("output") or "").strip()
+                    for t in verify_snapshot(path).get("turns") or []).strip()
+                with LOCK:
+                    STATE["last_output"] = body
+                    STATE["speaker"] = relay.other(lane)
+        parent.set_state("running")
+        with LOCK:
+            rec = RUNS.get(pid)
+            if rec is not None:
+                rec["state"] = "running"
+                rec["busy"] = False
+                rec["stopping"] = False
+        _sync_active()
+        self.set_status({"A": "已采豆包，主线继续", "B": "已采 WB，主线继续",
+                         "REOPEN": "已回研讨会，主线继续"}[choice])
+
+    def on_fork_cancel(self, payload):
+        parent = self.store
+        pid = payload.get("parent_id") or ""
+        if parent is None or parent.run_id != pid:
+            self.set_status("取消分支的 parent 不是当前主线")
+            return
+        reason = _cancel_block_reason(pid)
+        if reason:
+            self.set_status("取消分支被拒：" + reason)
+            return
+        _, children = _fork_children(pid)
+        for cid in children.values():
+            _drain_queue(cid)
+            RunStore(ROOT, run_id=cid).set_state("merged")
+            with LOCK:
+                cr = RUNS.get(cid)
+                if cr is not None:
+                    cr["state"] = "merged"
+                    cr["busy"] = False
+        parent.set_state("running")
+        with LOCK:
+            rec = RUNS.get(pid)
+            if rec is not None:
+                rec["state"] = "running"
+        _sync_active()
+        self.set_status("已取消分支，两条 lane 已释放")
+
+    def on_conclude(self, payload):
+        parent = self.store
+        rid = payload.get("run_id") or ""
+        if parent is None or parent.run_id != rid:
+            self.set_status("收口的 run 不是当前 run")
+            return
+        meta = RunMeta.load(parent.dir, parent.run_id)
+        if meta.kind != "discuss":
+            self.set_status("只有主线可以收口")
+            return
+        if meta.state in ("frozen", "disputed"):
+            _, children = _fork_children(rid)
+            for cid in children.values():
+                RunStore(ROOT, run_id=cid).set_state("merged")
+                with LOCK:
+                    cr = RUNS.get(cid)
+                    if cr is not None:
+                        cr["state"] = "merged"
+                        cr["busy"] = False
+        note = (payload.get("note") or "本轮工作收口").strip()
+        parent.write_turn({
+            "kind": "conclude", "lane": "host", "agent": "host", "status": "ok",
+            "output": note,
+        }, next_state="running")
+        with LOCK:
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["state"] = "running"
+        _sync_active()
+        self.set_status("已收口，随时可以接着谈")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1444,6 +1882,100 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "还没有可复盘的研讨会"}, 400)
                 return
             CMD.put(("retro", {}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/fork":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            pid = (payload.get("parent_id") or "").strip()
+            tasks = payload.get("tasks") or {}
+            a = (tasks.get("doubao") or "").strip()
+            b = (tasks.get("workbuddy") or "").strip()
+            if not a or not b:
+                self._json({"ok": False, "error": "两侧任务都必填"}, 400)
+                return
+            with LOCK:
+                active = STATE.get("run_id") or ""
+                busy = bool(STATE.get("busy"))
+            if pid != active:
+                self._json({"ok": False, "error": "parent 不是当前主线"}, 409)
+                return
+            if busy:
+                self._json({"ok": False, "error": "主线正在生成，稍后再分叉"}, 409)
+                return
+            meta = RunMeta.load(os.path.join(ROOT, "runs", pid), pid)
+            if meta.kind != "discuss" or meta.state != "running":
+                self._json({"ok": False, "error": f"主线状态 {meta.state}，不可分叉"}, 409)
+                return
+            CMD.put(("fork", {"parent_id": pid,
+                              "tasks": {"doubao": a, "workbuddy": b},
+                              "run_id": pid}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/merge":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            pid = (payload.get("parent_id") or "").strip()
+            with LOCK:
+                active = STATE.get("run_id") or ""
+            if pid != active:
+                self._json({"ok": False, "error": "parent 不是当前主线"}, 409)
+                return
+            reason = _merge_block_reason(pid)
+            if reason:
+                self._json({"ok": False, "error": reason}, 409)
+                return
+            CMD.put(("merge", {"parent_id": pid, "run_id": pid}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/dispute":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            pid = (payload.get("parent_id") or "").strip()
+            choice = (payload.get("choice") or "").strip().upper()
+            if choice not in ("A", "B", "REOPEN"):
+                self._json({"ok": False, "error": "choice 只能是 A / B / REOPEN"}, 400)
+                return
+            meta = RunMeta.load(os.path.join(ROOT, "runs", pid), pid)
+            if meta.state != "disputed":
+                self._json({"ok": False, "error": f"主线不是 disputed（{meta.state}）"}, 409)
+                return
+            CMD.put(("dispute", {"parent_id": pid, "choice": choice, "run_id": pid}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/fork/cancel":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            pid = (payload.get("parent_id") or "").strip()
+            with LOCK:
+                active = STATE.get("run_id") or ""
+            if pid != active:
+                self._json({"ok": False, "error": "parent 不是当前主线"}, 409)
+                return
+            reason = _cancel_block_reason(pid)
+            if reason:
+                self._json({"ok": False, "error": reason}, 409)
+                return
+            CMD.put(("fork_cancel", {"parent_id": pid, "run_id": pid}))
+            self._json({"ok": True, "queued": True})
+            return
+        elif path == "/api/conclude":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            rid = (payload.get("run_id") or "").strip()
+            with LOCK:
+                active = STATE.get("run_id") or ""
+            rid = rid or active
+            if not rid or rid != active:
+                self._json({"ok": False, "error": "只能给当前 run 收口"}, 409)
+                return
+            CMD.put(("conclude", {"run_id": rid,
+                                  "note": payload.get("note") or ""}))
             self._json({"ok": True, "queued": True})
             return
         elif path == "/api/next":

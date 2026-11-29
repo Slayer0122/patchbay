@@ -389,6 +389,91 @@ class RunStore:
         finally:
             self._patch_add(-1)
 
+    def records(self) -> list:
+        """按 seq 读出全部回合（含 fork/merge/conclude 结构记录）。"""
+        d = os.path.join(self.dir, "turns")
+        items = []
+        if not os.path.isdir(d):
+            return items
+        for name in sorted(x for x in os.listdir(d) if x.endswith(".json")):
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    t = json.load(f)
+            except Exception:
+                continue
+            t.setdefault("id", name[:-5])
+            items.append(t)
+        return items
+
+    def write_turn(self, record: dict, *, next_state: str | None = None) -> dict:
+        """结构记录（fork/merge/conclude）的唯一写入口，状态约束见 SPEC 5.3。"""
+        if not self.fork:
+            raise SnapshotFrozen("PB_FORK 未开启，不写结构记录")
+        meta = RunMeta.load(self.dir, self.run_id)
+        kind = record.get("kind") or "turn"
+        if meta.state == "merged":
+            raise SnapshotFrozen("merged run 不可再写")
+        if meta.state == "frozen" and kind not in ("fork", "merge", "conclude"):
+            raise SnapshotFrozen(f"frozen run 只允许 fork/merge/conclude，收到 {kind}")
+        if meta.state == "disputed" and not (
+            kind == "conclude" or (kind == "merge" and record.get("chosen"))
+        ):
+            raise SnapshotFrozen(f"disputed run 只允许带 chosen 的 merge 或 conclude，收到 {kind}")
+        with self._lock:
+            self.n += 1
+            seq = self.n
+            lane = record.get("lane") or "host"
+            out = record.get("output") or ""
+            payload = {
+                "seq": seq,
+                "lane": lane,
+                "kind": kind,
+                "agent": record.get("agent") or "host",
+                "prompt": record.get("prompt") or "",
+                "output": out,
+                "status": record.get("status") or "ok",
+                "ms": int(record.get("ms") or 0),
+                "broadcast_id": record.get("broadcast_id"),
+                "fork_ref": record.get("fork_ref"),
+                "ts": record.get("ts") or _now_iso(),
+                "sha256": _sha256(out),
+                "raw_ref": "",
+                "extra": record.get("extra") or {},
+            }
+            if kind == "merge" and record.get("chosen"):
+                payload["chosen"] = record["chosen"]
+            path = os.path.join(self.dir, "turns", f"{seq:04d}-{lane}.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        if next_state:
+            meta.state = next_state
+            meta.updated_at = _now_iso()
+            meta.save(self.dir)
+            self.meta = meta
+        return payload
+
+    def set_state(self, state: str):
+        meta = RunMeta.load(self.dir, self.run_id)
+        meta.state = state
+        meta.updated_at = _now_iso()
+        meta.save(self.dir)
+        self.meta = meta
+
+    def merge_path(self, seq: int) -> str:
+        return os.path.join(self.dir, "merges", f"{seq:04d}-merge.json")
+
+    def write_merge(self, seq: int, data: dict) -> str:
+        if not self.fork:
+            raise SnapshotFrozen("PB_FORK 未开启，不写 merge 记录")
+        path = self.merge_path(seq)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return path
+
+    def read_merge(self, seq: int) -> dict:
+        with open(self.merge_path(seq), encoding="utf-8") as f:
+            return json.load(f)
+
     def _lane_turns(self, lane: str) -> list:
         d = os.path.join(self.dir, "turns")
         out = []
