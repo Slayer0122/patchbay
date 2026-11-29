@@ -21,7 +21,7 @@ sys.path.insert(0, ROOT)
 
 from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
-from patchbay.store import RunStore  # noqa: E402
+from patchbay.store import RunStore, bind_sessions, load_bind  # noqa: E402
 
 PORT = config.UI_PORT
 WEB = str(config.WEB_DIR)
@@ -500,8 +500,7 @@ class Worker(threading.Thread):
     @staticmethod
     def _bound_sid(store, name):
         try:
-            with open(os.path.join(store.dir, "bind.json"), encoding="utf-8") as f:
-                bind = (json.load(f) or {}).get("bind", {}) or {}
+            bind = bind_sessions(load_bind(store.dir))
             return str((bind.get(name) or {}).get("id") or "").strip()
         except Exception:
             return ""
@@ -724,7 +723,7 @@ class Worker(threading.Thread):
             if STATE["run_id"] != rid:
                 return
         store = RunStore(ROOT, run_id=rid)
-        path = os.path.join(store.dir, "turns", f"{tid}.json")
+        path = store.turn_path(tid)
         try:
             with open(path, encoding="utf-8") as f:
                 raw = json.load(f)
@@ -967,13 +966,8 @@ class Handler(BaseHTTPRequestHandler):
             if not rid:
                 self._json({"ok": False, "error": "缺 id"}, 400)
                 return
-            meta = {}
-            try:
-                with open(os.path.join(ROOT, "runs", rid, "bind.json"), encoding="utf-8") as f:
-                    meta = json.load(f)
-            except Exception:
-                meta = {}
-            self._json({"ok": True, "run_id": rid, "bind": meta.get("bind", {}),
+            bind = load_bind(os.path.join(ROOT, "runs", rid))
+            self._json({"ok": True, "run_id": rid, "bind": bind_sessions(bind),
                         "turns": RunStore.load_turns(ROOT, rid)})
             return
         self._json({"error": "not found"}, 404)
