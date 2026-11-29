@@ -13,6 +13,13 @@ _RUN_ID_LOCK = threading.Lock()
 _RUN_ID_STAMP = ""
 _RUN_ID_SEQ = 0
 LANES = ("doubao", "workbuddy")
+_WRITE_LOCK = threading.Lock()
+_PATCH_LOCK = threading.Lock()
+_PATCH_PENDING = {}
+
+
+class SnapshotFrozen(Exception):
+    """快照冻结后的写入被拒绝。"""
 
 
 def _now_iso() -> str:
@@ -159,6 +166,18 @@ def load_bind(run_dir: str) -> dict:
     }
 
 
+def verify_snapshot(path: str) -> dict:
+    """重算快照内每轮 output 的 sha256；对不上说明有人绕过断言改过文件。"""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    for t in data.get("turns") or []:
+        if _sha256(t.get("output", "")) != (t.get("sha256") or ""):
+            raise SnapshotFrozen(
+                f"快照校验失败：{os.path.basename(path)} seq={t.get('seq')}"
+            )
+    return data
+
+
 def _clean_title(raw: str, limit: int = 20) -> str:
     """把话题/首句压成一句短标题：去客套、去句末标点、超长截断。"""
     s = re.sub(r"\s+", " ", (raw or "").strip())
@@ -170,8 +189,10 @@ def _clean_title(raw: str, limit: int = 20) -> str:
 
 class RunStore:
     def __init__(self, root: str, run_id: str | None = None):
+        self.root = root
         self.fork = fork_enabled()
         self._fresh = run_id is None
+        self._lock = threading.Lock()
         self.run_id = run_id or (
             _new_run_id(root) if self.fork else time.strftime("%Y%m%d-%H%M%S")
         )
@@ -204,53 +225,72 @@ class RunStore:
     def _lane(turn) -> str:
         return turn.agent if turn.agent in LANES else "host"
 
-    def save(self, turn) -> str:
-        self.n += 1
-        lane = self._lane(turn)
-        tid = f"{self.n:04d}-{lane}" if self.fork else f"{self.n:04d}"
-        turn.id = tid
-        path = os.path.join(self.dir, "turns", f"{tid}.json")
-        if self.fork:
-            payload = {
-                "seq": self.n,
-                "lane": lane,
-                "kind": "turn",
-                "agent": turn.agent,
-                "prompt": turn.prompt,
-                "output": turn.output,
-                "status": turn.status,
-                "ms": turn.duration_ms,
-                "broadcast_id": (turn.extra or {}).get("broadcast_id") or None,
-                "fork_ref": None,
-                "ts": turn.ended_at or _now_iso(),
-                "sha256": _sha256(turn.output),
-                "raw_ref": turn.raw_ref,
-                "extra": turn.extra,
-            }
-        else:
-            payload = {
-                "id": turn.id,
-                "agent": turn.agent,
-                "prompt": turn.prompt,
-                "output": turn.output,
-                "status": turn.status,
-                "started_at": turn.started_at,
-                "ended_at": turn.ended_at,
-                "duration_ms": turn.duration_ms,
-                "raw_ref": turn.raw_ref,
-                "extra": turn.extra,
-            }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-
-        q = turn.prompt.strip()
+    @staticmethod
+    def _entry(tid, agent, status, ms, prompt, output) -> str:
+        q = (prompt or "").strip()
         if len(q) > 2000:
             q = q[:2000] + "\n\n（已截断）"
-        with open(os.path.join(self.dir, "transcript.md"), "a", encoding="utf-8") as f:
-            f.write(f"\n## [{tid}] {turn.agent} · {turn.status} · {turn.duration_ms} ms\n\n")
-            f.write(f"**问：**\n\n{q}\n\n")
-            f.write(f"**答：**\n\n{turn.output.strip()}\n\n")
+        return (
+            f"\n## [{tid}] {agent} · {status} · {ms} ms\n\n"
+            f"**问：**\n\n{q}\n\n"
+            f"**答：**\n\n{(output or '').strip()}\n\n"
+        )
 
+    def _transcript_path(self, lane: str | None = None) -> str:
+        return os.path.join(
+            self.dir,
+            f"transcript.{lane}.md" if self.fork and lane else "transcript.md",
+        )
+
+    def _append_transcript(self, tid, lane, turn):
+        # 整段一次写入并加锁：两条 lane 并发追加时不会字节交错
+        chunk = self._entry(tid, turn.agent, turn.status, turn.duration_ms,
+                            turn.prompt, turn.output)
+        with _WRITE_LOCK:
+            with open(self._transcript_path(lane), "a", encoding="utf-8") as f:
+                f.write(chunk)
+
+    def save(self, turn) -> str:
+        with self._lock:
+            self.n += 1
+            seq = self.n
+            lane = self._lane(turn)
+            tid = f"{seq:04d}-{lane}" if self.fork else f"{seq:04d}"
+            turn.id = tid
+            path = os.path.join(self.dir, "turns", f"{tid}.json")
+            if self.fork:
+                payload = {
+                    "seq": seq,
+                    "lane": lane,
+                    "kind": "turn",
+                    "agent": turn.agent,
+                    "prompt": turn.prompt,
+                    "output": turn.output,
+                    "status": turn.status,
+                    "ms": turn.duration_ms,
+                    "broadcast_id": (turn.extra or {}).get("broadcast_id") or None,
+                    "fork_ref": None,
+                    "ts": turn.ended_at or _now_iso(),
+                    "sha256": _sha256(turn.output),
+                    "raw_ref": turn.raw_ref,
+                    "extra": turn.extra,
+                }
+            else:
+                payload = {
+                    "id": turn.id,
+                    "agent": turn.agent,
+                    "prompt": turn.prompt,
+                    "output": turn.output,
+                    "status": turn.status,
+                    "started_at": turn.started_at,
+                    "ended_at": turn.ended_at,
+                    "duration_ms": turn.duration_ms,
+                    "raw_ref": turn.raw_ref,
+                    "extra": turn.extra,
+                }
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        self._append_transcript(tid, lane, turn)
         return path
 
     def bind(self, info: dict):
@@ -284,23 +324,76 @@ class RunStore:
                 return os.path.join(d, name)
         return path
 
+    @property
+    def patch_pending(self) -> int:
+        with _PATCH_LOCK:
+            return _PATCH_PENDING.get(os.path.abspath(self.dir), 0)
+
+    def _patch_add(self, delta: int):
+        key = os.path.abspath(self.dir)
+        with _PATCH_LOCK:
+            _PATCH_PENDING[key] = max(0, _PATCH_PENDING.get(key, 0) + delta)
+
+    def _snapshot_dirs(self) -> list:
+        dirs = [os.path.join(self.dir, "snapshots")]
+        if self.meta is not None and self.meta.kind == "direct" and self.meta.parent_id:
+            dirs.append(os.path.join(self.root, "runs", self.meta.parent_id, "snapshots"))
+        return [d for d in dirs if os.path.isdir(d)]
+
+    def _frozen(self, seq, lane) -> bool:
+        """该 (seq, lane) 是否已被快照冻结（自己的或主线里指向本 run 的）。"""
+        if not self.fork or not isinstance(seq, int) or seq <= 0:
+            return False
+        for d in self._snapshot_dirs():
+            for name in sorted(os.listdir(d)):
+                if not name.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(d, name), encoding="utf-8") as f:
+                        snap = json.load(f)
+                except Exception:
+                    continue
+                src = snap.get("run_id")
+                if src and src != self.run_id:
+                    continue
+                if snap.get("lane") and snap.get("lane") != lane:
+                    continue
+                if any(t.get("seq") == seq for t in snap.get("turns") or []):
+                    return True
+        return False
+
     def patch_turn(self, tid: str, *, output: str, status: str, extra: dict):
         """就地改一条已经落盘的回合（补抓文本用），不改回合编号。"""
-        path = self.turn_path(tid)
-        with open(path, encoding="utf-8") as f:
-            t = json.load(f)
-        t["output"] = output
-        t["status"] = status
-        t["extra"] = extra
-        if self.fork:
-            t["sha256"] = _sha256(output)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(t, f, ensure_ascii=False, indent=2)
+        self._patch_add(1)
+        try:
+            path = self.turn_path(tid)
+            with open(path, encoding="utf-8") as f:
+                t = json.load(f)
+            if self.fork:
+                seq = t.get("seq")
+                if not isinstance(seq, int):
+                    m = re.match(r"^(\d+)", str(t.get("id") or tid))
+                    seq = int(m.group(1)) if m else 0
+                lane = t.get("lane") or (
+                    t.get("agent") if t.get("agent") in LANES else "host"
+                )
+                if self._frozen(seq, lane):
+                    raise SnapshotFrozen(f"{tid} 已冻结，拒绝补抓")
+            t["output"] = output
+            t["status"] = status
+            t["extra"] = extra
+            if self.fork:
+                t["sha256"] = _sha256(output)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(t, f, ensure_ascii=False, indent=2)
+        finally:
+            self._patch_add(-1)
 
-    def rebuild_transcript(self):
-        """按 turns 目录重写人读流水，格式与 save() 追加的一致。"""
+    def _lane_turns(self, lane: str) -> list:
         d = os.path.join(self.dir, "turns")
-        parts = []
+        out = []
+        if not os.path.isdir(d):
+            return out
         for name in sorted(x for x in os.listdir(d) if x.endswith(".json")):
             try:
                 with open(os.path.join(d, name), encoding="utf-8") as f:
@@ -309,17 +402,95 @@ class RunStore:
                 continue
             if t.get("kind") not in (None, "turn"):
                 continue
-            q = (t.get("prompt") or "").strip()
-            if len(q) > 2000:
-                q = q[:2000] + "\n\n（已截断）"
-            parts.append(
-                f"\n## [{t.get('id') or name[:-5]}] {t.get('agent', '')} · "
-                f"{t.get('status', '')} · {t.get('ms', t.get('duration_ms', 0))} ms\n\n"
-                f"**问：**\n\n{q}\n\n"
-                f"**答：**\n\n{(t.get('output') or '').strip()}\n\n"
+            if (t.get("lane") or (t.get("agent") if t.get("agent") in LANES else "host")) != lane:
+                continue
+            out.append(t)
+        return out
+
+    def _write_turn_sha(self, seq, lane: str, digest: str):
+        if not isinstance(seq, int) or seq <= 0:
+            return
+        path = self.turn_path(f"{seq:04d}")
+        try:
+            with open(path, encoding="utf-8") as f:
+                t = json.load(f)
+        except Exception:
+            return
+        if (t.get("lane") or lane) != lane or t.get("sha256") == digest:
+            return
+        t["sha256"] = digest
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(t, f, ensure_ascii=False, indent=2)
+
+    def write_snapshot(self, fork_seq: int, lane: str, turns=None,
+                       run_id: str | None = None) -> str:
+        """冻结一侧产出（seq=fork 点）。补抓在途时拒绝，快照冻结后禁止再补抓。"""
+        if not self.fork:
+            raise SnapshotFrozen("PB_FORK 未开启，不写快照")
+        if self.patch_pending:
+            raise SnapshotFrozen(
+                f"补抓未完成（patch_pending={self.patch_pending}），拒绝冻结快照"
             )
-        with open(os.path.join(self.dir, "transcript.md"), "w", encoding="utf-8") as f:
-            f.write("".join(parts))
+        src_id = run_id or self.run_id
+        frozen = []
+        for t in (turns if turns is not None else self._lane_turns(lane)):
+            out = str(t.get("output") or "")
+            item = {
+                "seq": t.get("seq"),
+                "lane": t.get("lane") or lane,
+                "agent": t.get("agent") or "",
+                "status": t.get("status") or "",
+                "ts": t.get("ts") or "",
+                "output": out,
+                "sha256": _sha256(out),
+            }
+            frozen.append(item)
+            if src_id == self.run_id:
+                self._write_turn_sha(item["seq"], item["lane"], item["sha256"])
+        data = {
+            "run_id": src_id,
+            "fork_seq": fork_seq,
+            "lane": lane,
+            "frozen_at": _now_iso(),
+            "turns": frozen,
+        }
+        path = os.path.join(self.dir, "snapshots", f"{fork_seq:04d}-{lane}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        verify_snapshot(path)
+        return path
+
+    def rebuild_transcript(self):
+        """按 turns 目录重写人读流水；PB_FORK=1 时按 lane 分文件。"""
+        d = os.path.join(self.dir, "turns")
+        parts = []
+        buckets = {}
+        for name in sorted(x for x in os.listdir(d) if x.endswith(".json")):
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    t = json.load(f)
+            except Exception:
+                continue
+            if t.get("kind") not in (None, "turn"):
+                continue
+            entry = self._entry(
+                t.get("id") or name[:-5], t.get("agent", ""), t.get("status", ""),
+                t.get("ms", t.get("duration_ms", 0)), t.get("prompt", ""),
+                t.get("output", ""),
+            )
+            parts.append(entry)
+            if self.fork:
+                lane = t.get("lane") or (
+                    t.get("agent") if t.get("agent") in LANES else "host"
+                )
+                buckets.setdefault(lane, []).append(entry)
+        if self.fork:
+            for lane, items in buckets.items():
+                with open(self._transcript_path(lane), "w", encoding="utf-8") as f:
+                    f.write("".join(items))
+        else:
+            with open(self._transcript_path(), "w", encoding="utf-8") as f:
+                f.write("".join(parts))
 
     @staticmethod
     def _title_for(meta: dict, run_dir: str, run_id: str) -> str:
