@@ -48,6 +48,18 @@
   .item.cur { background:#1d2a22; color:#8fd0aa; }
   .item .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .item .when { color:#55585c; font-size:10px; flex:0 0 auto; white-space:nowrap; }
+  .item .badge { margin-left:auto; flex:0 0 auto; font-size:10px; line-height:16px;
+    color:#8fd0aa; border:1px solid #303338; background:#1b1d20; border-radius:999px;
+    padding:0 6px; white-space:nowrap; }
+  .item .caret { flex:0 0 auto; width:14px; height:14px; padding:0; border:0;
+    background:transparent; color:#6f7276; font-size:10px; line-height:14px; }
+  .item .caret:hover { color:#c8c9cc; }
+  .item.child { margin-left:14px; padding-left:9px; border-left:1px solid #26272a;
+    border-radius:0 6px 6px 0; }
+  .item.child .t { color:#aeb0b4; }
+  .lane-tag { display:inline-block; margin-left:6px; padding:0 5px; font-size:9.5px;
+    line-height:14px; color:#7f8a84; border:1px solid #2c2f34; border-radius:999px;
+    vertical-align:1px; }
   .item.empty { color:#4d5053; cursor:default; }
   .item.empty:hover { background:none; }
 
@@ -1186,6 +1198,36 @@ function fmtRunDate(r) {
   return that < oneYearAgo ? `${d.getFullYear()}年${md}` : md;
 }
 
+const EXPANDED_RUNS = new Set();   // 默认折叠：只有点过三角的主线才展开子项
+
+function runRow(r, depth, kids) {
+  const row = el('div', 'item' + (r.run_id === CUR_RUN ? ' cur' : '')
+    + (depth ? ' child' : ''));
+  if (kids && kids.length) {
+    const caret = el('button', 'caret', EXPANDED_RUNS.has(r.run_id) ? '▾' : '▸');
+    caret.title = '展开/收起分叉子项';
+    caret.onclick = (e) => {
+      e.stopPropagation();
+      if (EXPANDED_RUNS.has(r.run_id)) EXPANDED_RUNS.delete(r.run_id);
+      else EXPANDED_RUNS.add(r.run_id);
+      loadRuns(false);
+    };
+    row.appendChild(caret);
+  } else if (depth) {
+    row.appendChild(el('span', 'caret', '└'));
+  }
+  row.appendChild(el('span', 't', r.title || r.topic || r.run_id));
+  const badge = depth
+    ? (r.origin_lane === 'workbuddy' ? 'WB' : r.origin_lane === 'doubao' ? '豆包' : 'direct')
+    : (kids && kids.length ? '分叉 ' + kids.length
+       : (r.merges ? '合并 ' + r.merges : ''));
+  if (badge) row.appendChild(el('span', 'badge', badge));
+  row.appendChild(el('span', 'when', fmtRunDate(r)));
+  row.title = r.run_id + (r.topic ? ' · ' + r.topic : '');
+  row.onclick = () => openRun(r.run_id, true);
+  return row;
+}
+
 async function loadRuns(autoOpen) {
   const box = document.getElementById('list-runs');
   let data = null;
@@ -1193,27 +1235,53 @@ async function loadRuns(autoOpen) {
   box.innerHTML = '';
   const items = (data && data.items) || [];
   if (!items.length) { box.appendChild(el('div', 'item empty', '还没有记录')); return; }
-  items.forEach((r, i) => {
-    const row = el('div', 'item' + (r.run_id === CUR_RUN ? ' cur' : ''));
-    row.appendChild(el('span', 't', r.title || r.topic || r.run_id));
-    row.appendChild(el('span', 'when', fmtRunDate(r)));
-    row.title = r.run_id + (r.topic ? ' · ' + r.topic : '');
-    row.onclick = () => openRun(r.run_id, true);
-    box.appendChild(row);
+  const ids = new Set(items.map(r => r.run_id));
+  const kids = {};
+  items.forEach(r => {
+    if ((r.kind || 'discuss') === 'direct' && r.parent_id) {
+      (kids[r.parent_id] = kids[r.parent_id] || []).push(r);
+    }
   });
-  if (autoOpen && items.length) openRun(items[0].run_id);
+  // 父项不在当前列表里的 direct 子项按独立项展示，不能凭空消失
+  const mains = items.filter(r => {
+    const direct = (r.kind || 'discuss') === 'direct';
+    return !(direct && r.parent_id && ids.has(r.parent_id));
+  });
+  const handled = new Set();
+  for (const r of mains) {
+    const cs = kids[r.run_id] || [];
+    box.appendChild(runRow(r, 0, cs));
+    handled.add(r.run_id);
+    for (const c of cs) handled.add(c.run_id);
+    if (EXPANDED_RUNS.has(r.run_id)) {
+      for (const c of cs) box.appendChild(runRow(c, 1, []));
+    }
+  }
+  for (const r of items) {
+    if (!handled.has(r.run_id)) {
+      box.appendChild(runRow(r, 0, kids[r.run_id] || []));
+      handled.add(r.run_id);
+    }
+  }
+  if (autoOpen) {
+    const first = items.find(r => (r.kind || 'discuss') !== 'direct') || items[0];
+    if (first) openRun(first.run_id);
+  }
 }
 
 let CUR_RUN = null;
 let NEW_PENDING = false;   // 点了新对话、后台还在复盘上一场时，别把旧 run 又渲染回来
 let FOLLOW_LIVE = true;    // false = 正在翻旧记录，不跟着当前 run 跳
 let SERVER_RUN = null;     // 服务端当前 run，用来识别新开的一段
+let MERGED_VIEW = false;   // 正在看合并视图：实时轮次不要盖掉段序列
 
 async function openRun(runId, fromClick) {
   try {
     const d = await api('/api/run?id=' + encodeURIComponent(runId));
-    // 只有用户自己点开旧记录时才停止跟随；启动时自动铺最近一段仍算跟随
-    if (fromClick) FOLLOW_LIVE = (runId === SERVER_RUN);
+    const mergedView = !!d.merged;
+    MERGED_VIEW = mergedView;
+    // 只有用户自己点开旧记录时才停止跟随；合并视图要停在段序列上，不跟实时列表抢重绘
+    if (fromClick) FOLLOW_LIVE = mergedView ? false : (runId === SERVER_RUN);
     NEW_PENDING = false;
     CUR_RUN = runId;
     lastCount = -1;
@@ -1222,7 +1290,8 @@ async function openRun(runId, fromClick) {
     seen = new Set(); optimistic = [];
     chat.innerHTML = '';
     renderTurns(d.turns || [], {
-      header: `已载入 · ${runId} · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`
+      header: `已载入 · ${runId}` + (mergedView ? ' · 合并视图' : '')
+        + ` · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`
     });
     document.getElementById('runid').textContent = 'run ' + runId + (FOLLOW_LIVE ? '' : ' · 历史');
     document.getElementById('golive').hidden = FOLLOW_LIVE;
@@ -1249,6 +1318,12 @@ function renderTurns(turns, opts) {
   }
   for (const t of turns) {
     const row = rowFor(t.agent);
+    if (t.lane) {
+      const tag = el('span', 'lane-tag',
+        (t.fork_seq ? 'F' + t.fork_seq + '·' : '') +
+        (t.lane === 'doubao' ? '豆包' : t.lane === 'workbuddy' ? 'WB' : '主线'));
+      row.querySelector('.name').appendChild(tag);
+    }
     if (t.agent !== 'host' && t.agent !== 'leader') {
       const sec = Math.round((t.ms || 0) / 1000);
       const done = el('div', 'think done');
@@ -1983,7 +2058,7 @@ async function poll() {
     // 只有正在看当前 run 时才跟着实时渲染；翻旧记录时不打扰。
     // 回合数不变但内容变了（例如超时回合被自动补抓）也要重绘。
     const sig = s.turns.map(t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
-    if (!forkMode && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
+    if (!forkMode && !MERGED_VIEW && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
         (s.turns.length !== lastCount || sig !== lastSig)) {
       const grew = lastCount >= 0;
       lastCount = s.turns.length;
@@ -1999,7 +2074,7 @@ async function poll() {
       });
       chat.scrollTop = chat.scrollHeight;
     }
-    if (!forkMode && (!s.run_id || s.run_id === CUR_RUN)) {
+    if (!forkMode && !MERGED_VIEW && (!s.run_id || s.run_id === CUR_RUN)) {
       renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
     }
   } catch (e) { /* 服务没起就静默 */ }
@@ -2100,6 +2175,7 @@ document.getElementById('newchat').onclick = () => {
   CUR_RUN = null;
   NEW_PENDING = true;
   FOLLOW_LIVE = true;
+  MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
   document.getElementById('runid').textContent = '';
   chat.innerHTML = '';
@@ -2113,6 +2189,7 @@ document.getElementById('send').onclick = () => {
   const v = document.getElementById('inter').value.trim();
   if (!v) return;
   FOLLOW_LIVE = true;
+  MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
   document.getElementById('inter').value = '';
   autoGrow();
@@ -2126,6 +2203,7 @@ document.getElementById('send').onclick = () => {
 
 document.getElementById('next').onclick = () => {
   FOLLOW_LIVE = true;
+  MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
   const v = document.getElementById('inter').value.trim();
   document.getElementById('inter').value = '';
@@ -2153,6 +2231,7 @@ document.addEventListener('mousedown', (e) => {
 
 document.getElementById('golive').onclick = () => {
   FOLLOW_LIVE = true;
+  MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
   if (SERVER_RUN) {
     CUR_RUN = SERVER_RUN;

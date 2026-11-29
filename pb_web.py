@@ -1773,8 +1773,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "缺 id"}, 400)
                 return
             bind = load_bind(os.path.join(ROOT, "runs", rid))
+            view = RunStore.load_merged_view(ROOT, rid)
             self._json({"ok": True, "run_id": rid, "bind": bind_sessions(bind),
-                        "turns": RunStore.load_turns(ROOT, rid)})
+                        "turns": view["turns"], "merged": view["merged"]})
             return
         self._json({"error": "not found"}, 404)
 

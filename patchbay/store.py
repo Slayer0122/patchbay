@@ -251,46 +251,40 @@ class RunStore:
                 f.write(chunk)
 
     def save(self, turn) -> str:
+        if self.fork:
+            lane = self._lane(turn)
+            data = self.write_turn({
+                "kind": "turn", "lane": lane, "agent": turn.agent,
+                "prompt": turn.prompt, "output": turn.output,
+                "status": turn.status, "ms": turn.duration_ms,
+                "broadcast_id": (turn.extra or {}).get("broadcast_id"),
+                "ts": turn.ended_at or _now_iso(),
+                "raw_ref": turn.raw_ref, "extra": turn.extra,
+            })
+            tid = f"{data['seq']:04d}-{lane}"
+            turn.id = tid
+            self._append_transcript(tid, lane, turn)
+            return os.path.join(self.dir, "turns", f"{tid}.json")
         with self._lock:
             self.n += 1
-            seq = self.n
-            lane = self._lane(turn)
-            tid = f"{seq:04d}-{lane}" if self.fork else f"{seq:04d}"
+            tid = f"{self.n:04d}"
             turn.id = tid
             path = os.path.join(self.dir, "turns", f"{tid}.json")
-            if self.fork:
-                payload = {
-                    "seq": seq,
-                    "lane": lane,
-                    "kind": "turn",
-                    "agent": turn.agent,
-                    "prompt": turn.prompt,
-                    "output": turn.output,
-                    "status": turn.status,
-                    "ms": turn.duration_ms,
-                    "broadcast_id": (turn.extra or {}).get("broadcast_id") or None,
-                    "fork_ref": None,
-                    "ts": turn.ended_at or _now_iso(),
-                    "sha256": _sha256(turn.output),
-                    "raw_ref": turn.raw_ref,
-                    "extra": turn.extra,
-                }
-            else:
-                payload = {
-                    "id": turn.id,
-                    "agent": turn.agent,
-                    "prompt": turn.prompt,
-                    "output": turn.output,
-                    "status": turn.status,
-                    "started_at": turn.started_at,
-                    "ended_at": turn.ended_at,
-                    "duration_ms": turn.duration_ms,
-                    "raw_ref": turn.raw_ref,
-                    "extra": turn.extra,
-                }
+            payload = {
+                "id": turn.id,
+                "agent": turn.agent,
+                "prompt": turn.prompt,
+                "output": turn.output,
+                "status": turn.status,
+                "started_at": turn.started_at,
+                "ended_at": turn.ended_at,
+                "duration_ms": turn.duration_ms,
+                "raw_ref": turn.raw_ref,
+                "extra": turn.extra,
+            }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
-        self._append_transcript(tid, lane, turn)
+        self._append_transcript(tid, None, turn)
         return path
 
     def bind(self, info: dict):
@@ -437,7 +431,7 @@ class RunStore:
                 "fork_ref": record.get("fork_ref"),
                 "ts": record.get("ts") or _now_iso(),
                 "sha256": _sha256(out),
-                "raw_ref": "",
+                "raw_ref": record.get("raw_ref") or "",
                 "extra": record.get("extra") or {},
             }
             if kind == "merge" and record.get("chosen"):
@@ -613,6 +607,10 @@ class RunStore:
             if not os.path.isdir(d):
                 continue
             bind = load_bind(d)
+            meta = RunMeta.load(d, name)
+            md = os.path.join(d, "merges")
+            merges = (len([x for x in os.listdir(md) if x.endswith(".json")])
+                      if os.path.isdir(md) else 0)
             td = os.path.join(d, "turns")
             count = len([x for x in os.listdir(td) if x.endswith(".json")]) if os.path.isdir(td) else 0
             out.append({
@@ -623,6 +621,12 @@ class RunStore:
                 "ts": bind["ts"],
                 "bind": bind_sessions(bind),
                 "turns": count,
+                "kind": meta.kind,
+                "parent_id": meta.parent_id,
+                "fork_seq": meta.fork_seq,
+                "origin_lane": meta.origin_lane,
+                "state": meta.state,
+                "merges": merges,
             })
             if len(out) >= limit:
                 break
@@ -655,3 +659,67 @@ class RunStore:
                 "prompt": t.get("prompt", ""),
             })
         return items
+
+    @staticmethod
+    def _turn_view(t: dict, *, lane: str, fork_seq=None, prefix: str = "") -> dict:
+        seq = t.get("seq")
+        tid = t.get("id") or (f"{seq:04d}" if isinstance(seq, int) else "")
+        if prefix and tid:
+            tid = f"{prefix}-{tid}"
+        elif prefix:
+            tid = prefix
+        return {
+            "id": tid,
+            "agent": t.get("agent", ""),
+            "status": t.get("status", ""),
+            "output": t.get("output", ""),
+            "ms": t.get("ms", t.get("duration_ms", 0)),
+            "reason": (t.get("extra") or {}).get("reason", ""),
+            "prompt": t.get("prompt", ""),
+            "lane": lane,
+            "fork_seq": fork_seq,
+            "kind": t.get("kind") or "turn",
+        }
+
+    @staticmethod
+    def load_merged_view(root: str, run_id: str) -> dict:
+        """按段序列拼接：前缀 → fork → 左 → 右 → merge → 续写（不排序）。"""
+        run_dir = os.path.join(root, "runs", run_id)
+        meta = RunMeta.load(run_dir, run_id)
+        if meta.kind != "discuss":
+            return {"turns": RunStore.load_turns(root, run_id), "merged": False}
+        store = RunStore(root, run_id=run_id)
+        records = store.records()
+        if not any(r.get("kind") == "fork" for r in records):
+            return {"turns": RunStore.load_turns(root, run_id), "merged": False}
+        out = []
+        for r in records:
+            kind = r.get("kind") or "turn"
+            if kind == "fork":
+                for lane, cid in zip(("doubao", "workbuddy"), r.get("fork_ref") or []):
+                    if not cid:
+                        continue
+                    try:
+                        child = RunStore(root, run_id=cid)
+                    except Exception:
+                        continue
+                    for t in child._lane_turns(lane):
+                        out.append(RunStore._turn_view(
+                            t, lane=lane, fork_seq=r.get("seq"),
+                            prefix=f"{r.get('seq')}-{lane}"))
+                continue
+            if kind not in ("turn", "merge", "conclude"):
+                continue
+            lane = r.get("lane") or "host"
+            output = r.get("output") or ""
+            if kind == "merge":
+                try:
+                    decision = store.read_merge(int(r.get("seq")))
+                    if decision.get("chosen"):
+                        output += f"（裁决：{decision['chosen']}）"
+                except Exception:
+                    pass
+            item = RunStore._turn_view(r, lane=lane)
+            item["output"] = output
+            out.append(item)
+        return {"turns": out, "merged": True}
