@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "patchbay"
-version = "0.1.0"
-description = "把 GUI-only AI harness 接成可观测、可重放、可编排的回合流"
+version = "0.1.5"
+description = "让 Codex 等外部程序当组长的本地 AI 跳线盘：豆包 × WorkBuddy 接力、@直连、自动接力与全程落盘"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

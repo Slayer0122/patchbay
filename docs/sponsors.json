@@ -1,0 +1,47 @@
+{
+  "updated": "2026-11-29",
+  "page": "https://slayer0122.github.io/patchbay/",
+  "links": [
+    {
+      "label": "邮件谈赞助",
+      "url": "mailto:507658606@qq.com?subject=Patchbay%20Sponsor"
+    }
+  ],
+  "supporters": [
+    {
+      "name": "只提issue之人（点了star就是贡献）",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "https://github.com/KIMKIM233",
+      "message": ""
+    },
+    {
+      "name": "cmyQvQ",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "",
+      "message": ""
+    },
+    {
+      "name": "柠檬车",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "",
+      "message": ""
+    },
+    {
+      "name": "雨落夏空",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "",
+      "message": ""
+    },
+    {
+      "name": "石",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "",
+      "message": ""
+    }
+  ]
+}

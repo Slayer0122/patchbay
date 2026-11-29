@@ -108,6 +108,28 @@
   .mem-foot .hint { flex:1; font-size:11px; color:#6f7276; }
   .mem-foot .ok { color:#8fd3ae; }
 
+  /* ---------- 赞助弹窗 ---------- */
+  .sp-panel { width:620px; }
+  .sp-body { overflow-y:auto; min-height:140px; }
+  .sp-note { font-size:12.5px; color:#9a9da2; line-height:1.75; margin:0 0 12px; }
+  .sp-links { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; }
+  .sp-links:empty { display:none; }
+  .sp-link { display:inline-block; padding:6px 12px; border-radius:8px; font-size:12px;
+    color:#8fd3ae; text-decoration:none; border:1px solid #3d7f5c; background:#1d2a22; }
+  .sp-link:hover { background:#223328; }
+  .sp-link.plain { color:#9a9da2; border-color:#303338; background:#1b1d20; }
+  .sp-list { border-top:1px solid #222427; }
+  .sp-row { display:flex; gap:10px; align-items:baseline; padding:9px 2px;
+    border-bottom:1px solid #202225; font-size:12.5px; }
+  .sp-row .n { color:#dcdee2; }
+  .sp-row a.n { color:#8fd3ae; text-decoration:none; }
+  .sp-row a.n:hover { text-decoration:underline; }
+  .sp-row .tier { color:#d9b26a; font-size:11px; flex:0 0 auto; }
+  .sp-row .when { color:#5b5e63; font-size:11px; flex:0 0 auto; }
+  .sp-row .msg { flex:1; color:#8b8e93; font-size:11.5px; text-align:right; }
+  .sp-empty { color:#6f7276; font-size:12px; line-height:1.9; padding:18px 2px; }
+  .sp-foot { margin-top:10px; font-size:11px; color:#5b5e63; }
+
   /* Ctrl+滚轮缩放提示 */
   #zoom-toast { position:fixed; left:50%; bottom:24px; z-index:600;
     transform:translate(-50%, 8px); padding:6px 12px; border-radius:8px;
@@ -315,6 +337,7 @@
     <span class="sep"></span>
     <button id="memory-btn" title="查看和编辑两人的复盘记录与项目笔记">记忆</button>
     <button id="retro-btn" title="让两位各写三条复盘，追加到成长记录">复盘</button>
+    <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
     <span id="chinfo" class="muted"></span>
     <span class="spacer"></span>
     <span id="runid"></span>
@@ -448,6 +471,98 @@ function openMemory() {
 }
 
 document.getElementById('memory-btn').onclick = openMemory;
+
+/* ---------- 赞助名单：数据来自 docs/sponsors.json ---------- */
+let spMask = null;
+
+function closeSponsors() {
+  if (!spMask) return;
+  spMask.remove();
+  spMask = null;
+  document.removeEventListener('keydown', spEsc);
+}
+
+function spEsc(e) { if (e.key === 'Escape') closeSponsors(); }
+
+function spLink(label, url, plain) {
+  const a = document.createElement('a');
+  a.className = 'sp-link' + (plain ? ' plain' : '');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noreferrer noopener';
+  a.textContent = label;
+  return a;
+}
+
+function spName(it) {
+  if (!it.url) return el('span', 'n', it.name);
+  const a = document.createElement('a');
+  a.className = 'n';
+  a.href = it.url;
+  a.target = '_blank';
+  a.rel = 'noreferrer noopener';
+  a.textContent = it.name;
+  return a;
+}
+
+async function openSponsors() {
+  if (spMask) return;
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel sp-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '赞助 Patchbay'));
+  head.appendChild(el('span', 'sub', '名单与 docs/SPONSORS.md 同一份数据'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeSponsors;
+  head.appendChild(x);
+
+  const body = el('div', 'sp-body');
+  const links = el('div', 'sp-links');
+  const list = el('div', 'sp-list');
+  const foot = el('div', 'sp-foot');
+  body.appendChild(el('p', 'sp-note',
+    '项目免费、无广告、不锁功能。赞助不解锁任何东西，只让名单里多一个名字。'));
+  body.appendChild(links);
+  body.appendChild(list);
+
+  panel.appendChild(head);
+  panel.appendChild(body);
+  panel.appendChild(foot);
+  mask.appendChild(panel);
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closeSponsors(); });
+  document.body.appendChild(mask);
+  spMask = mask;
+  document.addEventListener('keydown', spEsc);
+
+  const r = await api('/api/sponsors');
+  if (!spMask) return;
+  if (!r || r.ok === false) {
+    list.appendChild(el('div', 'sp-empty', '读不到名单：' + ((r && r.error) || '未知错误')));
+    return;
+  }
+  (r.links || []).forEach(l => links.appendChild(spLink(l.label || l.url, l.url)));
+  if (r.page) links.appendChild(spLink('赞助页 · 微信赞赏码', r.page, true));
+
+  const items = r.supporters || [];
+  if (!items.length) {
+    list.appendChild(el('div', 'sp-empty',
+      '还没有人赞助。第一位赞助者的名字会出现在这里，也会写进 docs/SPONSORS.md。'));
+  } else {
+    items.forEach(it => {
+      const row = el('div', 'sp-row');
+      row.appendChild(spName(it));
+      if (it.tier) row.appendChild(el('span', 'tier', it.tier));
+      if (it.since) row.appendChild(el('span', 'when', it.since));
+      if (it.message) row.appendChild(el('span', 'msg', it.message));
+      list.appendChild(row);
+    });
+  }
+  foot.textContent = (items.length ? '共 ' + items.length + ' 位' : '名单为空')
+    + (r.updated ? ' · 更新于 ' + r.updated : '')
+    + ' · 加人：python -m patchbay.sponsors add <名字>';
+}
+
+document.getElementById('sponsor-btn').onclick = openSponsors;
 
 /* ---------- 模型切换：选项实时从 harness 菜单读取，不硬编码 ---------- */
 const MODELS = {doubao: '', workbuddy: ''};

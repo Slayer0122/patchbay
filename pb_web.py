@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from patchbay import relay, memory, auto as automode, config  # noqa: E402
+from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
 from patchbay.store import RunStore  # noqa: E402
 
@@ -952,6 +952,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/runs":
             self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
+            return
+        if path == "/api/sponsors":
+            try:
+                data = sponsors.load()
+            except Exception as e:
+                self._json({"ok": False, "error": f"赞助名单读取失败：{e}"})
+                return
+            self._json({"ok": True, **data})
             return
         if path == "/api/run":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
