@@ -287,26 +287,28 @@ def _public_runs() -> list:
     if not FORK:
         return []
     with LOCK:
-        rows = []
-        for rid, rec in RUNS.items():
-            lanes = [{"lane": name, "busy": bool(lane.get("busy")),
-                      "session_id": "", "title": "",
-                      "pending": int(lane.get("pending", 0))}
-                     for name, lane in rec["lanes"].items()]
-            rows.append({
-                "run_id": rid,
-                "kind": rec["kind"],
-                "state": rec["state"],
-                "busy": bool(rec["busy"]),
-                "lanes": lanes,
-            })
-    for row in rows:
-        bind = load_bind(os.path.join(ROOT, "runs", row["run_id"]))
+        snaps = [(rid, rec["kind"], rec["state"], bool(rec["busy"]),
+                  {name: (bool(lane.get("busy")), int(lane.get("pending", 0)))
+                   for name, lane in rec["lanes"].items()})
+                 for rid, rec in RUNS.items()]
+    rows = []
+    for rid, kind, state, busy, lane_state in snaps:
+        bind = load_bind(os.path.join(ROOT, "runs", rid))
         info = {x["lane"]: x for x in bind["lanes"]}
-        for lane in row["lanes"]:
-            src = info.get(lane["lane"]) or {}
-            lane["session_id"] = src.get("session_id", "")
-            lane["title"] = src.get("title", "")
+        names = [x["lane"] for x in bind["lanes"]] or list(lane_state)
+        rows.append({
+            "run_id": rid,
+            "kind": kind,
+            "state": state,
+            "busy": busy,
+            "lanes": [{
+                "lane": name,
+                "busy": lane_state.get(name, (False, 0))[0],
+                "pending": lane_state.get(name, (False, 0))[1],
+                "session_id": (info.get(name) or {}).get("session_id", ""),
+                "title": (info.get(name) or {}).get("title", ""),
+            } for name in names],
+        })
     return rows
 
 # 组长（Codex 等外部接入方）凭据：本机文件，删掉即撤销，重启后重新生成。
@@ -681,6 +683,9 @@ class Worker(threading.Thread):
             if not text:
                 self.set_status("输入一句话开始新对话")
                 return
+            if FORK and target:
+                self._ask_direct(target, (say + text) if leader else text)
+                return
             _sync_active()
             self.store = RunStore(ROOT)
             self.store.bind({
@@ -721,6 +726,9 @@ class Worker(threading.Thread):
             if not text:
                 self.set_status(f"@{target} 后面没有内容")
                 return
+            if FORK:
+                self._ask_direct(target, (say + text) if leader else text)
+                return
             self._host_turn(say + raw_all, agent=host_agent)
             self._ask(target, (say + text) if leader else text, direct=True)
             return
@@ -743,6 +751,36 @@ class Worker(threading.Thread):
             self.set_status("没有可发送的内容")
             return
         self._ask(who, text)
+
+    def _ask_direct(self, target, text):
+        """私聊独立成 run（W6）：自己的目录/流水/bind，主线 turns 不沾。"""
+        parent = self.store
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        topic = (text or "").strip()[:120]
+        run = RunStore(ROOT)
+        if run.meta is not None:
+            run.meta.kind = "direct"
+            run.meta.parent_id = parent.run_id if parent is not None else None
+            # 私聊不是分叉点，0 表示非 fork 派生，避免与真实 fork_seq 相撞
+            run.meta.fork_seq = 0
+            run.meta.origin_lane = target
+            run.meta.topic = topic
+            run.meta.updated_at = now
+            run.meta.save(run.dir)
+        sid = self._bound_sid(parent, target) if parent is not None else ""
+        title = ""
+        if parent is not None:
+            for item in load_bind(parent.dir)["lanes"]:
+                if item["lane"] == target:
+                    title = item.get("title") or ""
+        run.bind({
+            "topic": topic, "at": now, "ts": int(time.time()),
+            "lanes": [{"lane": target, "session_id": sid, "title": title}],
+            "broadcast_shared": [],
+        })
+        _ensure_run(run.run_id, run)
+        self.set_status(f"私聊 {target} · run={run.run_id}")
+        self._ask(target, text, direct=True, store=run)
 
     def on_new(self):
         """新对话：研讨会上一场有内容时先在后台安静复盘，再清空实时会话。"""
@@ -802,6 +840,7 @@ class Worker(threading.Thread):
         # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
         timeout = timeout or 900
         run_store = store or self.store
+        independent = run_store is not None and run_store is not self.store
         if FORK and run_store is not None:
             ev = _run_events(run_store.run_id)
         else:
@@ -831,6 +870,14 @@ class Worker(threading.Thread):
                 "updated_at": started,
             }
         self.set_status(f"{name} 正在生成…")
+        if independent:
+            with LOCK:
+                rec = RUNS.get(run_store.run_id)
+                if rec is None:
+                    rec = _new_run_record(run_store.run_id, "direct", "running")
+                    RUNS[run_store.run_id] = rec
+                rec.update({"busy": True, "busy_agent": name, "busy_since": started,
+                            "status": f"{name} 正在生成…"})
         _sync_active()
         t0 = started
         handoff = None
@@ -892,6 +939,12 @@ class Worker(threading.Thread):
                 STATE["busy_since"] = None
                 STATE["progress"] = None
                 STATE["stopping"] = False
+                if independent:
+                    rec = RUNS.get(run_store.run_id)
+                    if rec is not None:
+                        rec.update({"busy": False, "busy_agent": None,
+                                    "busy_since": None, "progress": None,
+                                    "stopping": False})
         _sync_active()
         if direct:
             turn.extra["direct"] = True
@@ -903,6 +956,30 @@ class Worker(threading.Thread):
             with LOCK:
                 if turn.status == "ok":
                     STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+            with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
+                f.write(turn.output or "")
+            return turn
+        if independent:
+            # 私聊独立 run：只进自己的 turns/流水，主线轮次与 last_output 不动
+            with LOCK:
+                rec = RUNS.get(target.run_id)
+                if rec is None:
+                    rec = _new_run_record(target.run_id, "direct", "running")
+                    RUNS[target.run_id] = rec
+                rec["turns"].append({
+                    "id": turn.id, "agent": name, "status": turn.status,
+                    "output": turn.output, "ms": turn.duration_ms,
+                    "reason": turn.extra.get("reason", ""),
+                    "prompt": text[:600],
+                })
+                if turn.status == "ok":
+                    rec["last_output"] = turn.output
+                    rec["status"] = f"@{name} 私聊完成"
+                    STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+                elif turn.status == "interrupted":
+                    rec["status"] = f"@{name} 已停止"
+                else:
+                    rec["status"] = f"@{name} {turn.status}：{turn.extra.get('reason','')}"
             with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
                 f.write(turn.output or "")
             return turn
