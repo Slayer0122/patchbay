@@ -182,8 +182,16 @@ def _queue_next(payload: dict):
     CMD.put(("next", payload))
 
 
+def _drop_routed(items):
+    for kind, payload in items:
+        if kind == "next":
+            _pending_dec(payload)
+
+
 def _drain_queue(run_id: str | None = None):
     """缺省清空全部；带 run_id 时只丢这个 run 的指令，不动别的 run。"""
+    # Dispatcher 线程可能已经把指令从 CMD 搬进私有队列，前后各清一次夹住中间态
+    _drop_routed(DISPATCH.clear(run_id))
     keep = []
     while True:
         try:
@@ -199,12 +207,79 @@ def _drain_queue(run_id: str | None = None):
         keep.append((kind, payload))
     for kind, payload in keep:
         CMD.put((kind, payload))
+    _drop_routed(DISPATCH.clear(run_id))
 
 
 def _reset_pending():
     with LOCK:
         PENDING.clear()
         PENDING_LANES.clear()
+
+
+class Dispatcher:
+    """CMD 仍是一条入口队列；这里按 payload.run_id 投进各 run 的私有队列。
+
+    V1 只有一台执行 Worker（Playwright sync API 不能同进程多线程驱动），
+    私有队列保证指令归属与顺序不串，执行仍由 Worker 串行取用。
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._queues = {}
+        self._order = []
+        self._cursor = 0
+
+    def push(self, run_id: str, kind, payload):
+        with self._cond:
+            if run_id not in self._queues:
+                self._queues[run_id] = []
+                self._order.append(run_id)
+            self._queues[run_id].append((kind, payload))
+            self._cond.notify()
+
+    def take(self):
+        with self._cond:
+            while True:
+                for i in range(len(self._order)):
+                    rid = self._order[(self._cursor + i) % len(self._order)]
+                    q = self._queues.get(rid) or []
+                    if q:
+                        item = q.pop(0)
+                        self._cursor = (self._order.index(rid) + 1) % len(self._order)
+                        return rid, item[0], item[1]
+                self._cond.wait()
+
+    def clear(self, run_id: str | None = None) -> list:
+        """取走并返回被丢弃的指令；run_id=None 清全部。"""
+        with self._cond:
+            if run_id is None:
+                dropped = []
+                for q in self._queues.values():
+                    dropped.extend(q)
+                self._queues.clear()
+                self._order.clear()
+                self._cursor = 0
+                return dropped
+            dropped = self._queues.pop(run_id, [])
+            if run_id in self._order:
+                self._order.remove(run_id)
+                self._cursor = 0
+            return dropped
+
+    def qsize(self) -> int:
+        with self._cond:
+            return sum(len(q) for q in self._queues.values())
+
+
+DISPATCH = Dispatcher()
+
+
+def _dispatch_loop():
+    """单入口 CMD → 按 run_id 分拣到私有队列。仅 PB_FORK=1 时启动。"""
+    while True:
+        kind, payload = CMD.get()
+        rid = payload.get("run_id") if isinstance(payload, dict) else ""
+        DISPATCH.push(rid or "", kind, payload)
 
 
 def _public_runs() -> list:
@@ -377,7 +452,10 @@ class Worker(threading.Thread):
 
     def run(self):
         while True:
-            kind, payload = CMD.get()
+            if FORK:
+                _, kind, payload = DISPATCH.take()
+            else:
+                kind, payload = CMD.get()
             # 每接一条新指令就解除"停止"状态，否则停止过后一条指令会被吞掉
             CANCEL.clear()
             if kind == "next":
@@ -386,6 +464,14 @@ class Worker(threading.Thread):
                     rid = payload.get("run_id") or ""
                     if rid:
                         _run_events(rid)["cancel"].clear()
+            if FORK and isinstance(payload, dict):
+                pr = payload.get("run_id") or ""
+                with LOCK:
+                    active = STATE.get("run_id") or ""
+                if pr and active and pr != active:
+                    # 本阶段只有一台执行 Worker：非活跃 run 的指令不落到别人家的 store
+                    self.set_status(f"run {pr} 暂不可执行（当前 {active}）")
+                    continue
             if kind == "next" and payload.get("auto"):
                 with LOCK:
                     auto_on = bool(STATE["auto"])
@@ -1296,8 +1382,10 @@ class Handler(BaseHTTPRequestHandler):
                 "run_id": rid,
             }
             if FORK:
-                if rid and active and rid != active:
-                    self._json({"ok": False, "error": "该 run 不是当前 run"}, 409)
+                with LOCK:
+                    known = (not rid) or rid == active or rid in RUNS
+                if not known:
+                    self._json({"ok": False, "error": "unknown run_id"}, 400)
                     return
                 if pending > 0:
                     self._json({"ok": False, "error": "该 run 已有一条指令在排队"}, 409)
@@ -1465,7 +1553,8 @@ def _recover_watchdog():
                 rid = STATE.get("run_id") or ""
                 busy = bool(STATE.get("busy"))
                 turns = list(STATE.get("turns") or [])
-            if not rid or busy or not CMD.empty() or STOP.is_set():
+            queued = CMD.qsize() + (DISPATCH.qsize() if FORK else 0)
+            if not rid or busy or queued or STOP.is_set():
                 continue
             now = time.time()
             for t in reversed(turns):     # 最新的超时回合最可能还在页面上
@@ -1505,6 +1594,8 @@ def start_server(port=None):
         STATE["doubao_mode"] = _edge.mode()
     except Exception:
         STATE["doubao_mode"] = "visible"
+    if FORK:
+        threading.Thread(target=_dispatch_loop, daemon=True).start()
     WORKER = Worker()
     WORKER.start()
     ensure_leader_token()
