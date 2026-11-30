@@ -414,15 +414,64 @@
   .fork-panel .fork-err { color:#c98a8a; font-size:11.5px; min-height:16px; }
   .fork-panel .mem-foot button:disabled { opacity:.4; cursor:default; }
 
-  .dispute-bar { align-self:stretch; display:flex; gap:8px; align-items:center;
-    flex-wrap:wrap; padding:9px 12px; margin-top:10px; border:1px solid #4a3b2a;
-    background:#1c1812; border-radius:10px; font-size:12px; color:#d9b26a; }
-  .dispute-bar .spacer { flex:1; }
-  .dispute-bar button { padding:6px 10px; font-size:12px; }
   .merge-panel { width:460px; }
   .merge-panel .merge-body { font-size:13px; color:#c8c9cc; line-height:1.8;
     padding:2px 2px 8px; white-space:pre-wrap; }
   .merge-panel .merge-hint { color:#6f7276; font-size:11px; }
+
+  /* ---------- 合并点与总结块 ---------- */
+  .merge-line { align-self:stretch; display:flex; align-items:center; gap:10px;
+    color:#8fd0aa; font-size:11px; margin:14px 0 4px; }
+  .merge-line::before, .merge-line::after { content:''; flex:1; border-top:1px dashed #3d7f5c; }
+  .merge-card { align-self:stretch; border:1px solid #2f4a3b; background:#121815;
+    border-radius:12px; padding:12px 14px; margin-bottom:6px; }
+  .merge-card .merge-head { font-size:12px; color:#8fd3ae; margin-bottom:8px; }
+  .merge-card .merge-text { font-size:13px; line-height:1.75; color:#dfe2e6;
+    white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; }
+  .merge-card .sect { margin-top:10px; border-top:1px solid #223029; padding-top:8px; }
+  .merge-card .sect h4 { margin:0 0 5px; font-size:11.5px; color:#7f8a84; font-weight:600; }
+  .merge-card .prod { display:flex; gap:8px; align-items:baseline; font-size:12px;
+    color:#c8c9cc; padding:2px 0; }
+  .merge-card .prod .path { color:#8b8d91; font-size:11px;
+    font-family:Consolas,"Cascadia Mono",monospace; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  .merge-card .prod .tag { color:#7f8a84; font-size:11px; flex:0 0 auto; }
+  .merge-card .prod .miss { color:#c98a8a; font-size:11px; flex:0 0 auto; }
+  .merge-card .diff { font-size:12px; color:#c8c9cc; line-height:1.7; padding:3px 0; }
+  .merge-card .diff b { color:#d9b26a; font-weight:600; }
+  .merge-card .next { font-size:12px; color:#8fd3ae; line-height:1.7; }
+
+  /* ---------- 会话选择器 ---------- */
+  .pick-panel { width:760px; max-width:94vw; }
+  .pick-grid { display:flex; gap:12px; min-height:0; }
+  .pick-col { flex:1 1 0; min-width:0; display:flex; flex-direction:column; gap:6px; }
+  .pick-col .ph { display:flex; align-items:center; gap:8px; font-size:11.5px; color:#9a9da2; }
+  .pick-col .ph .sp { flex:1; }
+  .pick-list { flex:1; overflow-y:auto; max-height:44vh; border:1px solid #262a2e;
+    border-radius:8px; background:#101113; padding:4px; }
+  .pick-item { padding:7px 9px; border-radius:6px; font-size:12px; cursor:pointer;
+    display:flex; gap:8px; align-items:center; color:#c8c9cc; }
+  .pick-item:hover { background:#1b1c1f; }
+  .pick-item.sel { background:#1d2a22; color:#8fd0aa; }
+  .pick-item.busy { color:#5d6064; cursor:default; }
+  .pick-item.busy:hover { background:none; }
+  .pick-item .pt { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pick-item .tag { font-size:10px; color:#8b8d91; border:1px solid #303338;
+    border-radius:999px; padding:0 6px; flex:0 0 auto; }
+  .pick-err { color:#c98a8a; font-size:11.5px; min-height:16px; }
+
+  /* ---------- 帮助 ---------- */
+  .help-panel { width:660px; }
+  .help-body { overflow-y:auto; max-height:64vh; }
+  .help-q { border-top:1px solid #222427; padding:9px 2px; }
+  .help-q:first-child { border-top:0; }
+  .help-q summary { cursor:pointer; list-style:none; }
+  .help-q summary::-webkit-details-marker { display:none; }
+  .help-q summary::before { content:'▸'; color:#5fa87f; margin-right:6px; }
+  .help-q[open] summary::before { content:'▾'; }
+  .help-q b { color:#dcdee2; font-size:12.5px; }
+  .help-q p { margin:5px 0 0 18px; color:#9a9da2; font-size:12px; line-height:1.75; }
+  .help-links { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
 
   /* 窄窗：双列转上下 */
   @media (max-width: 520px) {
@@ -494,8 +543,6 @@
     </div>
     <div class="fork-quick" id="fork-quick">
       <button id="fork-btn" hidden title="给两条 lane 各写一个任务，分叉并行">分叉</button>
-      <button id="merge-btn" hidden title="两侧都完成后合并并做一次互评">合并</button>
-      <button id="fork-cancel" hidden title="两侧都还没有产出时可取消分支">取消分支</button>
     </div>
     <div id="branch-panel">
       <div class="bp-status">
@@ -1635,6 +1682,59 @@ async function openRun(runId, fromClick, skipReload) {
   }
 }
 
+/* 合并点分划线 + 总结块：正文来自 merge turn.output，结构来自 merge 记录 summary */
+function addMergeBlock(t) {
+  const line = el('div', 'merge-line');
+  line.appendChild(el('span', '', `合并点${t.fork_seq ? ' F' + t.fork_seq : ''} · 两侧产出已冻结`));
+  chat.appendChild(line);
+
+  const card = el('div', 'merge-card');
+  card.appendChild(el('div', 'merge-head', '合并总结'));
+  const txt = el('div', 'merge-text');
+  renderMarkdown(txt, t.output || '');
+  card.appendChild(txt);
+
+  const s = t.summary || {};
+  if (s.fallback) {
+    card.appendChild(el('div', 'next', '总结生成失败，已回退为原始产出摘录。'));
+  }
+  const prods = s.produced || [];
+  if (prods.length) {
+    const sect = el('div', 'sect');
+    sect.appendChild(el('h4', '', '产出文件'));
+    for (const p of prods) {
+      const row = el('div', 'prod');
+      row.appendChild(el('span', '', p.name || p.path || '（未命名）'));
+      row.appendChild(el('span', 'path', p.path || ''));
+      row.appendChild(el('span', p.exists ? 'tag' : 'miss', p.exists ? '存在' : '未找到'));
+      sect.appendChild(row);
+    }
+    card.appendChild(sect);
+  }
+  const diffs = s.diffs || [];
+  if (diffs.length) {
+    const sect = el('div', 'sect');
+    sect.appendChild(el('h4', '', '分歧'));
+    for (const d of diffs) {
+      const row = el('div', 'diff');
+      if (d.point) row.appendChild(el('b', '', d.point + '：'));
+      row.appendChild(document.createTextNode(`甲 ${d.a || '—'} / 乙 ${d.b || '—'}`));
+      sect.appendChild(row);
+    }
+    card.appendChild(sect);
+  }
+  const nxt = s.next || {};
+  if (nxt.suggestion || nxt.done) {
+    const sect = el('div', 'sect');
+    sect.appendChild(el('h4', '', '下一步'));
+    sect.appendChild(el('div', 'next', nxt.done
+      ? '本次任务已完成，如需其他任务请另外安排。'
+      : (nxt.suggestion || '')));
+    card.appendChild(sect);
+  }
+  chat.appendChild(card);
+}
+
 function renderTurns(turns, opts) {
   opts = opts || {};
   streamSeq++;                       // 取消上一段未跑完的流式动画
@@ -1652,6 +1752,7 @@ function renderTurns(turns, opts) {
         && t.status === 'ok') animateId = t.id;
   }
   for (const t of turns) {
+    if (t.kind === 'merge') { addMergeBlock(t); continue; }
     const row = rowFor(t.agent);
     if (t.lane) {
       const tag = el('span', 'lane-tag',
@@ -1951,7 +2052,7 @@ function initSideScrollbars() {
 const FORK = {
   active: false, parentId: '', byLane: {doubao: null, workbuddy: null},
   childTurns: {doubao: [], workbuddy: []}, busy: {doubao: false, workbuddy: false},
-  focus: 'doubao', sendTo: 'doubao', loadedKey: {}, produced: false,
+  focus: 'doubao', loadedKey: {}, produced: false,
   lastState: null, viewState: '',
   startAt: {doubao: 0, workbuddy: 0}, startChild: {doubao: '', workbuddy: ''},
   compose: {doubao: null, workbuddy: null}, bcastOpen: false,
@@ -2183,25 +2284,6 @@ function renderForkView(s, firstTime) {
   cols.appendChild(makeLane(info, 'workbuddy'));
   chat.appendChild(cols);
 
-  if (info.active.state === 'disputed') {
-    const bar = el('div', 'dispute-bar');
-    bar.appendChild(el('span', '', '互评判为分歧，请老板裁决：'));
-    const mk = (label, choice) => {
-      const b = el('button', '', label);
-      b.onclick = (e) => {
-        e.stopPropagation();
-        api('/api/dispute', {parent_id: FORK.parentId, choice}).then(r => {
-          if (!r || r.ok === false) addSys('裁决失败：' + ((r && r.error) || '未知'), true);
-        });
-      };
-      bar.appendChild(b);
-    };
-    mk('采豆包 A', 'A');
-    mk('采 WB B', 'B');
-    mk('回研讨会', 'REOPEN');
-    chat.appendChild(bar);
-  }
-
   FORK.active = true;
   FORK.viewState = info.active.state;
   FORK.parentId = info.active.run_id;
@@ -2236,34 +2318,42 @@ function updateForkUI(s) {
   const footer = document.querySelector('footer');
   footer.classList.toggle('branching', mode);
   document.getElementById('quick').hidden = mode;
+  if (!mode) {
+    if (FORK.active) {
+      FORK.active = false;
+      FORK.viewState = '';
+      FORK.loadedKey = {};
+      FORK.produced = false;
+      FORK.drafts = {doubao: '', workbuddy: ''};
+      closeBcast(false);
+      // 合并/取消后回到实时主线：openRun 会把“有 fork 记录的 discuss”标成
+      // MERGED_VIEW，如果不在这里清掉，poll 的实时渲染会被一直挡住，
+      // 页面就停在旧的分叉双列上。
+      MERGED_VIEW = false;
+      lastCount = -1;
+      lastSig = null;
+    }
+    return false;
+  }
+
   // 主线自身的 lane 与分叉子 run 的 lane 任一侧在跑，都不允许合并/取消
   const childBusy = (info ? info.children : []).some(
     r => (r.lanes || []).some(l => l.busy));
   const laneBusy = lanes.some(l => l.busy) || childBusy;
-  const disputed = !!info && info.active.state === 'disputed';
-  mergeBtn.disabled = !mode || disputed || s.busy || laneBusy || (s.pending || 0) > 0;
-  mergeBtn.title = disputed ? '已判分歧，请先裁决' : '两侧都完成后合并并做一次互评';
-  cancelBtn.disabled = !mode || disputed || laneBusy || FORK.produced;
+  const missing = !info.byLane.doubao || !info.byLane.workbuddy;
+  const mergeBtn = document.getElementById('merge-btn');
+  const cancelBtn = document.getElementById('fork-cancel');
+  mergeBtn.disabled = missing || s.busy || laneBusy || (s.pending || 0) > 0;
+  mergeBtn.title = missing ? '等待两条 lane 建立'
+    : (laneBusy ? '两侧都完成后才能合并' : '冻结两侧产出，生成总结并回到主线');
+  cancelBtn.disabled = missing || laneBusy || FORK.produced;
+  document.getElementById('bcast-btn').disabled = missing;
+  document.getElementById('bp-run').textContent = info.active.run_id;
+  document.getElementById('bp-hint').textContent = missing
+    ? '等待两条 lane 建立…' : (laneBusy ? '两侧完成后可合并' : '两侧产出已稳定');
 
-  if (mode) {
-    for (const lane of ['doubao', 'workbuddy']) {
-      if (info.byLane[lane]) loadLane(lane, info.byLane[lane]);
-    }
-    if (!FORK.active) {
-      FORK.focus = 'doubao';
-      FORK.sendTo = 'doubao';
-      FORK.loadedKey = {};
-      FORK.produced = false;
-      FORK.childTurns = {doubao: [], workbuddy: []};
-      FORK.startAt = {doubao: 0, workbuddy: 0};
-      FORK.startChild = {doubao: '', workbuddy: ''};
-      renderForkView(s, true);
-      paintSendTo();
-    } else if (FORK.viewState !== info.active.state) {
-      renderForkView(s, false);      // frozen → disputed 时补出裁决条
-    }
-    FORK.viewState = info.active.state;
-    return true;
+  for (const lane of ['doubao', 'workbuddy']) {
+    if (info.byLane[lane]) loadLane(lane, info.byLane[lane]);
   }
   if (!FORK.active) {
     FORK.focus = 'doubao';
@@ -2373,7 +2463,7 @@ function openMergeDialog() {
   panel.appendChild(el('div', 'merge-body',
     `豆包 ${count('doubao')} 轮 / WB ${count('workbuddy')} 轮，确认双方都完成？`));
   panel.appendChild(el('div', 'merge-hint',
-    '合并会冻结两侧快照并做一次互评；任一侧还在生成或补抓未完成时不能合并。'));
+    '合并会冻结两侧快照并生成一段总结；任一侧还在生成或补抓未完成时不能合并。'));
   const foot = el('div', 'mem-foot');
   foot.appendChild(el('span', 'hint', ''));
   const cancel = el('button', '', '再等等');
@@ -2390,7 +2480,7 @@ function openMergeDialog() {
         return;
       }
       closeMergeDialog();
-      addSys('已提交合并，等互评结果…');
+      addSys('已提交合并，生成总结中…');
     } catch (e) {
       addSys('合并失败：' + e, true);
       ok.disabled = false;
@@ -2449,6 +2539,75 @@ document.getElementById('bcast-input').addEventListener('input', e => {
   ta.style.height = 'auto';
   ta.style.height = Math.min(ta.scrollHeight, 110) + 'px';
 });
+document.getElementById('bcast-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendBcast();
+  }
+});
+
+/* ---------- V7：帮助 ---------- */
+let helpMask = null;
+const HELP_FAQ = [
+  ['按钮为什么是灰的？',
+   '当前条件不满足：有任务在跑、队列里还有一条、或这一侧正在生成。鼠标停上去看按钮提示；等这一轮结束就好。'],
+  ['分支怎么用？',
+   '主线空闲时点「分叉」，左右两列各写一条任务 → 两条 lane 并行、互不可见 → 两侧都完成后点「合并」冻结产出并生成总结 → 自动回到主线继续讨论。'],
+  ['新建对话为什么被拒？',
+   '两种情况：有 run 正在跑（返回 409 runs_active，等结束再建），或所选会话已被其它对话占用（session_busy，换一条会话）。'],
+  ['能发文件或截图吗？',
+   '当前版本暂不支持附件与上传，只能发文字。文件相关的需求请走 GitHub issues 反馈。'],
+  ['想选很旧的会话？',
+   '先在客户端里点开那条会话，再回到「新建」选择器点刷新。列表只显示客户端最近渲染出来的会话，不做滚动加载，也不用手输 id。'],
+  ['重启后自动接力会自己续上吗？',
+   '不会。自动开关不持久化，重启后需要重新点「自动」；历史记录和绑定不受影响。'],
+  ['合并总结在哪里看？',
+   '合并完成回到主线，在合并点分划线下方：正文 + 产出文件（存在/未找到）+ 分歧 + 下一步。总结生成失败时会回退成两侧原始产出摘录，记录不会丢。'],
+];
+
+function closeHelp() {
+  if (helpMask) { helpMask.remove(); helpMask = null; }
+  document.removeEventListener('keydown', helpEsc);
+}
+
+function helpEsc(e) { if (e.key === 'Escape') closeHelp(); }
+
+function openHelp() {
+  if (helpMask) return;
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel help-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '帮助'));
+  head.appendChild(el('span', 'sub', '常见问题与反馈入口'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeHelp;
+  head.appendChild(x);
+  panel.appendChild(head);
+
+  const body = el('div', 'help-body');
+  for (const [q, a] of HELP_FAQ) {
+    const d = document.createElement('details');
+    d.className = 'help-q';
+    const s = document.createElement('summary');
+    s.appendChild(el('b', '', q));
+    d.appendChild(s);
+    d.appendChild(el('p', '', a));
+    body.appendChild(d);
+  }
+  const links = el('div', 'help-links');
+  links.appendChild(spLink('GitHub Issues', 'https://github.com/Slayer0122/patchbay/issues'));
+  links.appendChild(spLink('邮件反馈', 'mailto:507658606@qq.com', true));
+  body.appendChild(links);
+  panel.appendChild(body);
+
+  mask.appendChild(panel);
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closeHelp(); });
+  document.body.appendChild(mask);
+  helpMask = mask;
+  document.addEventListener('keydown', helpEsc);
+}
+
+document.getElementById('help-btn').onclick = openHelp;
 
 /* ---------- 主循环 ---------- */
 let lastCount = -1;

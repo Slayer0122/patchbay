@@ -273,7 +273,7 @@ def _q_size(name: str | None = None) -> int:
 
 
 def _lane_queue_has_ask_locked(lane: str) -> bool:
-    busy_kinds = ("ask", "fork_lane", "review", "recover", "retro_lane")
+    busy_kinds = ("ask", "fork_lane", "recover")
     return any(k in busy_kinds for k, _ in (QUEUES.get(lane) or []))
 
 
@@ -516,7 +516,7 @@ def _lane_loop(lane: str):
     while True:
         kind, payload = _q_take(lane)
         take_ts = time.time()
-        busy = kind in ("ask", "fork_lane", "review", "recover", "retro_lane")
+        busy = kind in ("ask", "fork_lane", "recover")
         if busy:
             with LOCK:
                 LANE_OCCUPY[lane] = LANE_OCCUPY.get(lane, 0) + 1
@@ -547,7 +547,7 @@ def _lane_loop(lane: str):
             if isinstance(payload, dict) and payload.get("pending_key"):
                 with LOCK:
                     _pending_dec_locked(payload)
-            # review 等同步等待的指令：正常结束也要唤醒调用方
+            # 同步等待的指令：正常结束也要唤醒调用方
             ev = payload.get("ev") if isinstance(payload, dict) else None
             if ev is not None:
                 ev.set()
@@ -576,8 +576,6 @@ def _run_control_cmd(kind: str, payload):
         CORE.on_fork(payload)
     elif kind == "merge":
         CORE.on_merge(payload)
-    elif kind == "dispute":
-        CORE.on_dispute(payload)
     elif kind == "fork_cancel":
         CORE.on_fork_cancel(payload)
     elif kind == "conclude":
@@ -915,8 +913,6 @@ class Worker(threading.Thread):
                     self.on_fork(payload)
                 elif kind == "merge":
                     self.on_merge(payload)
-                elif kind == "dispute":
-                    self.on_dispute(payload)
                 elif kind == "fork_cancel":
                     self.on_fork_cancel(payload)
                 elif kind == "conclude":
@@ -1318,8 +1314,8 @@ class Worker(threading.Thread):
             return True
         if FORK and self.store is not None:
             meta = RunMeta.load(self.store.dir, self.store.run_id)
-            if meta.state in ("frozen", "disputed", "merged"):
-                self.set_status(f"主线 {meta.state}，先合并/裁决再继续")
+            if meta.state in ("frozen", "disputed", "merged"):  # disputed=旧数据兼容
+                self.set_status(f"主线 {meta.state}，先合并/收口再继续")
                 return False
         with LOCK:
             who = STATE["speaker"]
@@ -1831,49 +1827,7 @@ class Worker(threading.Thread):
                 STATE["status"] = f"已自动补抓 {tid}，轮到 {STATE['speaker']}"
         _sync_active()
 
-    def on_retro(self, store=None, quiet=False):
-        """研讨会结束：两个模型各写三条复盘，追加到角色成长记录。"""
-        store = store or self.store
-        if not store:
-            self.set_status("还没有可复盘的研讨会")
-            return
-        topic = ""
-        try:
-            with open(os.path.join(store.dir, "bind.json"), encoding="utf-8") as f:
-                topic = json.load(f).get("topic", "")
-        except Exception:
-            pass
-        if not quiet:
-            with LOCK:
-                speaker = STATE["speaker"]
-                last = STATE["last_output"]
-        results = {}
-        for name in ("doubao", "workbuddy"):
-            self.set_status(f"复盘：{name} 正在写成长记录…")
-            try:
-                turn = self._ask_sync(name, relay.retro_prompt(name),
-                                      direct=True, quiet=quiet, store=store, timeout=90)
-            except Exception as e:
-                results[name] = f"error: {e}"
-                continue
-            if turn and turn.status == "ok" and (turn.output or "").strip():
-                try:
-                    memory.append_growth(name, topic or "未命名", turn.output)
-                    results[name] = "ok"
-                except Exception as e:
-                    results[name] = f"write_error: {e}"
-            else:
-                results[name] = turn.status if turn else "fail"
-        if quiet:
-            self.set_status("上一场复盘完成，可以开始新对话")
-            return
-        with LOCK:
-            STATE["speaker"] = speaker
-            STATE["last_output"] = last
-            STATE["status"] = "复盘完成：" + "，".join(f"{n}={r}" for n, r in results.items())
-        _sync_active()
-
-    # ---------- W8：分叉 / 合并 / 互评 / 分歧 ----------
+    # ---------- W8：分叉 / 合并 ----------
     @staticmethod
     def _child_bind(parent, lane):
         if parent is None:
@@ -1968,7 +1922,9 @@ class Worker(threading.Thread):
         self.set_status("已分叉，两条 lane 并行执行…")
 
     @staticmethod
-    def _snapshot_text(snapshots: dict) -> str:
+    def _anon_text(snapshots: dict) -> str:
+        """总结 prompt 专用：甲/乙匿名，绝不出现 lane 名。"""
+        labels = {"doubao": "甲", "workbuddy": "乙"}
         parts = []
         for lane in ("doubao", "workbuddy"):
             path = snapshots.get(lane)
@@ -1976,57 +1932,120 @@ class Worker(threading.Thread):
             if path and os.path.isfile(path):
                 turns = verify_snapshot(path).get("turns") or []
             body = "\n\n".join((t.get("output") or "").strip() for t in turns).strip()
-            parts.append(f"【{'豆包' if lane == 'doubao' else 'WB'}】\n{body or '（无产出）'}")
+            parts.append(f"【{labels[lane]}的产出】\n{body or '（无产出）'}")
         return "\n\n".join(parts)
 
-    def _review_prompt(self, snapshots) -> str:
+    def _summary_prompt(self, snapshots) -> str:
         return (
-            "只做一次互评，不要继续原任务，也不要改写任何产出。下面是分叉期间两条 lane 的冻结产出：\n\n"
-            + self._snapshot_text(snapshots)
-            + "\n\n只输出一个 JSON 对象，不要输出 JSON 之外的任何文字：\n"
-            '{"blocking": [{"type": "事实错误|与主线前提矛盾|违反老板约束|不可执行", '
-            '"detail": "一句话"}], "minor": ["一句话"], "verdict": "统一|分歧"}\n'
-            "blocking 只允许上面四类；其余问题一律放进 minor。"
+            "你要为一次分叉合并写一段工作总结。两份产出分属两个作者，"
+            "你不知道哪份是你写的，不要猜测作者身份。\n"
+            "不要继续原任务，不要改写产出。\n\n"
+            + self._anon_text(snapshots)
+            + "\n\n请输出三部分：\n"
+            "1. 分歧清单：甲和乙在哪里不同（没有就写“无明显分歧”）\n"
+            "2. 结论：两份产出各自成立了什么\n"
+            "3. 下一步建议；若判断无需继续，明确写“本次任务已完成，如需其他任务请另外安排”\n\n"
+            "最后单独输出一个 ```json 代码块（不要在代码块外重复 JSON）：\n"
+            '{"produced": [{"path": "D:/..."}], '
+            '"diffs": [{"point": "…", "a": "…", "b": "…"}], '
+            '"next": {"done": false, "suggestion": "…"}}\n'
+            "produced 只列两份产出里明确写出的文件路径，按原样抄，不要编造。"
         )
 
     @staticmethod
-    def _parse_review(lane, turn):
-        if turn is None or turn.status != "ok":
-            raise RuntimeError(f"{lane} 互评失败：{getattr(turn, 'status', 'no-turn')}")
-        text = turn.output or ""
-        i, j = text.find("{"), text.rfind("}")
-        if i < 0 or j <= i:
-            raise RuntimeError(f"{lane} 互评不是 JSON")
-        data = json.loads(text[i:j + 1])
-        if not isinstance(data, dict):
-            raise RuntimeError(f"{lane} 互评结构不对")
-        return data
+    def _restore_lanes(text: str) -> str:
+        """总结输出里的匿名标签映射回真实 lane（甲=豆包，乙=WB）。"""
+        return (text or "").replace("甲", "豆包").replace("乙", "WB")
 
     @staticmethod
-    def _judge_reviews(reviews: dict):
-        blocking, minor = [], []
-        for lane, rev in reviews.items():
-            items = rev.get("blocking") or []
-            if isinstance(items, (str, dict)):
-                items = [items]
-            for it in items:
-                text = (str(it.get("type") or it.get("detail") or "")
-                        if isinstance(it, dict) else str(it))
-                entry = {"lane": lane, "item": it}
-                if any(k in text for k in BLOCKING_KINDS):
-                    blocking.append(entry)
-                else:
-                    minor.append(entry)
-            more = rev.get("minor") or []
-            if isinstance(more, (str, dict)):
-                more = [more]
-            for it in more:
-                minor.append({"lane": lane, "item": it})
-        return ("disputed" if blocking else "unified"), blocking, minor
+    def _produced_item(path, *, name="", typ="", source="model"):
+        p = str(path or "").strip().strip('"\'')
+        base = os.path.basename(p.replace("\\", "/")) if p else ""
+        return {
+            "path": p,
+            "exists": bool(p) and os.path.isfile(p),
+            "name": name or base,
+            "type": typ or (os.path.splitext(base)[1].lstrip(".").lower() if base else ""),
+            "source": source,
+        }
+
+    @staticmethod
+    def _regex_produced(text: str) -> list:
+        """按行抽 Windows 绝对路径：允许空格，去尾部标点/括号。"""
+        out, seen = [], set()
+        for line in (text or "").splitlines():
+            for m in re.finditer(r"[A-Za-z]:[\\/][^\"\n]+", line):
+                p = m.group(0)
+                for cut in ("（", "(", "；", ";"):
+                    if cut in p:
+                        p = p.split(cut, 1)[0]
+                p = re.sub(r"\s{2,}", " ", p).strip().rstrip("，。；：、,;:)]}）\"'")
+                if not p or p in seen:
+                    continue
+                seen.add(p)
+                out.append(Worker._produced_item(p, source="regex"))
+        return out
+
+    @classmethod
+    def _parse_summary(cls, text: str, snapshots: dict):
+        """三态：正常 JSON / JSON 坏但有正文 / 完全没正文。
+
+        返回 (正文, summary 结构)。后两态都必须能写 merge 记录。
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return cls._merge_summary(snapshots), {
+                "fallback": True, "produced": [], "diffs": [],
+                "next": {"done": False, "suggestion": "总结生成失败，请查看两侧原始产出。"},
+            }
+        data = None
+        body = raw
+        m = re.search(r"```json\s*(.*?)```", raw, re.S | re.I)
+        if m:
+            try:
+                data = json.loads(m.group(1))
+            except Exception:
+                data = None
+            if data is not None:
+                body = (raw[:m.start()] + raw[m.end():]).strip()
+        if data is None:
+            i, j = raw.find("{"), raw.rfind("}")
+            if i >= 0 and j > i:
+                try:
+                    data = json.loads(raw[i:j + 1])
+                except Exception:
+                    data = None
+                if data is not None:
+                    body = (raw[:i] + raw[j + 1:]).strip()
+        produced = []
+        diffs = []
+        nxt = {"done": False, "suggestion": ""}
+        if isinstance(data, dict):
+            for it in (data.get("produced") or []):
+                if not isinstance(it, dict):
+                    it = {"path": it}
+                if str(it.get("path") or "").strip():
+                    produced.append(cls._produced_item(
+                        it.get("path"), name=str(it.get("name") or ""),
+                        typ=str(it.get("type") or ""), source="model"))
+            for it in (data.get("diffs") or []):
+                if isinstance(it, dict):
+                    diffs.append({"point": str(it.get("point") or ""),
+                                  "a": str(it.get("a") or ""),
+                                  "b": str(it.get("b") or "")})
+            if isinstance(data.get("next"), dict):
+                nxt = {"done": bool(data["next"].get("done")),
+                       "suggestion": str(data["next"].get("suggestion") or "")}
+        if not produced:
+            produced = cls._regex_produced(raw)
+        if not body:
+            body = raw
+        return body, {"fallback": False, "produced": produced,
+                      "diffs": diffs, "next": nxt}
 
     @staticmethod
     def _merge_summary(snapshots: dict) -> str:
-        parts = ["合并：两侧已统一。"]
+        parts = ["合并：两侧产出已冻结（总结生成失败，以下为原始产出摘录）。"]
         for lane in ("doubao", "workbuddy"):
             path = snapshots.get(lane)
             turns = verify_snapshot(path).get("turns") or [] if path else []
@@ -2057,7 +2076,10 @@ class Worker(threading.Thread):
 
     @staticmethod
     def _commit_merge(parent, data, summary, next_state, children):
-        """merge 记录与 merge turn 共用写线程 reserve 出的同一个 seq。"""
+        """merge 记录与 merge turn 共用写线程 reserve 出的同一个 seq。
+
+        正文只进 turn.output，结构只进 merge 记录（SPEC 3.3 单一来源）。
+        """
         w = _writer_for(parent.dir)
 
         def do():
@@ -2065,8 +2087,8 @@ class Worker(threading.Thread):
             written = False
             try:
                 w.store._write_turn_local({
-                    "kind": "merge", "lane": "host", "agent": "host", "status": "ok",
-                    "output": summary,
+                    "kind": "merge", "lane": "host", "agent": "workbuddy",
+                    "status": "ok", "output": summary,
                     "fork_ref": [children["doubao"], children["workbuddy"]],
                 }, next_state, seq)
                 written = True
@@ -2097,45 +2119,35 @@ class Worker(threading.Thread):
         except Exception as e:
             self.set_status(f"快照冻结失败：{e}")
             return
-        self.set_status("快照已冻结，两侧互评中…")
-        prompt = self._review_prompt(snapshots)
-        jobs = {}
-        for lane, cid in children.items():
-            ev, box = threading.Event(), {}
-            _q_push(lane, ("review", {
-                "lane": lane, "run_id": cid, "prompt": prompt,
-                "timeout": 180, "ev": ev, "box": box,
-            }))
-            jobs[lane] = (ev, box)
+        self.set_status("快照已冻结，小陈正在写总结…")
+        turn = None
         try:
-            reviews = {}
-            for lane, (ev, box) in jobs.items():
-                ev.wait()
-                if "error" in box:
-                    raise RuntimeError(box["error"])
-                reviews[lane] = self._parse_review(lane, box.get("turn"))
+            turn = self._ask_sync("workbuddy", self._summary_prompt(snapshots),
+                                  quiet=True, persist=False, timeout=180)
         except Exception as e:
-            self.set_status(f"互评失败，主线保持 frozen：{e}")
-            return
-        verdict, blocking, minor = self._judge_reviews(reviews)
-        summary = (self._merge_summary(snapshots) if verdict == "unified"
-                   else "合并：互评判分歧，等待老板选择")
-        next_state = "running" if verdict == "unified" else "disputed"
+            self.set_status(f"总结生成失败，回退拼接：{e}")
+        text = turn.output if (turn is not None and turn.status == "ok") else ""
+        body, summary = self._parse_summary(text, snapshots)
+        # 匿名只在喂 prompt 时成立：写入前把甲/乙映射回真 lane
+        body = self._restore_lanes(body)
+        summary["diffs"] = [
+            {k: self._restore_lanes(v) for k, v in d.items()}
+            for d in (summary.get("diffs") or [])
+        ]
+        nxt = summary.get("next") or {}
+        if nxt.get("suggestion"):
+            nxt["suggestion"] = self._restore_lanes(nxt["suggestion"])
         data = {
             "fork_seq": fork_seq,
             "parent_id": pid,
-            "state": verdict,
-            "chosen": None,
             "children": children,
             "snapshots": {lane: os.path.relpath(path, parent.dir)
                           for lane, path in snapshots.items()},
-            "reviews": reviews,
-            "blocking": blocking,
-            "minor": minor,
+            "summary": summary,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         try:
-            self._commit_merge(parent, data, summary, next_state, children)
+            seq = self._commit_merge(parent, data, body, "running", children)
         except Exception as e:
             self.set_status(f"合并记录写入失败：{e}")
             return
@@ -2144,7 +2156,7 @@ class Worker(threading.Thread):
         with LOCK:
             rec = RUNS.get(pid)
             if rec is not None:
-                rec["state"] = next_state
+                rec["state"] = "running"
             for cid in children.values():
                 cr = RUNS.get(cid)
                 if cr is not None:
@@ -2153,59 +2165,16 @@ class Worker(threading.Thread):
                     for lane in cr["lanes"].values():
                         lane["busy"] = False
                         lane["pending"] = 0
-            if verdict == "unified":
-                STATE["last_output"] = summary
-                STATE["speaker"] = "doubao"
-                STATE["stopping"] = False
+            STATE["turns"].append({
+                "id": f"{seq:04d}-host", "agent": "workbuddy", "status": "ok",
+                "output": body, "ms": 0, "reason": "", "prompt": "",
+                "kind": "merge", "summary": summary,
+            })
+            STATE["last_output"] = body
+            STATE["speaker"] = "doubao"
+            STATE["stopping"] = False
         _sync_active()
-        self.set_status("合并完成：统一，继续讨论" if verdict == "unified"
-                        else "互评判分歧，等待老板选择")
-
-    def on_dispute(self, payload):
-        parent = self.store
-        pid = payload.get("parent_id") or ""
-        choice = payload.get("choice") or ""
-        if parent is None or parent.run_id != pid:
-            self.set_status("裁决的 parent 不是当前主线")
-            return
-        if choice not in ("A", "B", "REOPEN"):
-            self.set_status("choice 只能是 A / B / REOPEN")
-            return
-        meta = RunMeta.load(parent.dir, parent.run_id)
-        if meta.state != "disputed":
-            self.set_status(f"主线不是 disputed（当前 {meta.state}）")
-            return
-        merges = [r for r in parent.records() if r.get("kind") == "merge"]
-        if not merges:
-            self.set_status("找不到待裁决的 merge 记录")
-            return
-        seq = int(merges[-1]["seq"])
-        data = parent.read_merge(seq)
-        data["chosen"] = choice
-        data["state"] = "chosen"
-        data["decided_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        parent.write_merge(seq, data)
-        if choice in ("A", "B"):
-            lane = "doubao" if choice == "A" else "workbuddy"
-            path = data.get("snapshots", {}).get(lane)
-            if path:
-                path = os.path.join(parent.dir, path)
-                body = "\n\n".join(
-                    (t.get("output") or "").strip()
-                    for t in verify_snapshot(path).get("turns") or []).strip()
-                with LOCK:
-                    STATE["last_output"] = body
-                    STATE["speaker"] = relay.other(lane)
-        parent.set_state("running")
-        with LOCK:
-            rec = RUNS.get(pid)
-            if rec is not None:
-                rec["state"] = "running"
-                rec["busy"] = False
-                rec["stopping"] = False
-        _sync_active()
-        self.set_status({"A": "已采豆包，主线继续", "B": "已采 WB，主线继续",
-                         "REOPEN": "已回研讨会，主线继续"}[choice])
+        self.set_status("合并完成，总结已生成，继续讨论")
 
     def on_fork_cancel(self, payload):
         parent = self.store
@@ -2607,22 +2576,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": reason}, 409)
                 return
             CMD.put(("merge", {"parent_id": pid, "run_id": pid}))
-            self._json({"ok": True, "queued": True})
-            return
-        elif path == "/api/dispute":
-            if not FORK:
-                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
-                return
-            pid = (payload.get("parent_id") or "").strip()
-            choice = (payload.get("choice") or "").strip().upper()
-            if choice not in ("A", "B", "REOPEN"):
-                self._json({"ok": False, "error": "choice 只能是 A / B / REOPEN"}, 400)
-                return
-            meta = RunMeta.load(os.path.join(ROOT, "runs", pid), pid)
-            if meta.state != "disputed":
-                self._json({"ok": False, "error": f"主线不是 disputed（{meta.state}）"}, 409)
-                return
-            CMD.put(("dispute", {"parent_id": pid, "choice": choice, "run_id": pid}))
             self._json({"ok": True, "queued": True})
             return
         elif path == "/api/fork/cancel":

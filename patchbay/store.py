@@ -463,6 +463,7 @@ class RunStore:
             raise SnapshotFrozen("merged run 不可再写")
         if meta.state == "frozen" and kind not in ("fork", "merge", "conclude"):
             raise SnapshotFrozen(f"frozen run 只允许 fork/merge/conclude，收到 {kind}")
+        # disputed/chosen 仅为旧数据兼容：V2 新写入不产生 disputed，也不写 chosen
         if meta.state == "disputed" and not (
             kind == "conclude" or (kind == "merge" and record.get("chosen"))
         ):
@@ -487,7 +488,7 @@ class RunStore:
             "raw_ref": record.get("raw_ref") or "",
             "extra": record.get("extra") or {},
         }
-        if kind == "merge" and record.get("chosen"):
+        if kind == "merge" and record.get("chosen"):  # 旧数据兼容，V2 不再写
             payload["chosen"] = record["chosen"]
         path = os.path.join(self.dir, "turns", f"{seq:04d}-{lane}.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -796,15 +797,20 @@ class RunStore:
                 continue
             lane = r.get("lane") or "host"
             output = r.get("output") or ""
+            summary = {}
             if kind == "merge":
                 try:
                     decision = store.read_merge(int(r.get("seq")))
+                    summary = decision.get("summary") or {}
+                    # 旧数据兼容：老 merge 记录里的 chosen 照旧展示，V2 不再写
                     if decision.get("chosen"):
                         output += f"（裁决：{decision['chosen']}）"
                 except Exception:
                     pass
             item = RunStore._turn_view(r, lane=lane)
             item["output"] = output
+            if kind == "merge":
+                item["summary"] = summary
             out.append(item)
         return {"turns": out, "merged": True}
 
