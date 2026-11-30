@@ -923,9 +923,13 @@ class DoubaoAdapter(Adapter):
     # ---------- 模型 ----------
     # 豆包页面有近 200 个 button，逐个 inner_text/bounding_box 要几秒一次；
     # 一次 evaluate 里把文本和位置全量筛完，只把命中的那个句柄取回来。
+    # 新版权豆包给模型按钮挂了稳定 testid；模型名文本不再固定前缀（MiMo 等新模型），
+    # 旧正则只作兜底，不能再作为唯一判据。
+    MODEL_BUTTON_SELECTOR = '[data-testid="chat_input_action_model"]'
+
     MODEL_BUTTON_JS = """() => {
       const h = innerHeight || 800;
-      const re = /^(自动|豆包\\s|DeepSeek|Qwen|Kimi|GLM)/;
+      const re = /^(自动|豆包\\s|DeepSeek|Qwen|Kimi|GLM|MiMo)/;
       const out = [];
       const bs = document.querySelectorAll('button');
       for (let i = 0; i < bs.length; i++) {
@@ -945,6 +949,18 @@ class DoubaoAdapter(Adapter):
 
     @classmethod
     def _model_button(cls, page):
+        # 优先 testid：豆包升级后模型名可能是 MiMo 等任意前缀，文本正则不可靠
+        try:
+            el = page.query_selector(cls.MODEL_BUTTON_SELECTOR)
+        except Exception:
+            el = None
+        if el:
+            try:
+                box = el.bounding_box()
+            except Exception:
+                box = None
+            if box and box.get("width") and box.get("height"):
+                return el
         try:
             idxs = page.evaluate(cls.MODEL_BUTTON_JS) or []
         except Exception:
@@ -962,11 +978,18 @@ class DoubaoAdapter(Adapter):
 
     @staticmethod
     def _menu_model_name(item) -> str:
+        # 新版菜单：模型名在 div.min-w-0.overflow-hidden，span.shrink-0 已改成价格角标
         try:
             return item.evaluate(
                 """el => {
-                  const s = el.querySelector('span.shrink-0');
-                  return s ? (s.innerText || '').trim() : '';
+                  const box = el.querySelector('div.min-w-0.overflow-hidden');
+                  if (box) {
+                    const t = (box.innerText || '').trim().split('\\n')[0].trim();
+                    if (t) return t;
+                  }
+                  const lines = (el.innerText || '').split('\\n')
+                    .map(s => s.trim()).filter(Boolean);
+                  return lines[0] || '';
                 }"""
             ) or ""
         except Exception:
