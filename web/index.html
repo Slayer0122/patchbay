@@ -306,6 +306,15 @@
   footer .qdot.wb { background:#4a6b9a; }
   footer .qdot.doubao { background:#3d7f5c; }
 
+  /* 分叉/合并/取消分支：挪到输入框旁、私聊按钮同一区域（老板定的位置），样式跟私聊按钮一致 */
+  footer .fork-quick { display:none; flex-direction:column; gap:4px; flex:0 0 auto; align-self:center; }
+  footer .fork-quick:has(button:not([hidden])) { display:flex; }  /* 全隐藏时不占位，关开关后 footer 与 v1 完全一致 */
+  footer .fork-quick button { padding:3px 8px; font-size:11px; line-height:1.4;
+    color:#8b8d91; background:transparent; border:1px solid #26272a; border-radius:8px; }
+  footer .fork-quick button:hover:not(:disabled) { background:#1b1c1f; border-color:#303338; color:#e6e8ea; }
+  footer .fork-quick button:disabled { opacity:.4; cursor:default; }
+  footer .fork-quick button[hidden] { display:none; }
+
   /* ---------- 分叉双列（PB_FORK=1 且主线 frozen 时才出现） ---------- */
   .lineage { align-self:stretch; display:flex; align-items:center; gap:8px;
     font-size:11px; color:#8b8d93; padding:7px 12px; border:1px solid #2a2d31;
@@ -420,9 +429,6 @@
     <button id="memory-btn" title="查看和编辑两人的复盘记录与项目笔记">记忆</button>
     <button id="retro-btn" title="让两位各写三条复盘，追加到成长记录">复盘</button>
     <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
-    <button id="fork-btn" hidden title="给两条 lane 各写一个任务，分叉并行">分叉</button>
-    <button id="merge-btn" hidden title="两侧都完成后合并并做一次互评">合并</button>
-    <button id="fork-cancel" hidden title="两侧都还没有产出时可取消分支">取消分支</button>
     <span id="chinfo" class="muted"></span>
     <span class="spacer"></span>
     <span id="runid"></span>
@@ -440,6 +446,11 @@
       <button class="quick-row" data-target="doubao" title="只和小林说话；再点一次退出私聊">
         <span class="qdot doubao"></span><span>私聊小林</span>
       </button>
+    </div>
+    <div class="fork-quick" id="fork-quick">
+      <button id="fork-btn" hidden title="给两条 lane 各写一个任务，分叉并行">分叉</button>
+      <button id="merge-btn" hidden title="两侧都完成后合并并做一次互评">合并</button>
+      <button id="fork-cancel" hidden title="两侧都还没有产出时可取消分支">取消分支</button>
     </div>
     <div id="sendto" hidden title="双列时分开发送；点某一列会自动切到那一列">
       <button data-to="doubao">豆包</button>
