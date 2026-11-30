@@ -46,6 +46,10 @@
   .item:hover { background:#1b1c1f; }
   .item.cur { background:#1d2a22; color:#8fd0aa; }
   .item .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .item-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:1px; }
+  .item-main .t { flex:0 0 auto; }
+  .item .combo { color:#6f7276; font-size:10.5px; line-height:1.25; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
   .item .when { color:#55585c; font-size:10px; flex:0 0 auto; white-space:nowrap; }
   .item .badge { margin-left:auto; flex:0 0 auto; font-size:10px; line-height:16px;
     color:#8fd0aa; border:1px solid #303338; background:#1b1d20; border-radius:999px;
@@ -1435,6 +1439,29 @@ function openRunMenu(r, row, btn) {
   }, 0);
 }
 
+function comboParts(r) {
+  const b = (r && r.bind) || {};
+  const parts = [];
+  for (const lane of ['doubao', 'workbuddy']) {
+    const it = b[lane] || {};
+    const t = String(it.title || it.id || '').trim();
+    if (t) parts.push({lane, t});
+  }
+  return parts;
+}
+
+function comboShort(r) {
+  const parts = comboParts(r);
+  if (!parts.length) return '';
+  const clip = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+  if (parts.length === 1) return '仅' + NAMES[parts[0].lane] + '：' + clip(parts[0].t, 10);
+  return clip(parts[0].t, 9) + ' × ' + clip(parts[1].t, 9);
+}
+
+function comboFull(r) {
+  return comboParts(r).map(x => NAMES[x.lane] + '「' + x.t + '」').join(' × ');
+}
+
 function runRow(r, depth, kids) {
   const row = el('div', 'item' + (r.run_id === CUR_RUN ? ' cur' : '')
     + (depth ? ' child' : ''));
@@ -1451,12 +1478,22 @@ function runRow(r, depth, kids) {
   } else if (depth) {
     row.appendChild(el('span', 'caret', '└'));
   }
-  row.appendChild(el('span', 't', runTitle(r)));
+  const main = el('div', 'item-main');
+  main.appendChild(el('span', 't', runTitle(r)));
+  // 会话组合：标题下方灰色小字，让老板一眼看出这条记录由哪两侧会话组成
+  const combo = comboShort(r);
+  if (combo) {
+    const c = el('span', 'combo', combo);
+    c.title = comboFull(r);
+    main.appendChild(c);
+  }
+  row.appendChild(main);
   if (!depth && !hasAnyBind(r)) {
     row.appendChild(el('span', 'lane-tag', '只读'));
     row.title = r.run_id + ' · 没有绑定会话，只能回放';
   } else {
-    row.title = r.run_id + (r.topic ? ' · ' + r.topic : '');
+    row.title = r.run_id + (r.topic ? ' · ' + r.topic : '')
+      + (combo ? ' · ' + comboFull(r) : '');
   }
   const badge = depth
     ? (NAMES[r.origin_lane] || 'direct')
