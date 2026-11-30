@@ -181,6 +181,27 @@ def verify_snapshot(path: str) -> dict:
     return data
 
 
+def occupation_map(root: str) -> dict:
+    """V1：活跃 run 的会话占用映射，key=(lane,session_id)，merged 不算占用。"""
+    out = {}
+    base = os.path.join(root, "runs")
+    if not os.path.isdir(base):
+        return out
+    for name in sorted(os.listdir(base), reverse=True):
+        d = os.path.join(base, name)
+        if not os.path.isdir(d):
+            continue
+        meta = RunMeta.load(d, name)
+        # disputed 仅为旧数据兼容（V2 新写入不产生该状态）
+        if meta.state not in ("running", "frozen", "disputed"):
+            continue
+        for item in load_bind(d)["lanes"]:
+            sid = str(item.get("session_id") or "").strip()
+            if sid:
+                out[f"{item['lane']}:{sid}"] = name
+    return out
+
+
 def _clean_title(raw: str, limit: int = 20) -> str:
     """把话题/首句压成一句短标题：去客套、去句末标点、超长截断。"""
     s = re.sub(r"\s+", " ", (raw or "").strip())
@@ -676,8 +697,9 @@ class RunStore:
             count = len([x for x in os.listdir(td) if x.endswith(".json")]) if os.path.isdir(td) else 0
             out.append({
                 "run_id": name,
-                "title": RunStore._title_for(bind, d, name),
-                "topic": bind["topic"],
+                "title": RunStore._title_for(
+                    {"topic": meta.topic or bind["topic"]}, d, name),
+                "topic": meta.topic or bind["topic"],
                 "at": bind["at"],
                 "ts": bind["ts"],
                 "bind": bind_sessions(bind),

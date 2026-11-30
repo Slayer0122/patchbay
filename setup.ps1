@@ -1,4 +1,4 @@
-﻿param(
+﻿﻿param(
     [switch]$DryRun,
     [switch]$NoBind,
     [switch]$NoPause,
@@ -563,8 +563,8 @@ if (-not $NoShortcut) { New-DesktopShortcut $py.Exe }
 
 Write-Host ""
 Write-Host "完成。接下来：" -ForegroundColor White
-Write-Host "  1. 在左侧分别选中豆包和 WorkBuddy 的会话"
-Write-Host "  2. 点「新对话」，输入第一句话并回车"
+Write-Host "  1. 点左侧「新建」，两边各选一条已有会话"
+Write-Host "  2. 输入第一句话并回车"
 Write-Host ""
 
 if (-not $NoPause) {

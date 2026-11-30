@@ -8,6 +8,7 @@
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import sys
@@ -23,8 +24,8 @@ sys.path.insert(0, ROOT)
 from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
 from patchbay.store import (  # noqa: E402
-    RunMeta, RunStore, bind_sessions, fork_enabled, load_bind, verify_snapshot,
-    _writer_for,
+    RunMeta, RunStore, bind_lanes, bind_sessions, fork_enabled, load_bind,
+    occupation_map, verify_snapshot, _writer_for,
 )
 
 PORT = config.UI_PORT
@@ -63,6 +64,31 @@ CMD = queue.Queue()
 CANCEL = threading.Event()
 STOP = threading.Event()
 
+# V2：创建流程串行化（检查→建目录→写 bind→登记 RUNS 同一临界区）
+CREATE_LOCK = threading.Lock()
+CREATE_ACTIVE = False   # 已受理但尚未完成登记的创建请求（防并发双建）
+BOOT_AT = time.time()
+
+
+class SessionBusy(Exception):
+    """会话已被其它活跃 run 占用（409 session_busy）。"""
+
+    def __init__(self, run_id: str):
+        super().__init__("session_busy")
+        self.run_id = run_id
+
+
+class SessionUnavailable(Exception):
+    """harness 未就绪（创建前失败，不建 run）。"""
+
+
+class SessionMissing(Exception):
+    """创建前 get(id) 校验失败：会话不存在/已失效（409，不建 run）。"""
+
+    def __init__(self, lane: str = ""):
+        super().__init__("session_missing")
+        self.lane = lane
+
 # ---------- 分叉/合并：按 run 登记状态（PB_FORK=1 才启用，旧路径不动） ----------
 FORK = fork_enabled()
 RUNS = {}            # run_id -> 该 run 的工作副本（活跃 run 由 STATE 同步）
@@ -82,7 +108,7 @@ RUN_IDLE = threading.Condition(LOCK)
 CORE = None                                       # fork 拓扑下共享的业务对象（不占线程）
 LANE_KINDS = {
     "bind", "open", "sessions", "models", "model", "doubao_mode",
-    "recover", "ask", "fork_lane", "review", "retro_lane",
+    "recover", "ask", "fork_lane", "session_check", "rename",
 }
 RUN_FIELDS = (
     "status", "turns", "speaker", "last_output", "busy", "busy_agent",
@@ -268,9 +294,12 @@ def _harness_busy(lane: str) -> bool:
 
 
 def _drain_locked(run_id: str | None = None):
+    global CREATE_ACTIVE
     for name in QUEUES:
         keep = []
         for kind, payload in QUEUES[name]:
+            if kind in ("start", "session_new"):
+                CREATE_ACTIVE = False
             if kind == "next":
                 key = _pending_key(payload)
                 if run_id is None or key == run_id or key.startswith(run_id + "|"):
@@ -313,15 +342,21 @@ def _authoritative_block(kind: str = "", payload=None) -> bool:
     判定与清空/入队不能拆开，否则“判完再被别处塞一条”仍会丢指令。
     PB_FORK=0 时恒 False，交给调用方走 v1 逻辑。
     """
+    global CREATE_ACTIVE
     if not FORK:
         return False
     with LOCK:
+        if CREATE_ACTIVE:
+            # V1：创建尚未登记 RUNS 时也必须挡住其它权威入口
+            return True
         if _any_lane_busy_locked() or any(QUEUES[name] for name in QUEUES):
             return True
         _drain_locked(None)
         PENDING.clear()
         PENDING_LANES.clear()
         if kind:
+            if kind in ("start", "session_new"):
+                CREATE_ACTIVE = True
             QUEUES["control"].append((kind, payload if payload is not None else {}))
             QCOND.notify_all()
     CANCEL.clear()
@@ -432,11 +467,32 @@ def _run_lane_cmd(lane: str, kind: str, payload):
         if payload.get("box") is not None:
             payload["box"]["turn"] = turn
         return
-    if kind == "review":
-        payload["box"]["turn"] = CORE._ask_now(
-            lane, payload.get("prompt") or "", quiet=True, persist=False,
-            store=_store_of(payload), timeout=int(payload.get("timeout") or 180),
-        )
+    if kind == "session_check":
+        # V1：创建前只读校验——ready + WB conversations.get(id)，不切会话
+        box = payload["box"]
+        try:
+            ad = CORE._ad(lane)
+            ok, why = ad.ready()
+            box["ok"] = bool(ok)
+            box["why"] = str(why or "")
+            if ok and lane == "workbuddy":
+                check = getattr(ad, "session_exists", None)
+                box["exists"] = bool(check(payload.get("sid") or "")) if check else True
+            else:
+                box["exists"] = True
+        except Exception as e:
+            box["ok"] = False
+            box["why"] = str(e)
+            box["exists"] = False
+        return
+    if kind == "rename":
+        box = payload["box"]
+        try:
+            fn = getattr(CORE._ad(lane), "rename_session", None)
+            box["ok"] = bool(fn(payload.get("sid") or "", payload.get("title") or "")) if fn else False
+        except Exception as e:
+            box["ok"] = False
+            box["why"] = str(e)
         return
     if kind == "open":
         CORE.on_open(payload)
@@ -577,7 +633,21 @@ def _public_runs() -> list:
     return rows
 
 
-BLOCKING_KINDS = ("事实错误", "与主线前提矛盾", "违反老板约束", "不可执行")
+def _session_busy_locked(sid: str, lane: str | None = None) -> str:
+    """V1：会话硬独占。merged 不算占用；返回占用它的 run_id，空闲返回空串。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return ""
+    for rid, rec in RUNS.items():
+        # disputed 仅为旧数据兼容（V2 新写入不产生该状态）
+        if rec.get("state") not in ("running", "frozen", "disputed"):
+            continue
+        for item in load_bind(os.path.join(ROOT, "runs", rid))["lanes"]:
+            if lane and item.get("lane") != lane:
+                continue
+            if str(item.get("session_id") or "").strip() == sid:
+                return rid
+    return ""
 
 
 def _latest_fork(records: list) -> dict | None:
@@ -904,18 +974,25 @@ class Worker(threading.Thread):
         if text:
             self._host_turn(text, agent=agent)
 
-    def on_start(self, topic, bind=None, role="boss"):
-        _sync_active()
-        self.store = RunStore(ROOT)
-        # 记下这段话题绑的是两边哪个会话，重启后靠它把历史和 harness 对上
-        self.store.bind({
-            "topic": topic,
-            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "ts": int(time.time()),
-            "bind": bind or {},
-        })
+    def _check_session(self, lane: str, sid: str, timeout: int = 45):
+        """让该 lane 的常驻线程做只读就绪/存在性校验，不在 HTTP/control 线程碰适配器。"""
+        ev, box = threading.Event(), {}
+        _q_push(lane, ("session_check",
+                       {"lane": lane, "sid": sid, "ev": ev, "box": box}))
+        if not ev.wait(timeout):
+            raise SessionUnavailable(f"{lane} 未就绪（{timeout}s 超时）")
+        if "error" in box:
+            raise SessionUnavailable(f"{lane}: {box['error']}")
+        if not box.get("ok"):
+            raise SessionUnavailable(f"{lane}: {box.get('why') or '未就绪'}")
+        if box.get("exists") is False:
+            raise SessionMissing(lane)
+        return box
+
+    def _activate(self, store):
+        """把一个新建 run 切为当前主线（STATE 重置只在这里发生一次）。"""
         with LOCK:
-            STATE["run_id"] = self.store.run_id
+            STATE["run_id"] = store.run_id
             STATE["turns"] = []
             STATE["speaker"] = "workbuddy"
             STATE["last_output"] = ""
@@ -927,10 +1004,97 @@ class Worker(threading.Thread):
             STATE["auto_rounds"] = 0
             STATE["auto_sign"] = 0
             STATE["auto_stop"] = None
-            STATE["status"] = f"开始，run={self.store.run_id}"
-        _ensure_run(self.store.run_id, self.store)
+            STATE["status"] = f"开始，run={store.run_id}"
+        _ensure_run(store.run_id, store)
         _sync_active()
         STOP.clear()
+
+    def _create_session(self, bind, topic=""):
+        """V1 唯一创建入口：占用检查 → 就绪/存在性 → 建 run/bind → 切 active。
+
+        调用方必须先过 _authoritative_block（忙→409），这里只负责串行建。
+        """
+        info = {x["lane"]: x for x in bind_lanes(bind or {})}
+        for lane in LANE_NAMES:
+            if not str((info.get(lane) or {}).get("session_id") or "").strip():
+                raise ValueError("两边都要选会话")
+        with CREATE_LOCK:
+            # 占用检查便宜，先做；同一 sid 只允许一个活跃 run
+            for lane in LANE_NAMES:
+                hit = _session_busy_locked(info[lane]["session_id"], lane)
+                if hit:
+                    raise SessionBusy(hit)
+            # 就绪与 WB 存在性（只读，不切会话）；失败不建 run
+            for lane in LANE_NAMES:
+                self._check_session(lane, info[lane]["session_id"])
+            now = time.strftime("%Y-%m-%dT%H:%M:%S")
+            title = (topic or "").strip() or ("新会话 · " + time.strftime("%H:%M"))
+            store = RunStore(ROOT)
+            try:
+                meta = RunMeta(run_id=store.run_id, kind="discuss", state="running",
+                               topic=title, created_at=now, updated_at=now)
+                meta.save(store.dir)
+                store.meta = meta
+                store.bind({
+                    "topic": title, "at": now, "ts": int(time.time()),
+                    "lanes": [{"lane": lane,
+                               "session_id": info[lane]["session_id"],
+                               "title": info[lane].get("title") or ""}
+                              for lane in LANE_NAMES],
+                    "broadcast_shared": [],
+                })
+                self.store = store
+                self._activate(store)
+            except Exception:
+                shutil.rmtree(store.dir, ignore_errors=True)
+                raise
+            return store
+
+    def on_session_new(self, payload):
+        """POST /api/session/new：建 Patchbay 会话，不 ask。"""
+        global CREATE_ACTIVE
+        box = payload.setdefault("box", {})
+        try:
+            store = self._create_session(payload.get("bind") or {}, "")
+            box["run_id"] = store.run_id
+        except SessionBusy as e:
+            box["error"] = "session_busy"
+            box["code"] = 409
+            box["run_id"] = e.run_id
+        except SessionMissing as e:
+            box["error"] = f"会话可能已失效，请重新选择（{e.lane}）"
+            box["code"] = 409
+        except SessionUnavailable as e:
+            box["error"] = str(e)
+            box["code"] = 503
+        except ValueError as e:
+            box["error"] = str(e)
+            box["code"] = 400
+        except Exception as e:
+            box["error"] = str(e)
+            box["code"] = 500
+        finally:
+            CREATE_ACTIVE = False
+            ev = payload.get("ev")
+            if ev is not None:
+                ev.set()
+
+    def on_start(self, topic, bind=None, role="boss"):
+        global CREATE_ACTIVE
+        _sync_active()
+        try:
+            self._create_session(bind or {}, topic)
+        except SessionBusy as e:
+            self.set_status(f"会话已被 {e.run_id} 占用，先结束那一场")
+            return
+        except SessionMissing as e:
+            self.set_status(f"会话可能已失效，请重新选择（{e.lane}）")
+            return
+        except Exception as e:
+            self.set_status(f"创建失败：{e}")
+            return
+        finally:
+            CREATE_ACTIVE = False
         # 话题先给小陈；之后两人轮流接对方的原话。
         leader = role == "leader"
         self._host_turn(("话题：" if not leader else role_say(role)) + topic,
@@ -967,7 +1131,8 @@ class Worker(threading.Thread):
             except Exception:
                 model = ""
             with LOCK:
-                STATE["bound"][target] = {"ok": True, "why": "会话列表正常"}
+                STATE["bound"][target] = {"ok": True, "why": "会话列表正常",
+                                          "id": str(box.get("current") or "")}
                 if model:
                     STATE["models"][target] = model
         except Exception as e:
@@ -1025,7 +1190,8 @@ class Worker(threading.Thread):
             if ev is not None:
                 ev.set()
 
-    def on_next(self, interject, bind=None, role="boss", run_id="", pending_key=""):
+    def on_next(self, interject, bind=None, role="boss", run_id="", pending_key="",
+                broadcast_id=""):
         """返回 True 表示已交给 lane；False 表示拒绝，调用方释放 PENDING。"""
         raw_all = (interject or "").strip()
         target, direct_text = relay.parse_mention(raw_all)
@@ -1045,7 +1211,8 @@ class Worker(threading.Thread):
                     return False
                 lane = meta.origin_lane if meta.origin_lane in LANE_NAMES else "doubao"
                 self._host_turn((say + text) if leader else text,
-                                agent=host_agent, store=st, echo=False)
+                                agent=host_agent, store=st, echo=False,
+                                broadcast_id=broadcast_id)
                 self._submit_ask(lane, (say + text) if leader else text,
                                  store=st, direct=True, pending_key=pending_key)
                 return True
@@ -1062,6 +1229,28 @@ class Worker(threading.Thread):
             if ev["cancel"].is_set() or ev["stop"].is_set():
                 self.set_status("已停止")
                 return False
+
+        # V1 空 run：新建会话后的第一句不“接上一条”，直接问；
+        # 主题取首行去换行截 24 字，不调模型。
+        if FORK and self.store is not None:
+            with LOCK:
+                empty = not STATE["turns"]
+            if empty:
+                text = direct_text.strip() if target else raw_all
+                if not text:
+                    self.set_status("输入一句话开始新对话")
+                    return False
+                lane = target or "workbuddy"
+                first = ((text.strip().splitlines() or [""])[0] or "").strip()[:24]
+                meta = RunMeta.load(self.store.dir, self.store.run_id)
+                meta.topic = first
+                meta.updated_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+                meta.save(self.store.dir)
+                head = say if leader else ("话题：" if not target else "")
+                self._host_turn(head + text, agent=host_agent)
+                self._submit_ask(lane, (say + text) if leader else text,
+                                 store=self.store, pending_key=pending_key)
+                return True
 
         # 没有正在进行的 run：第一条消息直接开新会话，不再要求先点「开始」
         if not self.store:
@@ -2051,7 +2240,7 @@ class Worker(threading.Thread):
         if meta.kind != "discuss":
             self.set_status("只有主线可以收口")
             return
-        if meta.state in ("frozen", "disputed"):
+        if meta.state in ("frozen", "disputed"):  # disputed=旧数据兼容
             _, children = _fork_children(rid)
             for cid in children.values():
                 RunStore(ROOT, run_id=cid).set_state("merged")
@@ -2137,7 +2326,8 @@ class Handler(BaseHTTPRequestHandler):
             if "error" in box:
                 self._json({"ok": False, "error": box["error"]})
                 return
-            self._json({"ok": True, "items": box["items"], "current": box["current"]})
+            self._json({"ok": True, "items": box["items"], "current": box["current"],
+                        "occupied": occupation_map(ROOT)})
             return
         if path == "/api/models":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -2192,6 +2382,8 @@ class Handler(BaseHTTPRequestHandler):
             if FORK:
                 data["runs"] = _public_runs()
             data["role"] = role
+            data["pid"] = os.getpid()
+            data["boot_at"] = BOOT_AT
             self._json(data)
             return
         if path == "/api/runs":
@@ -2287,10 +2479,31 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._json({"ok": False, "error": str(e)}, 400)
                 return
+            meta = RunMeta.load(rdir, rid)
+            meta.topic = title[:120]
+            meta.updated_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+            try:
+                meta.save(rdir)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, 500)
                 return
-            self._json({"ok": True})
+            # Patchbay 名为主，harness 名为辅：WB rename 失败只记日志，不回滚
+            harness = ""
+            wb = next((x for x in load_bind(rdir)["lanes"]
+                       if x["lane"] == "workbuddy"), None)
+            sid = str((wb or {}).get("session_id") or "")
+            if FORK and sid:
+                ev, box = threading.Event(), {}
+                CMD.put(("rename", {"lane": "workbuddy", "sid": sid,
+                                    "title": meta.topic, "ev": ev, "box": box}))
+                if ev.wait(15):
+                    harness = "ok" if box.get("ok") else "failed"
+                else:
+                    harness = "timeout"
+                if harness != "ok":
+                    print(f"[rename] {rid} WB 同步{harness}：{box.get('error') or ''}",
+                          flush=True)
+            self._json({"ok": True, "title": meta.topic, "harness": harness})
             return
         elif path == "/api/start":
             topic = (payload.get("topic") or "").strip()

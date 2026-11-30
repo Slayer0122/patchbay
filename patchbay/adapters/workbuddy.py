@@ -612,6 +612,33 @@ class WorkBuddyAdapter(Adapter):
         except Exception:
             return ""
 
+    def session_exists(self, sid) -> bool:
+        """只读校验：conversations.get(id) 不切会话，用于创建 run 之前。"""
+        page = self._connect()
+        try:
+            return bool(page.evaluate("""async (sid) => {
+                try {
+                    const c = await window.wb.conversations.get(String(sid));
+                    return !!(c && (c.id || c.title));
+                } catch (e) { return false; }
+            }""", str(sid)))
+        except Exception:
+            return False
+
+    def rename_session(self, sid, title) -> bool:
+        """同步 harness 名（辅助）；失败只返回 False，由调用方只记日志。"""
+        page = self._connect()
+        try:
+            return bool(page.evaluate("""async (args) => {
+                try {
+                    await window.wb.conversations.rename(
+                        String(args.sid), String(args.title));
+                    return true;
+                } catch (e) { return false; }
+            }""", {"sid": str(sid), "title": str(title)}))
+        except Exception:
+            return False
+
     def _cur_id(self, page):
         try:
             return str(page.evaluate("() => window.wb.conversations.currentId || ''"))
@@ -633,32 +660,66 @@ class WorkBuddyAdapter(Adapter):
 
     def open_session(self, sid):
         page = self._connect()
-        title = ""
-        for c in self.sessions():
-            if str(c["id"]) == str(sid):
-                title = c["title"]
-                break
-        if not title:
-            raise RuntimeError(f"找不到 id={sid} 的会话")
-
+        sid = str(sid)
         self._ensure_sidebar(page)
-        hits = page.query_selector_all("[class*='titleStatic']")
-        targets = [h for h in hits if (h.inner_text() or "").strip() == title]
-        if not targets:
-            raise RuntimeError(f"侧边栏里没有「{title}」这一条")
 
-        for h in targets:
-            row = h.evaluate_handle("e => { let p = e; for (let i = 0; i < 4 && p.parentElement; i++) p = p.parentElement; return p; }").as_element()
-            (row or h).click()
+        def find():
+            try:
+                return page.query_selector(f'[data-conversation-id="{sid}"]')
+            except Exception:
+                return None
+
+        # 探针结论：侧栏行级 data-conversation-id 存在，优先按 id 定位；
+        # 没有虚拟滚动，未渲染的行在「查看更多」折叠分组里，展开 + 滚动后重找。
+        row = find()
+        if row is None:
+            try:
+                more = page.query_selector("text=查看更多")
+                if more:
+                    more.click()
+                    page.wait_for_timeout(800)
+            except Exception:
+                pass
+            sc = page.query_selector(".conversation-list-content")
             for _ in range(10):
-                page.wait_for_timeout(300)
-                if self._cur_id(page) == str(sid):
+                row = find()
+                if row:
                     break
-            if self._cur_id(page) == str(sid):
+                if sc:
+                    try:
+                        page.evaluate("e => { e.scrollTop = e.scrollHeight; }", sc)
+                    except Exception:
+                        pass
+                page.wait_for_timeout(300)
+        if row is None:
+            # 标题兜底（旧 DOM 无 id 属性时），同名再靠切后 currentId 回读兜底
+            title = ""
+            for c in self.sessions():
+                if str(c["id"]) == sid:
+                    title = c["title"]
+                    break
+            if title:
+                for h in page.query_selector_all("[class*='titleStatic']"):
+                    if (h.inner_text() or "").strip() == title:
+                        anc = h.evaluate_handle(
+                            "e => { let p = e; for (let i = 0; i < 4 && p.parentElement; i++) p = p.parentElement; return p; }"
+                        ).as_element()
+                        row = anc or h
+                        break
+        if row is None:
+            raise RuntimeError(f"session_not_found: {sid}")
+        try:
+            row.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        row.click()
+        for _ in range(16):
+            page.wait_for_timeout(300)
+            if self._cur_id(page) == sid:
                 if not page.query_selector(COMPOSER):
                     raise RuntimeError("切换会话后没有找到输入框")
                 return True
-        raise RuntimeError(f"点了「{title}」但没切过去")
+        raise RuntimeError(f"点了会话 {sid} 但没切过去")
 
 
     def _fail(self, t0, t0_ts, prompt, status, reason) -> Turn:

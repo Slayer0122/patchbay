@@ -118,7 +118,6 @@
   .mem-panel textarea:focus { border-color:#3f444a; }
   .mem-foot { display:flex; align-items:center; gap:8px; margin-top:10px; }
   .mem-foot .hint { flex:1; font-size:11px; color:#6f7276; }
-  .mem-foot .ok { color:#8fd3ae; }
 
   /* ---------- 赞助弹窗 ---------- */
   .sp-panel { width:620px; }
@@ -391,6 +390,7 @@
 <aside id="side">
   <div class="side-head">
     <span>会话</span><span class="sp"></span>
+    <button id="newchat" title="选择两边会话，组合成新对话">新建</button>
     <button id="reload">刷新</button>
   </div>
   <div class="side-wrap">
@@ -433,7 +433,6 @@
     <span class="spacer"></span>
     <span id="runid"></span>
     <button id="golive" hidden title="回到正在进行的对话">回到当前</button>
-    <button id="newchat">新对话</button>
   </div>
 
   <div id="chat"></div>
@@ -1187,6 +1186,144 @@ function addDivider(text) {
 /* 当前两边各选中哪个会话，开话题时一起记进 run 的 bind.json */
 const SEL = {doubao: null, workbuddy: null};
 
+/* ---------- V1：双列会话选择器（只点选，不手输，不在 harness 内新建） ---------- */
+let pickMask = null;
+const PICK = {doubao: null, workbuddy: null};
+
+function closePicker() {
+  if (pickMask) { pickMask.remove(); pickMask = null; }
+}
+
+async function openPicker() {
+  if (pickMask) return;
+  PICK.doubao = null;
+  PICK.workbuddy = null;
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel pick-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '新建对话'));
+  head.appendChild(el('span', 'sub', '两边各选一条已有会话，组合成新对话'));
+  const x = el('button', '', '关闭');
+  x.onclick = closePicker;
+  head.appendChild(x);
+  panel.appendChild(head);
+
+  const grid = el('div', 'pick-grid');
+  const cols = {};
+  for (const lane of ['doubao', 'workbuddy']) {
+    const col = el('div', 'pick-col');
+    const ph = el('div', 'ph');
+    ph.appendChild(el('span', '', NAMES[lane] + ' · 最近会话'));
+    ph.appendChild(el('span', 'sp'));
+    const rf = el('button', '', '刷新');
+    ph.appendChild(rf);
+    const list = el('div', 'pick-list');
+    list.appendChild(el('div', 'pick-item busy', '读取中…'));
+    col.appendChild(ph);
+    col.appendChild(list);
+    grid.appendChild(col);
+    cols[lane] = {list, rf};
+  }
+  panel.appendChild(grid);
+  const err = el('div', 'pick-err');
+  panel.appendChild(err);
+  const foot = el('div', 'mem-foot');
+  foot.appendChild(el('span', 'hint', '列表是客户端里已渲染的最近会话；更旧的先在客户端点开再刷新'));
+  const ok = el('button', 'primary', '创建');
+  ok.id = 'pick-ok';
+  ok.disabled = true;
+  foot.appendChild(ok);
+  panel.appendChild(foot);
+  mask.appendChild(panel);
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closePicker(); });
+  document.body.appendChild(mask);
+  pickMask = mask;
+
+  const state = {doubao: null, workbuddy: null, occupied: {}};
+
+  function paint() {
+    for (const lane of ['doubao', 'workbuddy']) {
+      const box = cols[lane].list;
+      box.innerHTML = '';
+      const data = state[lane];
+      if (!data) { box.appendChild(el('div', 'pick-item busy', '读取中…')); continue; }
+      if (data.error) {
+        box.appendChild(el('div', 'pick-item busy', '读取失败：' + data.error));
+        continue;
+      }
+      const items = data.items || [];
+      if (!items.length) { box.appendChild(el('div', 'pick-item busy', '没有会话')); continue; }
+      for (const it of items) {
+        const busyRun = state.occupied[lane + ':' + String(it.id)] || '';
+        const sel = PICK[lane] && String(PICK[lane].id) === String(it.id);
+        const row = el('div', 'pick-item' + (sel ? ' sel' : '') + (busyRun ? ' busy' : ''));
+        row.appendChild(el('span', 'pt', it.title || '（无标题）'));
+        if (busyRun) row.appendChild(el('span', 'tag', '已被占用'));
+        else if (String(it.id) === String(data.current)) row.appendChild(el('span', 'tag', '当前'));
+        if (!busyRun) {
+          row.onclick = () => {
+            PICK[lane] = {id: it.id, title: it.title || ''};
+            paint();
+          };
+        }
+        box.appendChild(row);
+      }
+    }
+    ok.disabled = !(PICK.doubao && PICK.workbuddy);
+    err.textContent = '';
+  }
+
+  async function load(lane) {
+    cols[lane].rf.disabled = true;
+    try {
+      const d = await api('/api/sessions?target=' + lane);
+      if (!pickMask) return;
+      if (!d || d.ok === false) {
+        state[lane] = {error: (d && d.error) || '未知'};
+      } else {
+        state[lane] = d;
+        Object.assign(state.occupied, d.occupied || {});
+      }
+    } catch (e) {
+      state[lane] = {error: String(e)};
+    }
+    cols[lane].rf.disabled = false;
+    paint();
+  }
+
+  cols.doubao.rf.onclick = () => { PICK.doubao = null; load('doubao'); };
+  cols.workbuddy.rf.onclick = () => { PICK.workbuddy = null; load('workbuddy'); };
+  ok.onclick = async () => {
+    if (!PICK.doubao || !PICK.workbuddy) return;
+    ok.disabled = true;
+    err.textContent = '';
+    const bind = {lanes: [
+      {lane: 'doubao', session_id: PICK.doubao.id, title: PICK.doubao.title},
+      {lane: 'workbuddy', session_id: PICK.workbuddy.id, title: PICK.workbuddy.title},
+    ]};
+    const res = await api('/api/session/new', {bind});
+    if (!res || res.ok === false) {
+      const code = (res && res.error) || '';
+      err.textContent = code === 'runs_active' ? '有任务在跑，请先停止或等它结束'
+        : code === 'session_busy' ? '所选会话已被其它对话占用，请换一条'
+        : ('创建失败：' + (code || '未知'));
+      ok.disabled = !(PICK.doubao && PICK.workbuddy);
+      return;
+    }
+    SEL.doubao = {id: PICK.doubao.id, title: PICK.doubao.title};
+    SEL.workbuddy = {id: PICK.workbuddy.id, title: PICK.workbuddy.title};
+    closePicker();
+    FOLLOW_LIVE = true;
+    MERGED_VIEW = false;
+    await loadRuns(false);
+    await openRun(res.run_id, true, true);
+  };
+
+  paint();
+  load('doubao');
+  load('workbuddy');
+}
+
 /* 记录条目的日期：今天/昨天/前天，更早用月日，超过一年才带年份 */
 function fmtRunDate(r) {
   let d = null;
@@ -1210,6 +1347,99 @@ function fmtRunDate(r) {
 }
 
 const EXPANDED_RUNS = new Set();   // 默认折叠：只有点过三角的主线才展开子项
+const RUN_CACHE = {};              // run_id -> /api/runs 条目（state/bind 等）
+
+function isForkChild(r) {
+  return (r.kind || 'discuss') === 'direct' && (r.fork_seq || 0) > 0;
+}
+
+function bindIds(r) {
+  const b = (r && r.bind) || {};
+  return {
+    doubao: (b.doubao && b.doubao.id) || '',
+    workbuddy: (b.workbuddy && b.workbuddy.id) || '',
+  };
+}
+
+function hasAnyBind(r) {
+  const b = bindIds(r);
+  return !!(b.doubao || b.workbuddy);
+}
+
+function runTitle(r) {
+  const t = r.title || r.topic || r.run_id;
+  // 私聊 run 独立项：fork_seq===0 才是私聊，真分叉子 run 已收进父项
+  return ((r.kind || 'discuss') === 'direct' && !isForkChild(r)) ? '私聊 · ' + t : t;
+}
+
+function startRename(r, row) {
+  const span = row.querySelector('.t');
+  if (!span) return;
+  const input = document.createElement('input');
+  input.className = 'rename';
+  input.value = r.title || r.topic || '';
+  span.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const restore = () => {
+    if (done) return;
+    done = true;
+    const back = el('span', 't', runTitle(r));
+    input.replaceWith(back);
+  };
+  const commit = async () => {
+    if (done) return;
+    const title = input.value.trim();
+    if (!title) { restore(); return; }      // 空白回车＝维持原名
+    done = true;
+    const res = await api('/api/rename', {run_id: r.run_id, title});
+    if (!res || res.ok === false) {
+      addSys('重命名失败：' + ((res && res.error) || '未知'), true);
+      const back = el('span', 't', runTitle(r));
+      input.replaceWith(back);
+      return;
+    }
+    r.title = res.title || title;
+    r.topic = res.title || title;
+    const back = el('span', 't', runTitle(r));
+    input.replaceWith(back);
+    row.title = r.run_id + ' · ' + r.title;
+    if (res.harness && res.harness !== 'ok') {
+      addSys('客户端名称同步未完成（' + res.harness + '），Patchbay 名已保存');
+    }
+  };
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); commit(); }
+    else if (e.key === 'Escape') { e.preventDefault(); restore(); }
+  });
+  input.addEventListener('blur', restore);
+}
+
+function openRunMenu(r, row, btn) {
+  document.querySelectorAll('.model-pop.run-menu').forEach(x => x.remove());
+  const pop = el('div', 'model-pop run-menu');
+  const rect = btn.getBoundingClientRect();
+  pop.style.left = Math.max(8, Math.min(rect.left - 120, innerWidth - 180)) + 'px';
+  pop.style.top = (rect.bottom + 4) + 'px';
+  pop.style.width = '150px';
+  const it = el('div', 'mi', '重命名');
+  it.onclick = (e) => {
+    e.stopPropagation();
+    pop.remove();
+    startRename(r, row);
+  };
+  pop.appendChild(it);
+  document.body.appendChild(pop);
+  setTimeout(() => {
+    const off = (ev) => {
+      if (pop.contains(ev.target)) return;
+      pop.remove();
+      document.removeEventListener('mousedown', off, true);
+    };
+    document.addEventListener('mousedown', off, true);
+  }, 0);
+}
 
 function runRow(r, depth, kids) {
   const row = el('div', 'item' + (r.run_id === CUR_RUN ? ' cur' : '')
@@ -1234,7 +1464,13 @@ function runRow(r, depth, kids) {
        : (r.merges ? '合并 ' + r.merges : ''));
   if (badge) row.appendChild(el('span', 'badge', badge));
   row.appendChild(el('span', 'when', fmtRunDate(r)));
-  row.title = r.run_id + (r.topic ? ' · ' + r.topic : '');
+  const dots = el('button', 'dots', '⋯');
+  dots.title = '更多';
+  dots.onclick = (e) => {
+    e.stopPropagation();
+    openRunMenu(r, row, dots);
+  };
+  row.appendChild(dots);
   row.onclick = () => openRun(r.run_id, true);
   return row;
 }
@@ -1245,18 +1481,18 @@ async function loadRuns(autoOpen) {
   try { data = await api('/api/runs'); } catch (e) { data = {ok: false, error: String(e)}; }
   box.innerHTML = '';
   const items = (data && data.items) || [];
+  items.forEach(r => { RUN_CACHE[r.run_id] = r; });
   if (!items.length) { box.appendChild(el('div', 'item empty', '还没有记录')); return; }
   const ids = new Set(items.map(r => r.run_id));
   const kids = {};
   items.forEach(r => {
-    if ((r.kind || 'discuss') === 'direct' && r.parent_id) {
+    if (isForkChild(r) && r.parent_id) {
       (kids[r.parent_id] = kids[r.parent_id] || []).push(r);
     }
   });
-  // 父项不在当前列表里的 direct 子项按独立项展示，不能凭空消失
+  // 父项不在当前列表里的分叉子项按独立项展示，不能凭空消失
   const mains = items.filter(r => {
-    const direct = (r.kind || 'discuss') === 'direct';
-    return !(direct && r.parent_id && ids.has(r.parent_id));
+    return !(isForkChild(r) && r.parent_id && ids.has(r.parent_id));
   });
   const handled = new Set();
   for (const r of mains) {
@@ -1285,9 +1521,27 @@ let NEW_PENDING = false;   // 点了新对话、后台还在复盘上一场时�
 let FOLLOW_LIVE = true;    // false = 正在翻旧记录，不跟着当前 run 跳
 let SERVER_RUN = null;     // 服务端当前 run，用来识别新开的一段
 let MERGED_VIEW = false;   // 正在看合并视图：实时轮次不要盖掉段序列
+let READ_ONLY = false;     // 只读回放：输入与发送全禁用
+let EMPTY_HINT = '在左边选好两边的会话，输入第一条消息开始';
 
-async function openRun(runId, fromClick) {
+function setReadOnly(on, note) {
+  READ_ONLY = !!on;
+  document.querySelector('footer').classList.toggle('readonly', READ_ONLY);
+  const noteEl = document.getElementById('readonly-note');
+  if (note) noteEl.textContent = note;
+  const inter = document.getElementById('inter');
+  inter.disabled = READ_ONLY;
+  if (READ_ONLY) inter.placeholder = '只读回放：这条记录不能继续发送';
+  else inter.placeholder = '给两位模型发消息；Enter 发送';
+  document.getElementById('send').disabled = READ_ONLY;
+  document.getElementById('next').disabled = READ_ONLY;
+  document.getElementById('auto').disabled = READ_ONLY;
+}
+
+async function openRun(runId, fromClick, skipReload) {
   try {
+    // 点侧栏打开时先刷新 runs 缓存，避免拿旧的 state 判断“是否已合并”
+    if (fromClick && !skipReload) await loadRuns(false);
     const d = await api('/api/run?id=' + encodeURIComponent(runId));
     const mergedView = !!d.merged;
     MERGED_VIEW = mergedView;
@@ -1302,13 +1556,15 @@ async function openRun(runId, fromClick) {
     chat.innerHTML = '';
     let turns = d.turns || [];
     // 旧 run 没把老板的话落成回合：用 bind.topic 补一条，对话才是完整的
-    if (d.topic && !turns.some(t => t.agent === 'host' || t.agent === 'leader')) {
+    if (d.topic && turns.length && !turns.some(t => t.agent === 'host' || t.agent === 'leader')) {
       turns = [{id: 'topic-' + runId, agent: 'host', status: 'ok',
                 output: d.topic, ms: 0, reason: '', prompt: ''}].concat(turns);
     }
     renderTurns(turns, {
       header: `已载入 · ${runId}` + (mergedView ? ' · 合并视图' : '')
-        + ` · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`
+        + (readOnly ? ' · 只读' : '')
+        + ` · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`,
+      empty: d.topic || '新会话：输入第一条消息开始',
     });
     document.getElementById('runid').textContent = 'run ' + runId + (FOLLOW_LIVE ? '' : ' · 历史');
     document.getElementById('golive').hidden = FOLLOW_LIVE;
@@ -1324,7 +1580,7 @@ function renderTurns(turns, opts) {
   chat.innerHTML = '';
   if (opts.header) addDivider(opts.header);
   if (!turns.length) {
-    addSys('在左边选好两边的会话，输入第一条消息开始');
+    addSys(opts.empty || EMPTY_HINT);
   }
   let animateId = null;
   for (const t of turns) {
@@ -1872,15 +2128,15 @@ function updateForkUI(s) {
     FORK.viewState = info.active.state;
     return true;
   }
-  if (FORK.active) {
-    FORK.active = false;
-    FORK.viewState = '';
+  if (!FORK.active) {
+    FORK.focus = 'doubao';
     FORK.loadedKey = {};
     FORK.produced = false;
     lastCount = -1;
     lastSig = null;
   }
-  return false;
+  FORK.viewState = info.active.state;
+  return true;
 }
 
 function closeForkDialog() {
@@ -2046,6 +2302,7 @@ async function poll() {
   let delay = 700;
   try {
     const s = await api('/api/state');
+    STATE_SNAP = s;
     if (NEW_PENDING && !s.run_id) NEW_PENDING = false;
     if (s.busy || (s.pending || 0) > 0) delay = 300;
     if (FOLLOW_LIVE) {
@@ -2062,7 +2319,7 @@ async function poll() {
                     : '未检测，点「绑定」可检查';
     }
     paintModels(s);
-    const forkMode = updateForkUI(s);
+    updateForkUI(s);
     const queued = (s.pending || 0) > 0;
     // 分叉中消息只发往选中的子 lane；目标 lane 在生成/排队时置灰，避免白点 409。
     // 主线本身已 frozen，发主线会被后端 409 拒绝。
@@ -2116,7 +2373,7 @@ async function poll() {
     // 只有正在看当前 run 时才跟着实时渲染；翻旧记录时不打扰。
     // 回合数不变但内容变了（例如超时回合被自动补抓）也要重绘。
     const sig = s.turns.map(t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
-    if (!forkMode && !MERGED_VIEW && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
+    if (!FORK.active && !MERGED_VIEW && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
         (s.turns.length !== lastCount || sig !== lastSig)) {
       const grew = lastCount >= 0;
       lastCount = s.turns.length;
@@ -2132,7 +2389,7 @@ async function poll() {
       });
       chat.scrollTop = chat.scrollHeight;
     }
-    if (!forkMode && !MERGED_VIEW && (!s.run_id || s.run_id === CUR_RUN)) {
+    if (!FORK.active && !MERGED_VIEW && (!s.run_id || s.run_id === CUR_RUN)) {
       renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
     }
   } catch (e) { /* 服务没起就静默 */ }
@@ -2225,16 +2482,19 @@ document.getElementById('toggle').onclick = () => {
   });
 })();
 
-document.getElementById('newchat').onclick = async () => {
-  // W4.6：有 lane 在跑或队列非空时后端回 409 runs_active，必须先提示、不清界面
+async function startNewChat() {
+  // FORK=1：必须先选两边会话组合；FORK=0：保留单列惰性建 run 的旧流程
+  if (!STATE_SNAP) { addSys('还在连接服务，稍后再试'); return; }
+  if (Array.isArray(STATE_SNAP.runs)) { openPicker(); return; }
   const r = await api('/api/new', {});
   if (r && r.ok === false) {
     addSys('有任务在跑，请先停止', true);
     return;
   }
-  const hadRun = !!document.getElementById('runid').textContent;
   document.getElementById('inter').value = '';
   autoGrow();
+  setReadOnly(false);
+  EMPTY_HINT = '新对话：输入第一条消息开始';
   seen = new Set(); lastCount = -1; firstPaint = true; optimistic = [];
   CUR_RUN = null;
   NEW_PENDING = true;
@@ -2247,8 +2507,11 @@ document.getElementById('newchat').onclick = async () => {
   if (hadRun) addSys('上一场在后台复盘，完成后直接输入第一句就能开始');
   document.getElementById('runid').textContent = '';
   document.getElementById('inter').focus();
-};
+}
+
+document.getElementById('newchat').onclick = () => startNewChat();
 document.getElementById('send').onclick = () => {
+  if (READ_ONLY) return;
   const v = document.getElementById('inter').value.trim();
   if (!v) return;
   FOLLOW_LIVE = true;
@@ -2257,7 +2520,7 @@ document.getElementById('send').onclick = () => {
   document.getElementById('inter').value = '';
   autoGrow();
   if (FORK.active) {
-    sendFork(v);
+    sendFork(v, [FORK.focus]);
     return;
   }
   sendRight(v);
@@ -2265,6 +2528,7 @@ document.getElementById('send').onclick = () => {
 };
 
 document.getElementById('next').onclick = () => {
+  if (READ_ONLY) return;
   FOLLOW_LIVE = true;
   MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
@@ -2272,7 +2536,7 @@ document.getElementById('next').onclick = () => {
   document.getElementById('inter').value = '';
   autoGrow();
   if (FORK.active) {
-    if (v) sendFork(v);
+    if (v) sendFork(v, [FORK.focus]);
     return;
   }
   if (v) sendRight(v);
