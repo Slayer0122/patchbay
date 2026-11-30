@@ -360,6 +360,7 @@
   .bp-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .bp-actions button { padding:10px 18px; font-size:13px; }
   .bp-actions button.primary { min-width:120px; }
+  #fork-cancel { min-width:120px; }   /* 与「合并」同级大号，D2 要求两个都是大按钮 */
   .bp-actions .sp { flex:1; }
   .bp-hint { color:#6f7276; font-size:11px; }
 
@@ -487,22 +488,7 @@
   </div>
   <div class="side-wrap">
     <div class="side-group">
-      <div class="side-title">话题</div>
       <div id="list-runs"><div class="item empty">读取中…</div></div>
-    </div>
-    <div class="sg-bar"><div class="sg-thumb"></div></div>
-  </div>
-  <div class="side-wrap">
-    <div class="side-group">
-      <div class="side-title">小林</div>
-      <div id="list-doubao"><div class="item empty">读取中…</div></div>
-    </div>
-    <div class="sg-bar"><div class="sg-thumb"></div></div>
-  </div>
-  <div class="side-wrap">
-    <div class="side-group">
-      <div class="side-title">小陈</div>
-      <div id="list-workbuddy"><div class="item empty">读取中…</div></div>
     </div>
     <div class="sg-bar"><div class="sg-thumb"></div></div>
   </div>
@@ -1474,7 +1460,7 @@ function runRow(r, depth, kids) {
     row.title = r.run_id + (r.topic ? ' · ' + r.topic : '');
   }
   const badge = depth
-    ? (r.origin_lane === 'workbuddy' ? 'WB' : r.origin_lane === 'doubao' ? '豆包' : 'direct')
+    ? (NAMES[r.origin_lane] || 'direct')
     : (kids && kids.length ? '分叉 ' + kids.length
        : (r.merges ? '合并 ' + r.merges : ''));
   if (badge) row.appendChild(el('span', 'badge', badge));
@@ -1673,7 +1659,7 @@ function renderTurns(turns, opts) {
     if (t.lane) {
       const tag = el('span', 'lane-tag',
         (t.fork_seq ? 'F' + t.fork_seq + '·' : '') +
-        (t.lane === 'doubao' ? '豆包' : t.lane === 'workbuddy' ? 'WB' : '主线'));
+        (NAMES[t.lane] || '主线'));
       row.querySelector('.name').appendChild(tag);
     }
     if (t.agent !== 'host' && t.agent !== 'leader') {
@@ -1777,70 +1763,6 @@ function renderPending(agent, sinceTs, progress) {
 }
 
 /* ---------- 侧边栏 ---------- */
-function fmtWhen(at) {
-  if (!at) return '';
-  const d = new Date(Number(at));
-  if (isNaN(d)) return '';
-  const now = new Date();
-  const same = d.toDateString() === now.toDateString();
-  return same ? `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`
-              : `${d.getMonth() + 1}-${d.getDate()}`;
-}
-
-function renderList(target, data) {
-  const box = document.getElementById('list-' + target);
-  const parent = box.parentElement;
-  const top = parent ? parent.scrollTop : 0;
-  box.innerHTML = '';
-  if (!data || data.ok === false) {
-    box.appendChild(el('div', 'item empty', '读不到：' + ((data && data.error) || '未知')));
-  } else {
-    const items = data.items || [];
-    if (!items.length) {
-      box.appendChild(el('div', 'item empty', '没有会话'));
-    } else {
-      for (const it of items) {
-        const isCur = String(it.id) === String(data.current);
-        const row = el('div', 'item' + (isCur ? ' cur' : ''));
-        row.dataset.id = String(it.id);
-        row.dataset.title = it.title || '';
-        if (isCur) SEL[target] = {id: it.id, title: it.title || ''};
-        row.appendChild(el('span', 't', it.title || '（无标题）'));
-        const when = fmtWhen(it.at);
-        if (when) row.appendChild(el('span', 'when', when));
-        row.title = it.title || '';
-        row.onclick = () => {
-          markSession(target, it.id, it.title);
-          addSys(`切到 ${NAMES[target]}：${it.title}`);
-          api('/api/open', {target, id: it.id}).then(r => {
-            if (r && r.ok === false) {
-              addSys('切换失败：' + (r.error || '未知'), true);
-              loadSessions(true, true);
-              return;
-            }
-            setTimeout(() => loadSessions(true, true), 300);
-          }).catch(e => {
-            addSys('切换失败：' + e, true);
-            loadSessions(true, true);
-          });
-        };
-        box.appendChild(row);
-      }
-    }
-  }
-  box.dataset.loaded = '1';
-  if (parent) parent.scrollTop = top;
-}
-
-function markSession(target, id, title) {
-  const box = document.getElementById('list-' + target);
-  for (const row of box.querySelectorAll('.item')) {
-    row.classList.toggle('cur', row.dataset.id === String(id));
-  }
-  SEL[target] = {id: String(id), title: title || ''};
-}
-
-const LAST_SIG = {doubao: '', workbuddy: ''};
 let sessionsLoading = false;
 let STATE_SNAP = null;      // 最近一次 /api/state，用于刷新时比对绑定
 
@@ -1856,31 +1778,21 @@ function expectedSessionFor(target) {
   return b.id ? String(b.id) : '';
 }
 
-async function loadSessions(silent, force) {
+/* V5：刷新兼任连接检测。侧栏只列 Patchbay 对话，harness 原始会话只在「新建」选择器里出现，
+   这里不再渲染任何列表，只做"客户端还在不在 / 当前会话对不对"的检查与就地重绑。 */
+async function syncLinks(silent) {
   if (sessionsLoading) return;
   sessionsLoading = true;
   const rb = document.getElementById('reload');
-  if (!silent) { rb.disabled = true; rb.textContent = '刷新中'; }
-  for (const t of ['doubao', 'workbuddy']) {
-    const box = document.getElementById('list-' + t);
-    if (!silent && box.dataset.loaded !== '1') {
-      box.innerHTML = '';
-      box.appendChild(el('div', 'item empty', '读取中…'));
-    }
-  }
+  if (!silent) { rb.disabled = true; rb.textContent = '检测中'; }
   await Promise.all(['doubao', 'workbuddy'].map(async t => {
-    const box = document.getElementById('list-' + t);
     try {
       const data = await api('/api/sessions?target=' + t);
-      if (data && data.ok === false) {
-        if (box.dataset.loaded === '1') {
-          if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + (data.error || '未知'), true);
-        } else {
-          renderList(t, data);
-        }
+      if (!data || data.ok === false) {
+        if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + ((data && data.error) || '未知'), true);
         return;
       }
-      // V5：刷新兼任连接检测。客户端被手动切走后，就地绑回当前 run 的会话；
+      // 客户端被手动切走后，就地绑回当前 run 的会话；
       // harness_busy 只提示“有任务在跑”，不当连接失败。
       const expect = expectedSessionFor(t);
       if (expect && String(data.current || '') !== expect) {
@@ -1891,8 +1803,6 @@ async function loadSessions(silent, force) {
           } else if (!silent) {
             addSys('重新绑定 ' + NAMES[t] + ' 失败：' + (rr.error || '未知'), true);
           }
-        } else {
-          data.current = expect;
         }
       } else if (!expect && data.current && STATE_SNAP
                  && STATE_SNAP.bound && (STATE_SNAP.bound[t] || {}).ok === false) {
@@ -1901,26 +1811,20 @@ async function loadSessions(silent, force) {
           addSys('重连 ' + NAMES[t] + ' 失败：' + (rr.error || '未知'), true);
         }
       }
-      const sig = JSON.stringify(
-        (data.items || []).map(x => [x.id, x.title, x.at]).concat([data.current]));
-      if (!silent || force || sig !== LAST_SIG[t]) {
-        LAST_SIG[t] = sig;
-        renderList(t, data);
-      }
-      box.dataset.loaded = '1';
     } catch (e) {
-      if (box.dataset.loaded === '1') {
-        if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + e, true);
-      } else {
-        renderList(t, {ok: false, error: String(e)});
-      }
+      if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + e, true);
     }
   }));
   sessionsLoading = false;
   if (!silent) { rb.disabled = false; rb.textContent = '刷新'; }
-  if (!silent && SEL.doubao && SEL.workbuddy) {
-    addSys(`两边当前：${NAMES.doubao}「${SEL.doubao.title}」× ${NAMES.workbuddy}「${SEL.workbuddy.title}」；第一条消息会用这组会话新建记录`);
-  }
+}
+
+/* 刷新 = 会话列表 + 两侧连接检测（D4：不再单独占一个绑定入口） */
+async function refreshSide() {
+  addSys('刷新中：重新读取会话并检测两侧连接…');
+  await syncLinks(false);
+  await loadRuns(false);
+  addSys('已刷新');
 }
 
 /* ---------- 侧边栏滚动条：原生滚动 + 自绘滑块（闲置淡出 / 悬停淡入） ---------- */
@@ -2136,7 +2040,7 @@ function makeLane(info, lane) {
   col.dataset.lane = lane;
   const head = el('div', 'lane-head');
   head.appendChild(el('span', 'dot' + (child && child.busy ? ' ok' : '')));
-  head.appendChild(el('span', '', lane === 'doubao' ? '豆包' : 'WB'));
+  head.appendChild(el('span', '', NAMES[lane]));
   head.appendChild(el('span', 'meta', child ? child.run_id : '等待 lane run'));
   col.appendChild(head);
   const body = el('div', 'lane-body');
@@ -2173,7 +2077,7 @@ function makeLane(info, lane) {
   const comp = el('div', 'lane-compose');
   const ta = document.createElement('textarea');
   ta.rows = 1;
-  ta.placeholder = `发往${lane === 'doubao' ? '豆包' : 'WB'}；Enter 发送`;
+  ta.placeholder = `只发给${NAMES[lane]}；Enter 发送`;
   ta.value = FORK.drafts[lane] || '';
   const sendBtn = el('button', '', '发');
   const grow = () => {
@@ -2342,7 +2246,8 @@ function openForkDialog() {
 
   const grid = el('div', 'fork-grid');
   const areas = {};
-  for (const [lane, label] of [['doubao', '左列 · 豆包'], ['workbuddy', '右列 · WB']]) {
+  for (const [lane, label] of [['doubao', '左列 · ' + NAMES.doubao],
+                               ['workbuddy', '右列 · ' + NAMES.workbuddy]]) {
     const col = el('div', 'fork-col');
     col.dataset.lane = lane;
     const lab = el('label', '', label + '（必填）');
@@ -2411,7 +2316,7 @@ function openMergeDialog() {
   head.appendChild(x);
   panel.appendChild(head);
   panel.appendChild(el('div', 'merge-body',
-    `豆包 ${count('doubao')} 轮 / WB ${count('workbuddy')} 轮，确认双方都完成？`));
+    `${NAMES.doubao} ${count('doubao')} 轮 / ${NAMES.workbuddy} ${count('workbuddy')} 轮，确认双方都完成？`));
   panel.appendChild(el('div', 'merge-hint',
     '合并会冻结两侧快照并生成一段总结；任一侧还在生成或补抓未完成时不能合并。'));
   const foot = el('div', 'mem-foot');
@@ -2467,7 +2372,7 @@ function sendFork(text, targets, broadcastId) {
     if (broadcastId) body.broadcast_id = broadcastId;
     api('/api/next', body).then(r => {
       if (r && (r.ok === false || r.error)) {
-        addSys(`发往${lane === 'doubao' ? '豆包' : 'WB'}失败：` + (r.error || ''), true);
+        addSys(`发给${NAMES[lane]}失败：` + (r.error || ''), true);
       }
     });
   }
@@ -2513,6 +2418,8 @@ const HELP_FAQ = [
    '不会。自动开关不持久化，重启后需要重新点「自动」；历史记录和绑定不受影响。'],
   ['合并总结在哪里看？',
    '合并完成回到主线，在合并点分划线下方：正文 + 产出文件（存在/未找到）+ 分歧 + 下一步。总结生成失败时会回退成两侧原始产出摘录，记录不会丢。'],
+  ['侧栏里列的是什么？',
+   '只有 Patchbay 对话，一种列表。小林 / 小陈各自的原始会话不在这里显示，只在「新建」的两列选择器里出现；想换某一侧的会话就新建一条对话。'],
 ];
 
 function closeHelp() {
@@ -2602,11 +2509,11 @@ async function poll() {
         + (s.auto_stop.detail ? '（' + s.auto_stop.detail + '）' : ''));
     }
 
-    // 每分钟静默刷新一次会话：闲置后失效的页面句柄会在这里自动重连，
+    // 每分钟静默检测一次两侧连接：闲置后失效的页面句柄会在这里自动重连，
     // 不需要用户手动点「刷新」。
     if (!s.busy && !queued && Date.now() - lastWatch > 60000) {
       lastWatch = Date.now();
-      loadSessions(true);
+      syncLinks(true);
     }
 
     // 新跑起来的 run：刷新话题列表；只有还在跟随时才切过去
@@ -2663,7 +2570,7 @@ function sendRight(text) {
   chat.scrollTop = chat.scrollHeight;
 }
 
-document.getElementById('reload').onclick = () => loadSessions();
+document.getElementById('reload').onclick = () => refreshSide();
 
 document.getElementById('auto').onclick = () => {
   const btn = document.getElementById('auto');
@@ -2919,8 +2826,8 @@ document.body.classList.add('expanded');   // 初始：侧边栏展开
 
 initSideScrollbars();
 poll();
-loadSessions();
-loadRuns(true);   // 启动时把最近一段记录铺回来
+syncLinks(true);   // 启动静默检测两侧连接，不在侧栏铺任何 harness 会话
+loadRuns(true);    // 启动时把最近一段记录铺回来
 </script>
 </body>
 </html>
