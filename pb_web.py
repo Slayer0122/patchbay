@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: E402
+from patchbay import relay, auto as automode, config, sponsors  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
 from patchbay.store import (  # noqa: E402
     RunMeta, RunStore, bind_lanes, bind_sessions, fork_enabled, load_bind,
@@ -570,8 +570,8 @@ def _run_control_cmd(kind: str, payload):
         CORE.on_host(payload.get("text", ""), payload.get("agent") or "host")
     elif kind == "new":
         CORE.on_new()
-    elif kind == "retro":
-        CORE.on_retro()
+    elif kind == "session_new":
+        CORE.on_session_new(payload)
     elif kind == "fork":
         CORE.on_fork(payload)
     elif kind == "merge":
@@ -733,8 +733,8 @@ LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
 
 # 老板专属操作：组长可以主持（绑定/续会/点名/读记录），但不能替老板拍板或改环境。
 LEADER_BLOCKED = {
-    "/api/new", "/api/stop", "/api/auto", "/api/retro",
-    "/api/memory", "/api/model", "/api/doubao_mode", "/api/approve",
+    "/api/new", "/api/stop", "/api/auto", "/api/model",
+    "/api/doubao_mode", "/api/approve",
 }
 
 
@@ -897,8 +897,6 @@ class Worker(threading.Thread):
                     self.on_new()
                 elif kind == "open":
                     self.on_open(payload)
-                elif kind == "retro":
-                    self.on_retro()
                 elif kind == "sessions":
                     self.on_sessions(payload)
                 elif kind == "models":
@@ -1371,15 +1369,8 @@ class Worker(threading.Thread):
                          pending_key=pending_key)
 
     def on_new(self):
-        """新对话：研讨会上一场有内容时先在后台安静复盘，再清空实时会话。"""
+        """新对话：清空实时会话（V2 起不再触发复盘）。"""
         _sync_active()
-        old = self.store
-        with LOCK:
-            turns = len(STATE["turns"])
-        # 复盘期间 run_id 还是旧的，前端用「新对话」占位屏蔽旧 run 的重新渲染
-        if old is not None and turns >= 2:
-            self.set_status("正在复盘上一场…")
-            self.on_retro(store=old, quiet=True)
         self.store = None
         with LOCK:
             STATE["run_id"] = ""
@@ -1505,7 +1496,6 @@ class Worker(threading.Thread):
         turn = None
         try:
             with LOCK:
-                auto_on = bool(STATE["auto"])
                 if independent:
                     rec = RUNS.get(run_store.run_id)
                     if rec is None:
@@ -1565,20 +1555,20 @@ class Worker(threading.Thread):
 
                 send_text = text
                 if not quiet:
-                    # 记录里只留用户/对方的原话，约束只发给 harness
-                    send_text = text.rstrip() + "\n\n" + relay.role_guard(name)
-                    if auto_on:
-                        send_text += "\n\n" + relay.auto_guard()
+                    # V2：默认注入身份约束 + 交接标记，不再依赖自动开关
+                    send_text = (text.rstrip() + "\n\n" + relay.role_guard(name)
+                                 + "\n\n" + relay.auto_guard())
                 turn = ad.ask(send_text, timeout=timeout, on_progress=on_progress,
                               should_stop=ev["stop"].is_set)
                 if not quiet:
                     turn.prompt = text
-                    if auto_on:
-                        handoff = automode.parse_marker(turn.output)
-                        if handoff:
-                            turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
-                            turn.output = automode.strip_marker(turn.output)
-                            turn.extra["len"] = len(turn.output)
+                    turn.extra["auto_prompt"] = True
+                    handoff = automode.parse_marker(turn.output)
+                    if handoff:
+                        turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
+                    # 剥离与 parse 成败解耦：默认注入下无条件剥离，转发文本绝不含标记
+                    turn.output = automode.strip_marker(turn.output)
+                    turn.extra["len"] = len(turn.output)
             except Exception as exc:
                 turn = Turn(
                     id="", agent=name, prompt=text, output="", status="error",
@@ -1634,6 +1624,8 @@ class Worker(threading.Thread):
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
                             "prompt": text[:600],
+                            # V6：判停 votes 从这条推导（非 ok 轮为 None，不覆盖上次表态）
+                            "handoff": turn.extra.get("handoff") or None,
                         })
                         # 指示灯只表示连接可用性：成功一轮能证明连接正常；
                         # 超时/生成失败不代表断联，不要把指示器染红。
@@ -1684,7 +1676,7 @@ class Worker(threading.Thread):
             STATE["auto"] = False
             STATE["auto_stop"] = {
                 "reason": reason,
-                "detail": (detail or "").strip()[:120],
+                "detail": (detail or "").strip()[:400],
                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             }
             tip = f"自动模式已停：{reason}"
@@ -1693,50 +1685,83 @@ class Worker(threading.Thread):
             STATE["status"] = tip
         auto_beep()
 
+    def _auto_log(self, turn, lane, vote, detail, rounds):
+        with LOCK:
+            rid = STATE.get("run_id") or ""
+        RunStore.append_auto_log(ROOT, rid, {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "lane": lane, "vote": vote, "detail": (detail or "")[:200],
+            "round": rounds, "turn_id": getattr(turn, "id", ""),
+        })
+
+    def _auto_votes(self, lane, current):
+        """最近表态：每 lane 取最近一条带 handoff 的 turn；当前轮优先。"""
+        votes = {}
+        with LOCK:
+            turns = list(STATE["turns"])
+        for t in reversed(turns):
+            a = t.get("agent")
+            if a not in LANE_NAMES or a in votes:
+                continue
+            h = t.get("handoff")
+            if h:
+                votes[a] = {"kind": h.get("kind") or "",
+                            "detail": h.get("detail") or ""}
+            if len(votes) == len(LANE_NAMES):
+                break
+        if current and current[0]:
+            votes[lane] = {"kind": current[0], "detail": current[1] or ""}
+        return votes
+
     def _auto_after(self, turn, handoff):
-        """自动模式：本轮成功后决定继续接力还是停。"""
+        """V2 判停：两边最近都表态 boss 才停；agree 仍要连续两次。"""
         with LOCK:
             if not STATE["auto"]:
                 return
-            if turn.status != "ok":
-                reason = f"回合 {turn.status}"
-                detail = str(turn.extra.get("reason") or "")
-                rounds = STATE["auto_rounds"]
-                max_rounds = STATE["auto_max"]
-            else:
-                rounds = int(STATE["auto_rounds"]) + 1
-                STATE["auto_rounds"] = rounds
-                max_rounds = int(STATE["auto_max"] or automode.AUTO_MAX)
+            lane = turn.agent
+            rounds = int(STATE["auto_rounds"])
+            max_rounds = int(STATE["auto_max"] or automode.AUTO_MAX)
         if turn.status != "ok":
-            self._auto_stop(reason, detail)
+            self._auto_log(turn, lane, "stop", f"回合 {turn.status}", rounds)
+            self._auto_stop(f"回合 {turn.status}",
+                            str(turn.extra.get("reason") or ""))
             return
-
-        decision = handoff or automode.fallback_stop(turn.output)
-        if decision:
-            kind, detail = decision
-            if kind == "boss":
-                self._auto_stop("等老板", detail)
-                return
-            if kind == "agree":
-                with LOCK:
-                    if not STATE["auto"]:
-                        return
-                    STATE["auto_sign"] = int(STATE["auto_sign"] or 0) + 1
-                    sign = STATE["auto_sign"]
-                if sign >= 2:
-                    self._auto_stop("双方一致", detail)
+        with LOCK:
+            rounds += 1
+            STATE["auto_rounds"] = rounds
+        auto_prompt = bool(turn.extra.get("auto_prompt"))
+        decision = handoff or (automode.fallback_stop(turn.output)
+                               if auto_prompt else None)
+        # votes 只认 handoff：本轮没标记就保持该 lane 上次表态，不猜（SPEC 3.4.1）
+        votes = self._auto_votes(lane, handoff)
+        both_boss = (len(votes) == len(LANE_NAMES)
+                     and all(v.get("kind") == "boss" for v in votes.values()))
+        if both_boss:
+            detail = "；".join(
+                f"{relay.PERSONA_NAME.get(l, l)}：{votes[l].get('detail') or '等老板'}"
+                for l in LANE_NAMES)
+            self._auto_log(turn, lane, "boss", detail, rounds)
+            self._auto_stop("双方都需要你定", detail)
+            return
+        kind = decision[0] if decision else ""
+        if kind == "agree":
+            with LOCK:
+                if not STATE["auto"]:
                     return
-            else:
-                with LOCK:
-                    STATE["auto_sign"] = 0
+                STATE["auto_sign"] = int(STATE["auto_sign"] or 0) + 1
+                sign = STATE["auto_sign"]
+            if sign >= 2:
+                self._auto_log(turn, lane, "agree", decision[1], rounds)
+                self._auto_stop("双方一致", decision[1])
+                return
         else:
             with LOCK:
                 STATE["auto_sign"] = 0
-
+        self._auto_log(turn, lane, kind or "none",
+                       (decision[1] if decision else ""), rounds)
         if rounds >= max_rounds:
             self._auto_stop(f"达到 {max_rounds} 轮上限")
             return
-
         with LOCK:
             if not STATE["auto"]:
                 return
@@ -2330,19 +2355,6 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "current": box.get("current", ""),
                         "items": box.get("items", []), "cached": False})
             return
-        if path == "/api/memory":
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            kind = (q.get("kind") or ["agent"])[0]
-            target = (q.get("target") or [""])[0]
-            if kind == "project":
-                text = memory.read("projects", memory.DEFAULT_PROJECT)
-            elif kind == "agent" and target in ("doubao", "workbuddy"):
-                text = memory.read("agents", target)
-            else:
-                self._json({"ok": False, "error": "参数不对"}, 400)
-                return
-            self._json({"ok": True, "kind": kind, "target": target, "text": text})
-            return
         if path == "/api/state":
             _sync_active()
             with LOCK:
@@ -2402,11 +2414,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             payload = {}
 
-        if path == "/api/bind":
-            with LOCK:
-                MODEL_CACHE.pop(payload.get("target", ""), None)
-            CMD.put(("bind", payload.get("target", "")))
-        elif path == "/api/model":
+        if path == "/api/model":
             target = payload.get("target", "")
             name = (payload.get("name") or "").strip()
             if target not in ("doubao", "workbuddy") or not name:
@@ -2434,23 +2442,35 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["status"] = "自动模式已开启" if on else "自动模式已关闭"
             self._json({"ok": True, "auto": on})
             return
-        elif path == "/api/memory":
-            kind = payload.get("kind")
-            target = payload.get("target", "")
-            text = payload.get("text", "")
-            if not isinstance(text, str):
+        elif path == "/api/session/new":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            bind = payload.get("bind") or {}
+            ev, box = threading.Event(), {}
+            item = {"bind": bind, "ev": ev, "box": box}
+            if _authoritative_block("session_new", item):
+                self._json({"ok": False, "error": "runs_active"}, 409)
+                return
+            if not ev.wait(60):
+                self._json({"ok": False, "error": "创建超时"}, 503)
+                return
+            if box.get("error"):
+                self._json({"ok": False, "error": box["error"],
+                            "run_id": box.get("run_id") or ""},
+                           int(box.get("code") or 409))
+                return
+            self._json({"ok": True, "run_id": box.get("run_id") or ""})
+            return
+        elif path == "/api/rename":
+            rid = (payload.get("run_id") or "").strip()
+            title = (payload.get("title") or "").strip()
+            if not rid or not title:
                 self._json({"ok": False, "error": "参数不对"}, 400)
                 return
-            try:
-                if kind == "project":
-                    memory.write("projects", memory.DEFAULT_PROJECT, text)
-                elif kind == "agent" and target in ("doubao", "workbuddy"):
-                    memory.write("agents", target, text)
-                else:
-                    self._json({"ok": False, "error": "参数不对"}, 400)
-                    return
-            except ValueError as e:
-                self._json({"ok": False, "error": str(e)}, 400)
+            rdir = os.path.join(ROOT, "runs", rid)
+            if not os.path.isdir(rdir):
+                self._json({"ok": False, "error": "run 不存在"}, 404)
                 return
             meta = RunMeta.load(rdir, rid)
             meta.topic = title[:120]
@@ -2523,15 +2543,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
                 return
             CMD.put(("open", {"target": target, "id": sid}))
-        elif path == "/api/retro":
-            with LOCK:
-                rid = STATE["run_id"]
-            if not rid:
-                self._json({"ok": False, "error": "还没有可复盘的研讨会"}, 400)
-                return
-            CMD.put(("retro", {}))
-            self._json({"ok": True, "queued": True})
-            return
         elif path == "/api/fork":
             if not FORK:
                 self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
@@ -2857,7 +2868,6 @@ def _recover_watchdog():
 def start_server(port=None):
     """起服务并把 serve_forever 丢到后台线程，返回 srv。桌面壳用这个。"""
     global WORKER, CORE
-    memory.ensure()
     os.makedirs(config.RUNTIME_DIR, exist_ok=True)
     try:
         from patchbay import _edge

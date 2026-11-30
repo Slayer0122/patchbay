@@ -717,6 +717,19 @@ class RunStore:
         return out
 
     @staticmethod
+    def append_auto_log(root: str, run_id: str, entry: dict):
+        """auto.jsonl 只记决策日志，不参与状态恢复。"""
+        if not run_id:
+            return
+        path = os.path.join(root, "runs", run_id, "auto.jsonl")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    @staticmethod
     def load_turns(root: str, run_id: str):
         d = os.path.join(root, "runs", run_id, "turns")
         if not os.path.isdir(d):

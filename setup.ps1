@@ -518,17 +518,16 @@ if (-not $started) { Start-Process $base }
 
 if ($NoBind) {
     Write-Host ""
-    Write-Host "已跳过自动绑定，请到界面点「绑定」。" -ForegroundColor DarkGray
+    Write-Host "已跳过自动连接，请到界面点「刷新」。" -ForegroundColor DarkGray
 } else {
-    Write-Step "绑定并拉起客户端"
-    Write-Warn "绑定 WorkBuddy 会重启它，请先保存手头内容"
+    Write-Step "连接并拉起客户端"
+    Write-Warn "连接 WorkBuddy 会重启它，请先保存手头内容"
     try {
-        $body = [Text.Encoding]::UTF8.GetBytes('{"target":"doubao"}')
-        Invoke-RestMethod -Uri "$base/api/bind" -Method Post -Body $body -ContentType "application/json; charset=utf-8" | Out-Null
-        $body = [Text.Encoding]::UTF8.GetBytes('{"target":"workbuddy"}')
-        Invoke-RestMethod -Uri "$base/api/bind" -Method Post -Body $body -ContentType "application/json; charset=utf-8" | Out-Null
+        # V2：绑定按钮已删除，连接检测并入刷新；这里用只读会话列表触发连接
+        Invoke-RestMethod -Uri "$base/api/sessions?target=doubao" -Method Get | Out-Null
+        Invoke-RestMethod -Uri "$base/api/sessions?target=workbuddy" -Method Get | Out-Null
     } catch {
-        Write-Warn "自动绑定请求失败，请到界面手动点「绑定」"
+        Write-Warn "自动连接请求失败，请到界面点「刷新」重试"
     }
 
     $d = $null
@@ -543,19 +542,19 @@ if ($NoBind) {
         } catch { break }
     }
     if ($d) {
-        if ($d.ok) { Write-Ok "豆包：已绑定" }
+        if ($d.ok) { Write-Ok "豆包：已连接" }
         else {
             Write-Warn ("豆包：失败 - " + $d.why)
-            Write-Host "  如果豆包已经开着，请完全退出后再在界面点一次「绑定」" -ForegroundColor Yellow
+            Write-Host "  如果豆包已经开着，请完全退出后再在界面点一次「刷新」" -ForegroundColor Yellow
         }
     } else {
-        Write-Warn "豆包：绑定未完成，请到界面查看"
+        Write-Warn "豆包：连接未完成，请到界面查看"
     }
     if ($w) {
-        if ($w.ok) { Write-Ok "WorkBuddy：已绑定" }
+        if ($w.ok) { Write-Ok "WorkBuddy：已连接" }
         else { Write-Warn ("WorkBuddy：失败 - " + $w.why) }
     } else {
-        Write-Warn "WorkBuddy：绑定未完成，请到界面查看"
+        Write-Warn "WorkBuddy：连接未完成，请到界面查看"
     }
 }
 

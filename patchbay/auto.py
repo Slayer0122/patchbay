@@ -56,10 +56,18 @@ def parse_marker(text: str):
 
 
 def strip_marker(text: str) -> str:
-    """去掉交接标记行，记录里只留正文。"""
+    """去掉交接标记行，记录里只留正文。
+
+    与 parse_marker 的成败解耦：只要这一行以【交接】开头就删，
+    哪怕格式坏了（缺尾巴/多标点）也不许把标记原文转发给对方。
+    """
     lines = (text or "").rstrip().splitlines()
     for i in range(len(lines) - 1, -1, -1):
-        if MARKER.match(lines[i]):
+        line = lines[i]
+        if MARKER.match(line):
+            del lines[i]
+            break
+        if line.lstrip().startswith("【交接】"):
             del lines[i]
             break
     return "\n".join(lines).rstrip()

@@ -31,15 +31,6 @@ def auto_guard() -> str:
     )
 
 
-def retro_prompt(name: str) -> str:
-    who = PERSONA_NAME.get(name, name)
-    return f"""请以「{who}」的身份做一次简短复盘，只输出 3 条：
-1. 这次讨论你确认或学到了什么
-2. 你在哪个具体点上改变了立场，或更确定了
-3. 下次遇到类似议题你会怎么做
-每条不超过 40 字，不要客套，不要复述原文。"""
-
-
 # @点名：只认句首，跳过研讨协议直接单聊。支持 @小林 / @小陈 / @豆包 / @WorkBuddy / @doubao / @wb
 _MENTION = re.compile(r"^\s*[@＠]\s*(workbuddy|doubao|豆包|wb|小林|小陈)\s*[:：,，]?\s*", re.I)
 _ALIASES = {
