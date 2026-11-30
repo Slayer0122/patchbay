@@ -24,6 +24,7 @@ from patchbay import relay, memory, auto as automode, config, sponsors  # noqa: 
 from patchbay.adapters.base import Turn  # noqa: E402
 from patchbay.store import (  # noqa: E402
     RunMeta, RunStore, bind_sessions, fork_enabled, load_bind, verify_snapshot,
+    _writer_for,
 )
 
 PORT = config.UI_PORT
@@ -490,6 +491,10 @@ def _lane_loop(lane: str):
             if isinstance(payload, dict) and payload.get("pending_key"):
                 with LOCK:
                     _pending_dec_locked(payload)
+            # review 等同步等待的指令：正常结束也要唤醒调用方
+            ev = payload.get("ev") if isinstance(payload, dict) else None
+            if ev is not None:
+                ev.set()
 
 
 def _run_control_cmd(kind: str, payload):
