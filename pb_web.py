@@ -2409,6 +2409,12 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"ok": False,
                                     "error": f"run 不可接收指令（{m.kind}/{m.state}）"}, 409)
                         return
+                elif rid:
+                    m = RunMeta.load(os.path.join(ROOT, "runs", rid), rid)
+                    if m.state != "running":
+                        self._json({"ok": False,
+                                    "error": f"run 当前 {m.state}，拒绝新指令"}, 409)
+                        return
                 with LOCK:
                     if PENDING.get(data["pending_key"], 0) > 0:
                         self._json({"ok": False, "error": "该 run 已有一条指令在排队"}, 409)
@@ -2416,7 +2422,7 @@ class Handler(BaseHTTPRequestHandler):
                     _pending_inc_locked(data)
                     QUEUES["control"].append(("next", data))
                     QCOND.notify_all()
-                self._json({"ok": True, "queued": True})
+                self._json({"ok": True, "queued": True}, 202)
                 return
             if not CMD.empty():
                 self._json({"ok": False, "error": "已有一条指令在排队"}, 409)
