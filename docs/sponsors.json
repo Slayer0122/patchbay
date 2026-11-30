@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-29",
+  "updated": "2026-11-30",
   "page": "https://slayer0122.github.io/patchbay/",
   "links": [
     {
@@ -38,6 +38,13 @@
     },
     {
       "name": "石",
+      "tier": "赞助",
+      "since": "2026-11",
+      "url": "",
+      "message": ""
+    },
+    {
+      "name": "7Pear",
       "tier": "赞助",
       "since": "2026-11",
       "url": "",
