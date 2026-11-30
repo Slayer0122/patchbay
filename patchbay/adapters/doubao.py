@@ -46,6 +46,21 @@ def _plain(s: str) -> str:
     return _MD_MARKS.sub("", _norm(s))
 
 
+# 生成态标记必须“真的在显示”才算数：豆包桌面端会把图片占位骨架的
+# spinner-root 永久留在 DOM 里（visibility:hidden、在视口外），
+# 按选择器直接计数会让 _generating 恒为真——回答已经渲染完也永远
+# 进不了稳定窗口，只能空转到超时。
+_GEN_MARK_JS = r"""
+      const genMark = (root, sel) => [...root.querySelectorAll(sel)].some(e => {
+        if (e.closest('[class*="image-frame"], [class*="rich-media"]')) return false;
+        const r = e.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        const s = getComputedStyle(e);
+        return !(s.visibility === 'hidden' || s.display === 'none' || s.opacity === '0');
+      });
+"""
+
+
 class DoubaoAdapter(Adapter):
     name = "doubao"
 
@@ -207,7 +222,7 @@ class DoubaoAdapter(Adapter):
       const plain = s => norm(s).replace(/[#*`>_~\\[\\]()|!\\\\+-]/g, '');
       const main = document.querySelector('main');
       if (!main) return {found: false, gen: false, md: '', replyIds: [], sendCount: 0,
-                         streaming: false, thinkText: '', userId: ''};
+                         streaming: false, thinkText: '', userId: ''};""" + _GEN_MARK_JS + """
       const all = [...main.querySelectorAll(
         '[data-testid="send_message"], [data-testid="receive_message"]'
       )];
@@ -230,7 +245,7 @@ class DoubaoAdapter(Adapter):
           ? hits.length - 1 : args.occurrence;
         if (occ >= 0 && occ < hits.length) userIdx = hits[occ];
       }
-      const gen = !!main.querySelector('[class*="loading-container"], .animate-spin');
+      const gen = genMark(main, '[class*="loading-container"], .animate-spin');
       const boxes = [...main.querySelectorAll('[class*="thinking-box-root"]')].filter(e => {
         const r = e.getBoundingClientRect();
         return r.width > 0 && r.height > 0;
@@ -322,7 +337,7 @@ class DoubaoAdapter(Adapter):
 
     GENERATING_JS = """() => {
       const m = document.querySelector('main');
-      if (!m) return false;
+      if (!m) return false;""" + _GEN_MARK_JS + """
       // 只看结构化信号：生成期间会挂 loading 容器 / 旋转指示器。
       // 不要在正文里找“正在思考/正在生成”这类词——回复内容本身就可能写到它们，
       // 一旦命中会让适配器永远以为还在生成。
@@ -331,7 +346,7 @@ class DoubaoAdapter(Adapter):
       const pre = last && last.querySelector('[data-testid="preamble-elapsed"]');
       // agent 模式执行工具时主 loading 会暂时消失，顶部仍显示「已处理」
       const busy = !!(pre && /已处理/.test(pre.innerText || ''));
-      return busy || !!m.querySelector('[class*="loading-container"], .animate-spin');
+      return busy || genMark(m, '[class*="loading-container"], .animate-spin');
     }"""
 
     # 完成轮询只读“这句提问之后、下一条提问之前”的回答，不再对整页做字符串差。
@@ -343,12 +358,12 @@ class DoubaoAdapter(Adapter):
             return False
 
     STOP_JS = """() => {
-      const main = document.querySelector('main');
+      const main = document.querySelector('main');""" + _GEN_MARK_JS + """
       const recvs = [...document.querySelectorAll('[data-testid="receive_message"]')];
       const last = recvs[recvs.length - 1];
       const pre = last && last.querySelector('[data-testid="preamble-elapsed"]');
       const working = !!(pre && /已处理/.test(pre.innerText || ''));
-      const gen = !!(main && (main.querySelector('[class*="loading-container"], .animate-spin') || working));
+      const gen = !!(main && (genMark(main, '[class*="loading-container"], .animate-spin') || working));
       if (!gen) return {ok: true, already: true};
       const btn = document.querySelector('[data-testid="chat_input_send_button"]') ||
                   document.querySelector('[class*="send-btn-wrapper"] button');
