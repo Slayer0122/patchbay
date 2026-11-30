@@ -288,6 +288,45 @@ def _drain_locked(run_id: str | None = None):
         QUEUES[name][:] = keep
 
 
+def _any_lane_busy_locked() -> bool:
+    """调用方必须持有 LOCK：任一 lane 正在驱动 harness 或已有 run 标记忙。"""
+    if any(LANE_OCCUPY.get(name, 0) > 0 for name in LANE_NAMES):
+        return True
+    if any(LANE_PATCH.get(name, 0) > 0 for name in LANE_NAMES):
+        return True
+    for rec in RUNS.values():
+        if rec.get("busy"):
+            return True
+        for lane in (rec.get("lanes") or {}).values():
+            if lane.get("busy"):
+                return True
+    return False
+
+
+def _authoritative_block(kind: str = "", payload=None) -> bool:
+    """W4.6：两个权威入口（/api/start、/api/new）共用的并行守卫。
+
+    FORK=1 且（任一 lane 忙 ∨ 任一队列非空）→ 返回 True，调用方回
+    409 runs_active，本函数不做任何副作用。空闲时在同一 LOCK 临界区里
+    清空队列/PENDING、解除 CANCEL，并把本次指令直接投进 control——
+    判定与清空/入队不能拆开，否则“判完再被别处塞一条”仍会丢指令。
+    PB_FORK=0 时恒 False，交给调用方走 v1 逻辑。
+    """
+    if not FORK:
+        return False
+    with LOCK:
+        if _any_lane_busy_locked() or any(QUEUES[name] for name in QUEUES):
+            return True
+        _drain_locked(None)
+        PENDING.clear()
+        PENDING_LANES.clear()
+        if kind:
+            QUEUES["control"].append((kind, payload if payload is not None else {}))
+            QCOND.notify_all()
+    CANCEL.clear()
+    return False
+
+
 def _drain_queue(run_id: str | None = None):
     """缺省清空全部；带 run_id 时只丢这个 run 的指令，不动别的 run。"""
     if FORK:
@@ -2240,12 +2279,16 @@ class Handler(BaseHTTPRequestHandler):
             if not topic:
                 self._json({"error": "空话题"}, 400)
                 return
-            # 开新话题是权威指令：清掉队列里的一切，解除停止状态
-            _drain_queue(None)
-            _reset_pending()
-            CANCEL.clear()
-            CMD.put(("start", {"topic": topic, "bind": payload.get("bind"),
-                               "role": role}))
+            item = {"topic": topic, "bind": payload.get("bind"), "role": role}
+            if not FORK:
+                # v1 语义不变：清掉队列里的一切，解除停止状态
+                _drain_queue(None)
+                _reset_pending()
+                CANCEL.clear()
+                CMD.put(("start", item))
+            elif _authoritative_block("start", item):
+                self._json({"ok": False, "error": "runs_active"}, 409)
+                return
         elif path == "/api/doubao_mode":
             m = payload.get("mode", "")
             if m not in ("headless", "visible"):
@@ -2449,11 +2492,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
         elif path == "/api/new":
-            # 新对话是权威指令：丢掉排队，下一条消息重新开 run
-            _drain_queue(None)
-            _reset_pending()
-            CANCEL.clear()
-            CMD.put(("new", {}))
+            if not FORK:
+                # v1 语义不变：丢掉排队，下一条消息重新开 run
+                _drain_queue(None)
+                _reset_pending()
+                CANCEL.clear()
+                CMD.put(("new", {}))
+            elif _authoritative_block("new", {}):
+                self._json({"ok": False, "error": "runs_active"}, 409)
+                return
         elif path == "/api/stop":
             if FORK:
                 request_rid = (payload.get("run_id") or "").strip()

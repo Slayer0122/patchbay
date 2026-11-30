@@ -2185,7 +2185,13 @@ document.getElementById('toggle').onclick = () => {
   });
 })();
 
-document.getElementById('newchat').onclick = () => {
+document.getElementById('newchat').onclick = async () => {
+  // W4.6：有 lane 在跑或队列非空时后端回 409 runs_active，必须先提示、不清界面
+  const r = await api('/api/new', {});
+  if (r && r.ok === false) {
+    addSys('有任务在跑，请先停止', true);
+    return;
+  }
   const hadRun = !!document.getElementById('runid').textContent;
   document.getElementById('inter').value = '';
   autoGrow();
@@ -2200,7 +2206,6 @@ document.getElementById('newchat').onclick = () => {
   addDivider('新对话');
   if (hadRun) addSys('上一场在后台复盘，完成后直接输入第一句就能开始');
   document.getElementById('runid').textContent = '';
-  api('/api/new', {});
   document.getElementById('inter').focus();
 };
 document.getElementById('send').onclick = () => {
