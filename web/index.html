@@ -2049,8 +2049,22 @@ async function poll() {
     paintModels(s);
     const forkMode = updateForkUI(s);
     const queued = (s.pending || 0) > 0;
-    document.getElementById('next').disabled = queued;
-    document.getElementById('send').disabled = queued;
+    // 分叉中消息只发往选中的子 lane；目标 lane 在生成/排队时置灰，避免白点 409。
+    // 主线本身已 frozen，发主线会被后端 409 拒绝。
+    let forkLaneBusy = false;
+    if (forkMode) {
+      const targets = FORK.sendTo === 'both' ? ['doubao', 'workbuddy'] : [FORK.sendTo];
+      forkLaneBusy = targets.every(lane => {
+        const child = FORK.byLane[lane];
+        if (!child) return true;
+        const ln = (child.lanes || []).find(x => x.lane === lane) || {};
+        return !!(ln.busy || (ln.pending || 0) > 0);
+      });
+    }
+    document.getElementById('next').disabled = queued || forkLaneBusy;
+    document.getElementById('send').disabled = queued || forkLaneBusy;
+    document.getElementById('send').title = forkLaneBusy
+      ? '这一侧正在生成，稍等' : '';
     const stopBtn = document.getElementById('stop');
     stopBtn.disabled = (!s.busy && !queued) || !!s.stopping;
     stopBtn.textContent = s.stopping ? '停止中…' : '停止';
