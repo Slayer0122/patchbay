@@ -1300,7 +1300,13 @@ async function openRun(runId, fromClick) {
     const bind = (d.bind || {});
     seen = new Set(); optimistic = [];
     chat.innerHTML = '';
-    renderTurns(d.turns || [], {
+    let turns = d.turns || [];
+    // 旧 run 没把老板的话落成回合：用 bind.topic 补一条，对话才是完整的
+    if (d.topic && !turns.some(t => t.agent === 'host' || t.agent === 'leader')) {
+      turns = [{id: 'topic-' + runId, agent: 'host', status: 'ok',
+                output: d.topic, ms: 0, reason: '', prompt: ''}].concat(turns);
+    }
+    renderTurns(turns, {
       header: `已载入 · ${runId}` + (mergedView ? ' · 合并视图' : '')
         + ` · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`
     });
@@ -1675,8 +1681,16 @@ async function loadLane(lane, child) {
   FORK.loadedKey[lane] = key;
   try {
     const d = await api('/api/run?id=' + encodeURIComponent(child.run_id));
-    FORK.childTurns[lane] = d && d.turns ? d.turns : [];
-    if (FORK.childTurns[lane].length) FORK.produced = true;
+    let raw = d && d.turns ? d.turns : [];
+    // 旧的分叉子 run 只落了模型回合，老板的提问只存在 bind.topic 里：
+    // 补一条 host 回合，lane 对话才能在右侧气泡里看到问的是什么。
+    if (d && d.topic && !raw.some(t => t.agent === 'host' || t.agent === 'leader')) {
+      raw = [{id: 'topic-' + child.run_id, agent: 'host', status: 'ok',
+              output: d.topic, ms: 0, reason: '', prompt: ''}].concat(raw);
+    }
+    FORK.childTurns[lane] = raw;
+    // “有产出”只认模型回合：提问不算，否则分叉刚建取消按钮就被永久置灰
+    if (raw.some(t => t.agent !== 'host' && t.agent !== 'leader')) FORK.produced = true;
   } catch (e) { /* 下一轮轮询再试 */ }
   FORK.busy[lane] = !!child.busy;
   if (FORK.active && FORK.lastState) renderForkView(FORK.lastState, false);
@@ -1716,6 +1730,9 @@ function makeLane(info, lane) {
   col.appendChild(head);
   const body = el('div', 'lane-body');
   const turns = FORK.childTurns[lane] || [];
+  // 生成中也保留已有对话（含老板的提问），只在底部追加忙碌提示，
+  // 不能整段替换成「正在生成…」，否则提问和已产出的内容都会消失。
+  for (const t of turns) paintLaneTurn(body, t);
   if (child && child.busy) {
     const busy = el('div', 'lane-busy');
     busy.appendChild(el('span', 'spin'));
@@ -1738,8 +1755,6 @@ function makeLane(info, lane) {
     body.appendChild(wait);
   } else if (!turns.length) {
     body.appendChild(el('div', 'lane-empty', child ? '还没有产出' : '这一侧尚未建立 run'));
-  } else {
-    for (const t of turns) paintLaneTurn(body, t);
   }
   col.appendChild(body);
   col.onclick = () => setForkFocus(lane);

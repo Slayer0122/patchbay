@@ -760,14 +760,13 @@ class RunStore:
                 for lane, cid in zip(("doubao", "workbuddy"), r.get("fork_ref") or []):
                     if not cid:
                         continue
-                    try:
-                        child = RunStore(root, run_id=cid)
-                    except Exception:
-                        continue
-                    for t in child._lane_turns(lane):
+                    # 整段对话（含老板发进来的提问）都要按顺序进合并视图；
+                    # 快照/互评仍走 _lane_turns，只取该 lane 的模型产出。
+                    for t in RunStore.load_turns(root, cid):
+                        t_lane = lane if t.get("agent") in ("doubao", "workbuddy") else "host"
                         out.append(RunStore._turn_view(
-                            t, lane=lane, fork_seq=r.get("seq"),
-                            prefix=f"{r.get('seq')}-{lane}"))
+                            t, lane=t_lane, fork_seq=r.get("seq"),
+                            prefix=f"{r.get('seq')}-{t_lane}"))
                 continue
             if kind not in ("turn", "merge", "conclude"):
                 continue

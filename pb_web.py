@@ -875,21 +875,27 @@ class Worker(threading.Thread):
             STATE["bound"][name] = {"ok": ok, "why": why}
             STATE["status"] = f"{name}：{'已绑定' if ok else '失败 ' + why}"
 
-    def _host_turn(self, text: str, agent: str = "host"):
-        """主持人的话也作为一轮记进页面和流水：老板记 host，组长记 leader。"""
+    def _host_turn(self, text: str, agent: str = "host", store=None, echo: bool = True):
+        """主持人的话也作为一轮记进页面和流水：老板记 host，组长记 leader。
+
+        发给子 run 的话只写它自己的目录（store=子 run、echo=False），
+        不能混进主线的实时轮次。
+        """
         turn = Turn(
             id="", agent=agent, prompt="", output=text, status="ok",
             started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=0, raw_ref="", extra={},
         )
-        if self.store:
-            self.store.save(turn)
-        with LOCK:
-            STATE["turns"].append({
-                "id": turn.id, "agent": agent, "status": "ok",
-                "output": text, "ms": 0, "reason": "", "prompt": "",
-            })
+        target = store if store is not None else self.store
+        if target:
+            target.save(turn)
+        if echo:
+            with LOCK:
+                STATE["turns"].append({
+                    "id": turn.id, "agent": agent, "status": "ok",
+                    "output": text, "ms": 0, "reason": "", "prompt": "",
+                })
         return turn
 
     def on_host(self, text, agent="host"):
@@ -1038,6 +1044,8 @@ class Worker(threading.Thread):
                     self.set_status("输入为空")
                     return False
                 lane = meta.origin_lane if meta.origin_lane in LANE_NAMES else "doubao"
+                self._host_turn((say + text) if leader else text,
+                                agent=host_agent, store=st, echo=False)
                 self._submit_ask(lane, (say + text) if leader else text,
                                  store=st, direct=True, pending_key=pending_key)
                 return True
@@ -1110,7 +1118,7 @@ class Worker(threading.Thread):
                 return False
             if FORK:
                 self._ask_direct(target, (say + text) if leader else text,
-                                 pending_key=pending_key)
+                                 pending_key=pending_key, agent=host_agent)
                 return True
             self._host_turn(say + raw_all, agent=host_agent)
             self._ask_now(target, (say + text) if leader else text, direct=True)
@@ -1141,7 +1149,7 @@ class Worker(threading.Thread):
         self._submit_ask(who, text, store=self.store, pending_key=pending_key)
         return True
 
-    def _ask_direct(self, target, text, pending_key=""):
+    def _ask_direct(self, target, text, pending_key="", agent="host"):
         """私聊独立成 run（W6）：自己的目录/流水/bind，主线 turns 不沾。"""
         parent = self.store
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -1169,6 +1177,7 @@ class Worker(threading.Thread):
         })
         _ensure_run(run.run_id, run)
         self.set_status(f"私聊 {target} · run={run.run_id}")
+        self._host_turn(text, agent=agent, store=run, echo=False)
         self._submit_ask(target, text, store=run, direct=True,
                          pending_key=pending_key)
 
@@ -1727,6 +1736,9 @@ class Worker(threading.Thread):
                 made.append(cd)
                 cw = self._new_child(parent, "workbuddy", b, seq)
                 made.append(cw)
+                # 老板分叉时说的话也要进各自的对话，UI 才能在右侧气泡里显示提问
+                self._host_turn(a, store=cd, echo=False)
+                self._host_turn(b, store=cw, echo=False)
                 rec = w.store._write_turn_local({
                     "kind": "fork", "lane": "host", "agent": "host", "status": "ok",
                     "output": f"分叉：豆包「{a[:40]}」/ WB「{b[:40]}」",
@@ -2202,6 +2214,7 @@ class Handler(BaseHTTPRequestHandler):
             bind = load_bind(os.path.join(ROOT, "runs", rid))
             view = RunStore.load_merged_view(ROOT, rid)
             self._json({"ok": True, "run_id": rid, "bind": bind_sessions(bind),
+                        "topic": bind.get("topic") or "",
                         "turns": view["turns"], "merged": view["merged"]})
             return
         self._json({"error": "not found"}, 404)
