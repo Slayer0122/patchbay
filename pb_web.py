@@ -558,7 +558,8 @@ def _run_control_cmd(kind: str, payload):
         ok = CORE.on_next(payload.get("interject", ""), payload.get("bind") or {},
                           payload.get("role") or "boss",
                           run_id=payload.get("run_id") or "",
-                          pending_key=payload.get("pending_key") or "")
+                          pending_key=payload.get("pending_key") or "",
+                          broadcast_id=payload.get("broadcast_id") or "")
         if not ok and payload.get("pending_key"):
             with LOCK:
                 _pending_dec_locked(payload)
@@ -945,17 +946,19 @@ class Worker(threading.Thread):
             STATE["bound"][name] = {"ok": ok, "why": why}
             STATE["status"] = f"{name}：{'已绑定' if ok else '失败 ' + why}"
 
-    def _host_turn(self, text: str, agent: str = "host", store=None, echo: bool = True):
+    def _host_turn(self, text: str, agent: str = "host", store=None, echo: bool = True,
+                   broadcast_id: str = ""):
         """主持人的话也作为一轮记进页面和流水：老板记 host，组长记 leader。
 
         发给子 run 的话只写它自己的目录（store=子 run、echo=False），
-        不能混进主线的实时轮次。
+        不能混进主线的实时轮次。双发时两边的 host turn 共享 broadcast_id。
         """
         turn = Turn(
             id="", agent=agent, prompt="", output=text, status="ok",
             started_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-            duration_ms=0, raw_ref="", extra={},
+            duration_ms=0, raw_ref="",
+            extra={"broadcast_id": broadcast_id} if broadcast_id else {},
         )
         target = store if store is not None else self.store
         if target:
@@ -965,6 +968,7 @@ class Worker(threading.Thread):
                 STATE["turns"].append({
                     "id": turn.id, "agent": agent, "status": "ok",
                     "output": text, "ms": 0, "reason": "", "prompt": "",
+                    "broadcast_id": broadcast_id or "",
                 })
         return turn
 
@@ -2670,6 +2674,7 @@ class Handler(BaseHTTPRequestHandler):
                 "run_id": rid,
                 "pending_key": key,
                 "pending_lane": lane_hint,
+                "broadcast_id": payload.get("broadcast_id") or "",
             }
             if FORK:
                 # 只接受当前主线 / 已存在的 direct run；其余明确 409，绝不“收了再丢”

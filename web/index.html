@@ -347,15 +347,61 @@
     border-top-color:#5fa87f; animation:spin .8s linear infinite; }
   .lane-empty { color:#55585c; font-size:11.5px; padding:8px 10px; }
 
-  /* 输入框左下的“发往”分段控件，只跟双列联动 */
-  footer #sendto { display:flex; gap:2px; padding:2px; border:1px solid #2a2d31;
-    border-radius:10px; background:#121315; flex:0 0 auto; align-self:flex-end; }
-  footer #sendto button { border:0; background:transparent; color:#8b8d91; padding:7px 10px;
-    border-radius:8px; font-size:12px; }
-  footer #sendto button.on { background:#223328; color:#8fd3ae; }
-  footer #sendto button[data-to="workbuddy"].on { background:#1a2230; color:#a9c2e8; }
-  footer #sendto button[data-to="both"].on { background:#26221a; color:#d9b26a; }
-  footer .quick[hidden], footer #sendto[hidden] { display:none; }
+  footer .quick[hidden] { display:none; }
+
+  /* ---------- 分支态：主控制台整体让位，只留全宽控制板 ---------- */
+  footer.branching { flex-direction:column; align-items:stretch; gap:8px; }
+  footer.branching #quick, footer.branching #fork-quick, footer.branching #inter,
+  footer.branching #send, footer.branching #auto, footer.branching #next,
+  footer.branching #stop { display:none !important; }
+  #branch-panel { display:none; flex-direction:column; gap:8px; }
+  footer.branching #branch-panel { display:flex; }
+  .bp-status { display:flex; align-items:center; gap:8px; font-size:12px; color:#c8c9cc; }
+  .bp-status .mono { color:#5f6267; font-size:11px;
+    font-family:Consolas,"Cascadia Mono",monospace; }
+  .bp-status .sp { flex:1; }
+  .bp-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .bp-actions button { padding:10px 18px; font-size:13px; }
+  .bp-actions button.primary { min-width:120px; }
+  .bp-actions .sp { flex:1; }
+  .bp-hint { color:#6f7276; font-size:11px; }
+
+  /* 双发展开条：展开即聚焦；展开期间两列输入禁用；发完收起清空 */
+  #bcast-bar { display:none; gap:8px; align-items:flex-end; }
+  #bcast-bar.open { display:flex; }
+  #bcast-input { flex:1; min-height:38px; max-height:110px; resize:none;
+    background:#17181a; border:1px solid #2a2c30; color:var(--fg);
+    padding:8px 11px; border-radius:10px; outline:none;
+    font:12.5px/1.6 "Microsoft YaHei UI","Segoe UI",sans-serif; }
+  #bcast-input:focus { border-color:#3f444a; }
+  #bcast-bar button { height:38px; }
+  #bcast-btn.on { background:#26221a; border-color:#4a3b2a; color:#d9b26a; }
+
+  /* 每列自带输入：只进该列 */
+  .lane-compose { display:flex; gap:6px; align-items:flex-end; margin-top:2px; }
+  .lane-compose textarea { flex:1; min-height:34px; max-height:96px; resize:none;
+    background:#101113; border:1px solid #2a2d31; color:#dfe2e6; border-radius:8px;
+    padding:7px 9px; outline:none; font:12px/1.55 "Microsoft YaHei UI","Segoe UI",sans-serif; }
+  .lane-compose textarea:focus { border-color:#3f444a; }
+  .lane-compose textarea:disabled { opacity:.45; }
+  .lane-compose button { height:34px; padding:0 12px; border-radius:8px; font-size:12px; }
+  .bcast-tag { display:block; font-size:10.5px; color:#d9b26a; margin:3px 2px 0; }
+
+  /* 只读回放 */
+  #readonly-note { display:none; width:100%; font-size:11.5px; color:#d9b26a;
+    border:1px solid #4a3b2a; background:#1c1812; border-radius:8px; padding:6px 10px; }
+  footer.readonly #readonly-note { display:block; }
+  footer.readonly #inter { opacity:.5; }
+
+  /* 侧栏重命名 */
+  .item .dots { flex:0 0 auto; width:16px; height:16px; padding:0; border:0;
+    background:transparent; color:#6f7276; font-size:13px; line-height:14px;
+    visibility:hidden; }
+  .item:hover .dots, .item.cur .dots { visibility:visible; }
+  .item .dots:hover { color:#e6e8ea; }
+  .item input.rename { flex:1; min-width:0; background:#101113; color:#e9e9ea;
+    border:1px solid #3f444a; border-radius:4px; padding:2px 4px;
+    font:12px/1.4 "Microsoft YaHei UI","Segoe UI",sans-serif; outline:none; }
 
   /* 分叉弹窗 */
   .fork-panel { width:620px; }
@@ -451,10 +497,26 @@
       <button id="merge-btn" hidden title="两侧都完成后合并并做一次互评">合并</button>
       <button id="fork-cancel" hidden title="两侧都还没有产出时可取消分支">取消分支</button>
     </div>
-    <div id="sendto" hidden title="双列时分开发送；点某一列会自动切到那一列">
-      <button data-to="doubao">豆包</button>
-      <button data-to="workbuddy">WB</button>
-      <button data-to="both">双发</button>
+    <div id="branch-panel">
+      <div class="bp-status">
+        <span class="dot ok"></span>
+        <span id="bp-text">分支中</span>
+        <span class="sp"></span>
+        <span class="mono" id="bp-run"></span>
+      </div>
+      <div class="bp-actions">
+        <button id="fork-cancel" title="两侧都还没有产出时可取消分支">取消分支</button>
+        <button id="merge-btn" class="primary" title="两侧都完成后合并并生成总结">合并</button>
+        <span class="sp"></span>
+        <span class="bp-hint" id="bp-hint"></span>
+        <button id="bcast-btn" title="同时对两边说；发送后自动收起">双发</button>
+      </div>
+      <div id="bcast-bar">
+        <textarea id="bcast-input" rows="1"
+          placeholder="同时对两边说；Enter 发送，Shift+Enter 换行"></textarea>
+        <button class="primary" id="bcast-send">发</button>
+        <button id="bcast-close">收起</button>
+      </div>
     </div>
     <textarea id="inter" rows="1" placeholder="给两位模型发消息；Enter 发送"></textarea>
     <button class="primary" id="send" title="发送（Enter）" aria-label="发送">↑</button>
@@ -1616,6 +1678,9 @@ function renderTurns(turns, opts) {
     if (t.id === animateId) streamInto(b, text);
     else if (t.status === 'ok') renderMarkdown(b, text);
     else b.textContent = text;
+    if (t.broadcast_id && (t.agent === 'host' || t.agent === 'leader')) {
+      row.appendChild(el('div', 'bcast-tag', '（同时对两边说）'));
+    }
   }
   firstPaint = false;
   if (atBottom) chat.scrollTop = chat.scrollHeight;
@@ -1889,7 +1954,14 @@ const FORK = {
   focus: 'doubao', sendTo: 'doubao', loadedKey: {}, produced: false,
   lastState: null, viewState: '',
   startAt: {doubao: 0, workbuddy: 0}, startChild: {doubao: '', workbuddy: ''},
+  compose: {doubao: null, workbuddy: null}, bcastOpen: false,
+  drafts: {doubao: '', workbuddy: ''},
 };
+
+function newBroadcastId() {
+  try { return crypto.randomUUID(); }
+  catch (e) { return 'b' + Date.now() + '-' + Math.random().toString(16).slice(2); }
+}
 let forkMask = null;
 let mergeMask = null;
 
@@ -1903,8 +1975,7 @@ function forkInfo(s) {
   for (const lane of ['doubao', 'workbuddy']) {
     byLane[lane] = children.find(r => (r.lanes || []).some(l => l.lane === lane)) || null;
   }
-  return {active, children, byLane,
-          mode: active.state === 'frozen' || active.state === 'disputed'};
+  return {active, children, byLane, mode: active.state === 'frozen'};
 }
 
 /* 双列里不走逐字动画：直接落最终文本；在跑的一侧只显示“正在生成…” */
@@ -1925,6 +1996,9 @@ function paintLaneTurn(box, t) {
     : `（${t.status}：${t.reason || '失败'}）`;
   const b = bubble('');
   row.appendChild(b);
+  if (t.broadcast_id && (t.agent === 'host' || t.agent === 'leader')) {
+    row.appendChild(el('div', 'bcast-tag', '（同时对两边说）'));
+  }
   box.appendChild(row);
   if (t.status === 'ok') renderMarkdown(b, text);
   else b.textContent = text;
@@ -1952,27 +2026,57 @@ async function loadLane(lane, child) {
   if (FORK.active && FORK.lastState) renderForkView(FORK.lastState, false);
 }
 
-function paintSendTo() {
-  document.querySelectorAll('#sendto button').forEach(b => {
-    b.classList.toggle('on', b.dataset.to === FORK.sendTo);
-  });
-}
-
-function setSendTo(to) {
-  FORK.sendTo = to;
-  if (to !== 'both') FORK.focus = to;
-  paintSendTo();
-  document.querySelectorAll('.lane-col').forEach(c => {
-    c.classList.toggle('focus', c.dataset.lane === FORK.focus);
-  });
-}
-
 function setForkFocus(lane) {
   FORK.focus = lane;
-  setSendTo(lane);
-  const inter = document.getElementById('inter');
-  inter.placeholder = `发往${lane === 'doubao' ? '豆包' : 'WB'}；Enter 发送`;
-  inter.focus();
+  document.querySelectorAll('.lane-col').forEach(c => {
+    c.classList.toggle('focus', c.dataset.lane === lane);
+  });
+  const c = FORK.compose[lane];
+  if (c && c.ta && !c.ta.disabled && !FORK.bcastOpen) c.ta.focus();
+}
+
+/* 双展开发期间：两列输入禁用；收起后恢复 */
+function syncBcastDisabled() {
+  const off = FORK.bcastOpen;
+  document.getElementById('bcast-bar').classList.toggle('open', off);
+  document.getElementById('bcast-btn').classList.toggle('on', off);
+  for (const lane of ['doubao', 'workbuddy']) {
+    const c = FORK.compose[lane];
+    if (!c) continue;
+    c.ta.disabled = off || !FORK.byLane[lane];
+    if (c.btn) c.btn.disabled = off || !FORK.byLane[lane];
+  }
+}
+
+function openBcast() {
+  if (!FORK.byLane.doubao || !FORK.byLane.workbuddy) {
+    addSys('两条 lane 都存活后才能双发', true);
+    return;
+  }
+  FORK.bcastOpen = true;
+  syncBcastDisabled();
+  const ta = document.getElementById('bcast-input');
+  ta.value = '';
+  ta.style.height = 'auto';
+  ta.focus();
+}
+
+function closeBcast(clear) {
+  FORK.bcastOpen = false;
+  syncBcastDisabled();
+  const ta = document.getElementById('bcast-input');
+  if (clear !== false) ta.value = '';
+  ta.style.height = 'auto';
+}
+
+function sendBcast() {
+  const ta = document.getElementById('bcast-input');
+  const text = ta.value.trim();
+  if (!text) return;
+  const id = newBroadcastId();
+  sendFork(text, ['doubao', 'workbuddy'], id);
+  closeBcast(true);
+  addSys('已同时发给两边');
 }
 
 function makeLane(info, lane) {
@@ -2013,6 +2117,42 @@ function makeLane(info, lane) {
     body.appendChild(el('div', 'lane-empty', child ? '还没有产出' : '这一侧尚未建立 run'));
   }
   col.appendChild(body);
+
+  // 每列自带输入：只进该列；Enter 发送，Shift+Enter 换行
+  const comp = el('div', 'lane-compose');
+  const ta = document.createElement('textarea');
+  ta.rows = 1;
+  ta.placeholder = `发往${lane === 'doubao' ? '豆包' : 'WB'}；Enter 发送`;
+  ta.value = FORK.drafts[lane] || '';
+  const sendBtn = el('button', '', '发');
+  const grow = () => {
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 96) + 'px';
+  };
+  const doSend = () => {
+    const v = ta.value.trim();
+    if (!v || FORK.bcastOpen || !FORK.byLane[lane]) return;
+    sendFork(v, [lane]);
+    ta.value = '';
+    FORK.drafts[lane] = '';
+    grow();
+  };
+  ta.disabled = !child || FORK.bcastOpen;
+  sendBtn.disabled = ta.disabled;
+  ta.addEventListener('input', () => { FORK.drafts[lane] = ta.value; grow(); });
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      doSend();
+    }
+  });
+  sendBtn.onclick = (e) => { e.stopPropagation(); doSend(); };
+  comp.appendChild(ta);
+  comp.appendChild(sendBtn);
+  col.appendChild(comp);
+  FORK.compose[lane] = {ta, btn: sendBtn};
+  grow();
+
   col.onclick = () => setForkFocus(lane);
   return col;
 }
@@ -2093,11 +2233,8 @@ function updateForkUI(s) {
   forkBtn.disabled = !(idle && active.state === 'running');
 
   const mode = !!info && info.mode;
-  const mergeBtn = document.getElementById('merge-btn');
-  const cancelBtn = document.getElementById('fork-cancel');
-  mergeBtn.hidden = !mode;
-  cancelBtn.hidden = !mode;
-  document.getElementById('sendto').hidden = !mode;
+  const footer = document.querySelector('footer');
+  footer.classList.toggle('branching', mode);
   document.getElementById('quick').hidden = mode;
   // 主线自身的 lane 与分叉子 run 的 lane 任一侧在跑，都不允许合并/取消
   const childBusy = (info ? info.children : []).some(
@@ -2132,8 +2269,14 @@ function updateForkUI(s) {
     FORK.focus = 'doubao';
     FORK.loadedKey = {};
     FORK.produced = false;
-    lastCount = -1;
-    lastSig = null;
+    FORK.childTurns = {doubao: [], workbuddy: []};
+    FORK.startAt = {doubao: 0, workbuddy: 0};
+    FORK.startChild = {doubao: '', workbuddy: ''};
+    FORK.bcastOpen = false;
+    renderForkView(s, true);
+    syncBcastDisabled();
+  } else if (FORK.viewState !== info.active.state) {
+    renderForkView(s, false);
   }
   FORK.viewState = info.active.state;
   return true;
@@ -2270,27 +2413,41 @@ function forkAction(path) {
   }).catch(e => addSys('操作失败：' + e, true));
 }
 
-function sendFork(text) {
-  const targets = FORK.sendTo === 'both' ? ['doubao', 'workbuddy'] : [FORK.sendTo];
+function sendFork(text, targets, broadcastId) {
+  const lanes = targets || [FORK.focus];
   let sent = 0;
-  for (const lane of targets) {
+  for (const lane of lanes) {
     const child = FORK.byLane[lane];
     if (!child) continue;
     sent++;
-    api('/api/next', {interject: text, run_id: child.run_id, bind: SEL}).then(r => {
+    // 发完立即失效该列缓存：极快的回合可能整个落在两次轮询之间，
+    // busy 从未被观察到，loadLane 的 busy key 不变就不会重载，老板的提问会“消失”。
+    FORK.loadedKey[lane] = '';
+    const body = {interject: text, run_id: child.run_id, bind: SEL};
+    if (broadcastId) body.broadcast_id = broadcastId;
+    api('/api/next', body).then(r => {
       if (r && (r.ok === false || r.error)) {
         addSys(`发往${lane === 'doubao' ? '豆包' : 'WB'}失败：` + (r.error || ''), true);
       }
     });
   }
   if (!sent) addSys('分叉还没建立 lane run，稍等再发', true);
+  return sent;
 }
 
 document.getElementById('fork-btn').onclick = openForkDialog;
 document.getElementById('merge-btn').onclick = openMergeDialog;
 document.getElementById('fork-cancel').onclick = () => forkAction('/api/fork/cancel');
-document.querySelectorAll('#sendto button').forEach(b => {
-  b.onclick = () => setSendTo(b.dataset.to);
+document.getElementById('bcast-btn').onclick = () => {
+  if (FORK.bcastOpen) closeBcast(true);
+  else openBcast();
+};
+document.getElementById('bcast-send').onclick = sendBcast;
+document.getElementById('bcast-close').onclick = () => closeBcast(true);
+document.getElementById('bcast-input').addEventListener('input', e => {
+  const ta = e.target;
+  ta.style.height = 'auto';
+  ta.style.height = Math.min(ta.scrollHeight, 110) + 'px';
 });
 
 /* ---------- 主循环 ---------- */
@@ -2321,22 +2478,8 @@ async function poll() {
     paintModels(s);
     updateForkUI(s);
     const queued = (s.pending || 0) > 0;
-    // 分叉中消息只发往选中的子 lane；目标 lane 在生成/排队时置灰，避免白点 409。
-    // 主线本身已 frozen，发主线会被后端 409 拒绝。
-    let forkLaneBusy = false;
-    if (forkMode) {
-      const targets = FORK.sendTo === 'both' ? ['doubao', 'workbuddy'] : [FORK.sendTo];
-      forkLaneBusy = targets.every(lane => {
-        const child = FORK.byLane[lane];
-        if (!child) return true;
-        const ln = (child.lanes || []).find(x => x.lane === lane) || {};
-        return !!(ln.busy || (ln.pending || 0) > 0);
-      });
-    }
-    document.getElementById('next').disabled = queued || forkLaneBusy;
-    document.getElementById('send').disabled = queued || forkLaneBusy;
-    document.getElementById('send').title = forkLaneBusy
-      ? '这一侧正在生成，稍等' : '';
+    document.getElementById('next').disabled = READ_ONLY || queued;
+    document.getElementById('send').disabled = READ_ONLY || queued;
     const stopBtn = document.getElementById('stop');
     stopBtn.disabled = (!s.busy && !queued) || !!s.stopping;
     stopBtn.textContent = s.stopping ? '停止中…' : '停止';
