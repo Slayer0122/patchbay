@@ -1560,8 +1560,14 @@ class Worker(threading.Thread):
             "original_status": "timeout",
             "original_reason": reason,
         })
-        store.patch_turn(tid, output=out, status="ok", extra=extra)
-        store.rebuild_transcript()
+        with LOCK:
+            LANE_PATCH[name] = LANE_PATCH.get(name, 0) + 1
+        try:
+            store.patch_turn(tid, output=out, status="ok", extra=extra)
+            store.rebuild_transcript()
+        finally:
+            with LOCK:
+                LANE_PATCH[name] = max(0, LANE_PATCH.get(name, 0) - 1)
         with open(os.path.join(store.dir, "raw", f"{tid}.txt"), "w", encoding="utf-8") as f:
             f.write(out)
         with LOCK:
@@ -2253,6 +2259,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "参数不对"}, 400)
                 return
             if FORK:
+                # W4.5：lane 占用期间（任一 run 在跑 / 补抓在途 / 已排队）拒绝切会话
+                if _harness_busy(target):
+                    self._json({"ok": False, "error": "harness_busy"}, 409)
+                    return
                 # 走 lane 线程同步执行，确保“返回成功”时已经切好
                 ev, box = threading.Event(), {}
                 CMD.put(("open", {"target": target, "id": sid, "ev": ev, "box": box}))
