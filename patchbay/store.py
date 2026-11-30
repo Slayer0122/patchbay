@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -16,6 +17,8 @@ LANES = ("doubao", "workbuddy")
 _WRITE_LOCK = threading.Lock()
 _PATCH_LOCK = threading.Lock()
 _PATCH_PENDING = {}
+_WRITERS = {}
+_WRITERS_LOCK = threading.Lock()
 
 
 class SnapshotFrozen(Exception):
@@ -252,19 +255,10 @@ class RunStore:
 
     def save(self, turn) -> str:
         if self.fork:
-            lane = self._lane(turn)
-            data = self.write_turn({
-                "kind": "turn", "lane": lane, "agent": turn.agent,
-                "prompt": turn.prompt, "output": turn.output,
-                "status": turn.status, "ms": turn.duration_ms,
-                "broadcast_id": (turn.extra or {}).get("broadcast_id"),
-                "ts": turn.ended_at or _now_iso(),
-                "raw_ref": turn.raw_ref, "extra": turn.extra,
-            })
-            tid = f"{data['seq']:04d}-{lane}"
-            turn.id = tid
-            self._append_transcript(tid, lane, turn)
-            return os.path.join(self.dir, "turns", f"{tid}.json")
+            w = _writer_for(self.dir)
+            if threading.current_thread() is w.thread:
+                return w.store._save_turn(turn)
+            return w.submit(w.store._save_turn, turn)
         with self._lock:
             self.n += 1
             tid = f"{self.n:04d}"
@@ -286,6 +280,22 @@ class RunStore:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
         self._append_transcript(tid, None, turn)
         return path
+
+    def _save_turn(self, turn) -> str:
+        """写线程内执行：普通回合落盘 + 追加 lane 流水。"""
+        lane = self._lane(turn)
+        data = self._write_turn_local({
+            "kind": "turn", "lane": lane, "agent": turn.agent,
+            "prompt": turn.prompt, "output": turn.output,
+            "status": turn.status, "ms": turn.duration_ms,
+            "broadcast_id": (turn.extra or {}).get("broadcast_id"),
+            "ts": turn.ended_at or _now_iso(),
+            "raw_ref": turn.raw_ref, "extra": turn.extra,
+        })
+        tid = f"{data['seq']:04d}-{lane}"
+        turn.id = tid
+        self._append_transcript(tid, lane, turn)
+        return os.path.join(self.dir, "turns", f"{tid}.json")
 
     def bind(self, info: dict):
         """记下这段 run 绑的是两边哪个会话（重启后靠它把历史和 harness 对上）。"""
@@ -357,6 +367,15 @@ class RunStore:
         return False
 
     def patch_turn(self, tid: str, *, output: str, status: str, extra: dict):
+        """补抓：与 turn/结构记录走同一写线程，避免排到 merge 之后落盘。"""
+        if self.fork:
+            w = _writer_for(self.dir)
+            if threading.current_thread() is w.thread:
+                return w.store._patch_turn_local(tid, output, status, extra)
+            return w.submit(w.store._patch_turn_local, tid, output, status, extra)
+        return self._patch_turn_local(tid, output, status, extra)
+
+    def _patch_turn_local(self, tid: str, output: str, status: str, extra: dict):
         """就地改一条已经落盘的回合（补抓文本用），不改回合编号。"""
         self._patch_add(1)
         try:
@@ -399,10 +418,24 @@ class RunStore:
             items.append(t)
         return items
 
-    def write_turn(self, record: dict, *, next_state: str | None = None) -> dict:
+    def _next_seq(self) -> int:
+        """只允许写线程调用：内存计数器递增，不在锁里做 IO。"""
+        self.n += 1
+        return self.n
+
+    def write_turn(self, record: dict, *, next_state: str | None = None,
+                   seq: int | None = None) -> dict:
         """结构记录（fork/merge/conclude）的唯一写入口，状态约束见 SPEC 5.3。"""
         if not self.fork:
             raise SnapshotFrozen("PB_FORK 未开启，不写结构记录")
+        w = _writer_for(self.dir)
+        if threading.current_thread() is w.thread:
+            return w.store._write_turn_local(record, next_state, seq)
+        return w.submit(w.store._write_turn_local, record, next_state, seq)
+
+    def _write_turn_local(self, record: dict, next_state: str | None = None,
+                          seq: int | None = None) -> dict:
+        """写线程内执行；seq 为空时由同一计数器 reserve。"""
         meta = RunMeta.load(self.dir, self.run_id)
         kind = record.get("kind") or "turn"
         if meta.state == "merged":
@@ -413,32 +446,31 @@ class RunStore:
             kind == "conclude" or (kind == "merge" and record.get("chosen"))
         ):
             raise SnapshotFrozen(f"disputed run 只允许带 chosen 的 merge 或 conclude，收到 {kind}")
-        with self._lock:
-            self.n += 1
-            seq = self.n
-            lane = record.get("lane") or "host"
-            out = record.get("output") or ""
-            payload = {
-                "seq": seq,
-                "lane": lane,
-                "kind": kind,
-                "agent": record.get("agent") or "host",
-                "prompt": record.get("prompt") or "",
-                "output": out,
-                "status": record.get("status") or "ok",
-                "ms": int(record.get("ms") or 0),
-                "broadcast_id": record.get("broadcast_id"),
-                "fork_ref": record.get("fork_ref"),
-                "ts": record.get("ts") or _now_iso(),
-                "sha256": _sha256(out),
-                "raw_ref": record.get("raw_ref") or "",
-                "extra": record.get("extra") or {},
-            }
-            if kind == "merge" and record.get("chosen"):
-                payload["chosen"] = record["chosen"]
-            path = os.path.join(self.dir, "turns", f"{seq:04d}-{lane}.json")
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+        if seq is None:
+            seq = self._next_seq()
+        lane = record.get("lane") or "host"
+        out = record.get("output") or ""
+        payload = {
+            "seq": seq,
+            "lane": lane,
+            "kind": kind,
+            "agent": record.get("agent") or "host",
+            "prompt": record.get("prompt") or "",
+            "output": out,
+            "status": record.get("status") or "ok",
+            "ms": int(record.get("ms") or 0),
+            "broadcast_id": record.get("broadcast_id"),
+            "fork_ref": record.get("fork_ref"),
+            "ts": record.get("ts") or _now_iso(),
+            "sha256": _sha256(out),
+            "raw_ref": record.get("raw_ref") or "",
+            "extra": record.get("extra") or {},
+        }
+        if kind == "merge" and record.get("chosen"):
+            payload["chosen"] = record["chosen"]
+        path = os.path.join(self.dir, "turns", f"{seq:04d}-{lane}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
         if next_state:
             meta.state = next_state
             meta.updated_at = _now_iso()
@@ -447,6 +479,14 @@ class RunStore:
         return payload
 
     def set_state(self, state: str):
+        if self.fork:
+            w = _writer_for(self.dir)
+            if threading.current_thread() is w.thread:
+                return w.store._set_state_local(state)
+            return w.submit(w.store._set_state_local, state)
+        return self._set_state_local(state)
+
+    def _set_state_local(self, state: str):
         meta = RunMeta.load(self.dir, self.run_id)
         meta.state = state
         meta.updated_at = _now_iso()
@@ -459,6 +499,12 @@ class RunStore:
     def write_merge(self, seq: int, data: dict) -> str:
         if not self.fork:
             raise SnapshotFrozen("PB_FORK 未开启，不写 merge 记录")
+        w = _writer_for(self.dir)
+        if threading.current_thread() is w.thread:
+            return w.store._write_merge_local(seq, data)
+        return w.submit(w.store._write_merge_local, seq, data)
+
+    def _write_merge_local(self, seq: int, data: dict) -> str:
         path = self.merge_path(seq)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -506,6 +552,13 @@ class RunStore:
         """冻结一侧产出（seq=fork 点）。补抓在途时拒绝，快照冻结后禁止再补抓。"""
         if not self.fork:
             raise SnapshotFrozen("PB_FORK 未开启，不写快照")
+        w = _writer_for(self.dir)
+        if threading.current_thread() is w.thread:
+            return w.store._write_snapshot_local(fork_seq, lane, turns, run_id)
+        return w.submit(w.store._write_snapshot_local, fork_seq, lane, turns, run_id)
+
+    def _write_snapshot_local(self, fork_seq: int, lane: str, turns=None,
+                              run_id: str | None = None) -> str:
         if self.patch_pending:
             raise SnapshotFrozen(
                 f"补抓未完成（patch_pending={self.patch_pending}），拒绝冻结快照"
@@ -541,6 +594,14 @@ class RunStore:
 
     def rebuild_transcript(self):
         """按 turns 目录重写人读流水；PB_FORK=1 时按 lane 分文件。"""
+        if self.fork:
+            w = _writer_for(self.dir)
+            if threading.current_thread() is w.thread:
+                return w.store._rebuild_transcript_local()
+            return w.submit(w.store._rebuild_transcript_local)
+        return self._rebuild_transcript_local()
+
+    def _rebuild_transcript_local(self):
         d = os.path.join(self.dir, "turns")
         parts = []
         buckets = {}
@@ -723,3 +784,49 @@ class RunStore:
             item["output"] = output
             out.append(item)
         return {"turns": out, "merged": True}
+
+
+class _RunWriter:
+    """单个 run 目录的常驻写线程。
+
+    seq 计数器只在写线程内递增；调用方提交闭包后同步等 ack，不在锁里做 IO。
+    同 run 的 turn / 补抓 / 结构记录严格 FIFO，不会出现补抓排在 merge 之后。
+    """
+
+    def __init__(self, root: str, run_id: str):
+        # 启动扫一次目录定初值，此后只有本线程会再动 n
+        self.store = RunStore(root, run_id=run_id)
+        self._q = queue.Queue()
+        self.thread = threading.Thread(
+            target=self._loop, daemon=True, name=f"pb-writer-{run_id}")
+        self.thread.start()
+
+    def _loop(self):
+        while True:
+            fn, args, kwargs, ack = self._q.get()
+            try:
+                ack["result"] = fn(*args, **kwargs)
+            except BaseException as exc:      # noqa: BLE001 - 原样传回调用方
+                ack["error"] = exc
+            finally:
+                ack["event"].set()
+
+    def submit(self, fn, *args, **kwargs):
+        ack = {"event": threading.Event()}
+        self._q.put((fn, args, kwargs, ack))
+        ack["event"].wait()
+        if "error" in ack:
+            raise ack["error"]
+        return ack.get("result")
+
+
+def _writer_for(run_dir: str) -> _RunWriter:
+    """按 run 目录取唯一写线程（进程内所有权，见 SPEC W5 写入模型）。"""
+    key = os.path.abspath(run_dir)
+    with _WRITERS_LOCK:
+        w = _WRITERS.get(key)
+        if w is None:
+            root = os.path.dirname(os.path.dirname(key))
+            w = _RunWriter(root, os.path.basename(key))
+            _WRITERS[key] = w
+        return w

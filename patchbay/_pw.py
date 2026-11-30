@@ -1,15 +1,19 @@
-"""全进程共享的 Playwright 实例。
+"""每线程各自的 Playwright 实例。
 
-Playwright 的 sync API 在同一个线程里只能启动一次，两个适配器各自
-sync_playwright().start() 会互斥报错，因此统一从这里取。
+Playwright 的 sync API 有线程亲和：一个实例只能在创建它的线程里用，
+跨线程复用 page 会报 `cannot switch to a different thread`。
+因此按线程持有，lane 常驻线程各自起一份，互不共享。
 """
 
-_pw = None
+import threading
+
+_local = threading.local()
 
 
 def playwright():
-    global _pw
-    if _pw is None:
+    pw = getattr(_local, "pw", None)
+    if pw is None:
         from playwright.sync_api import sync_playwright
-        _pw = sync_playwright().start()
-    return _pw
+        pw = sync_playwright().start()
+        _local.pw = pw
+    return pw

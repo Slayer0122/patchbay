@@ -68,6 +68,21 @@ RUNS = {}            # run_id -> 该 run 的工作副本（活跃 run 由 STATE 
 RUN_EVENTS = {}      # run_id -> {"cancel": Event, "stop": Event}
 PENDING = {}         # run_id -> 排队中的 next 指令数
 PENDING_LANES = {}   # (run_id, lane) -> 排队中的定向指令数
+LANE_NAMES = ("doubao", "workbuddy")
+
+# fork 拓扑：control + 两条 lane 各一条常驻线程。队列与 PENDING 共用 LOCK，
+# 入队/出队与计数增减在同一临界区，杜绝“先返回 ok 再丢弃”。
+QUEUES = {"control": [], "doubao": [], "workbuddy": []}
+QCOND = threading.Condition(LOCK)
+LANE_OCCUPY = {name: 0 for name in LANE_NAMES}   # 正在驱动该 harness 的线程数
+LANE_PATCH = {name: 0 for name in LANE_NAMES}    # 该 harness 上补抓在途数
+RUN_ACTIVE = {}                                   # run_id -> 在跑/已入队的 ask 数
+RUN_IDLE = threading.Condition(LOCK)
+CORE = None                                       # fork 拓扑下共享的业务对象（不占线程）
+LANE_KINDS = {
+    "bind", "open", "sessions", "models", "model", "doubao_mode",
+    "recover", "ask", "fork_lane", "review", "retro_lane",
+}
 RUN_FIELDS = (
     "status", "turns", "speaker", "last_output", "busy", "busy_agent",
     "busy_since", "progress", "stopping", "pending", "auto", "auto_rounds",
@@ -139,78 +154,151 @@ def _sync_active():
         for key in RUN_FIELDS:
             rec[key] = STATE[key]
         agent = rec.get("busy_agent")
-        rec["pending"] = int(PENDING.get(rid, 0))
+        rec["pending"] = _pending_for(rid)
         for name, lane in rec["lanes"].items():
             lane["busy"] = bool(rec["busy"] and agent == name)
             lane["pending"] = int(PENDING_LANES.get((rid, name), 0))
 
 
-def _pending_lane(interject) -> str:
+def _pending_key(payload: dict) -> str:
+    payload = payload or {}
+    return str(payload.get("pending_key") or payload.get("run_id") or "")
+
+
+def _mention_lane(interject) -> str:
     try:
         target, _ = relay.parse_mention(interject or "")
     except Exception:
         target = None
-    return target if target in ("doubao", "workbuddy") else ""
+    return target if target in LANE_NAMES else ""
 
 
-def _pending_inc(payload: dict):
-    if not FORK:
-        return
-    rid = (payload or {}).get("run_id") or ""
+def _pending_for(rid: str) -> int:
+    """主线的 pending = 普通 next + 各 lane 的定向 next。调用方需持有 LOCK。"""
     if not rid:
-        return
-    lane = _pending_lane((payload or {}).get("interject"))
-    with LOCK:
-        PENDING[rid] = PENDING.get(rid, 0) + 1
-        if lane:
-            PENDING_LANES[(rid, lane)] = PENDING_LANES.get((rid, lane), 0) + 1
+        return 0
+    return sum(v for k, v in PENDING.items()
+               if k == rid or k.startswith(rid + "|"))
 
 
-def _pending_dec(payload: dict):
-    if not FORK:
+def _payload_lane(payload: dict) -> str:
+    payload = payload or {}
+    lane = str(payload.get("pending_lane") or "")
+    if lane in LANE_NAMES:
+        return lane
+    return _mention_lane(payload.get("interject"))
+
+
+def _pending_inc_locked(payload: dict):
+    """调用方必须已持有 LOCK：与入队同一临界区。"""
+    key = _pending_key(payload)
+    if not key:
         return
-    rid = (payload or {}).get("run_id") or ""
-    if not rid:
+    PENDING[key] = PENDING.get(key, 0) + 1
+    lane = _payload_lane(payload)
+    if lane:
+        PENDING_LANES[(key, lane)] = PENDING_LANES.get((key, lane), 0) + 1
+
+
+def _pending_dec_locked(payload: dict):
+    """调用方必须已持有 LOCK：与出队同一临界区。"""
+    key = _pending_key(payload)
+    if not key:
         return
-    lane = _pending_lane((payload or {}).get("interject"))
-    with LOCK:
-        PENDING[rid] = max(0, PENDING.get(rid, 1) - 1)
-        if lane:
-            key = (rid, lane)
-            PENDING_LANES[key] = max(0, PENDING_LANES.get(key, 0) - 1)
+    PENDING[key] = max(0, PENDING.get(key, 1) - 1)
+    lane = _payload_lane(payload)
+    if lane:
+        k = (key, lane)
+        PENDING_LANES[k] = max(0, PENDING_LANES.get(k, 0) - 1)
 
 
 def _queue_next(payload: dict):
-    _pending_inc(payload)
-    CMD.put(("next", payload))
+    """自动接力等内部 next：入队与 PENDING 同一临界区。"""
+    if not FORK:
+        CMD.put(("next", payload))
+        return
+    payload.setdefault("pending_key", payload.get("run_id") or "")
+    with LOCK:
+        _pending_inc_locked(payload)
+        QUEUES["control"].append(("next", payload))
+        QCOND.notify_all()
 
 
-def _drop_routed(items):
-    for kind, payload in items:
-        if kind == "next":
-            _pending_dec(payload)
+def _q_push(name: str, item):
+    with LOCK:
+        QUEUES[name].append(item)
+        QCOND.notify_all()
+
+
+def _q_take(name: str):
+    """从队列取一条；PENDING 由执行方在该指令结束时释放。"""
+    with QCOND:
+        while not QUEUES[name]:
+            QCOND.wait()
+        return QUEUES[name].pop(0)
+
+
+def _q_size(name: str | None = None) -> int:
+    with LOCK:
+        if name is not None:
+            return len(QUEUES.get(name) or [])
+        return sum(len(q) for q in QUEUES.values())
+
+
+def _lane_queue_has_ask_locked(lane: str) -> bool:
+    busy_kinds = ("ask", "fork_lane", "review", "recover", "retro_lane")
+    return any(k in busy_kinds for k, _ in (QUEUES.get(lane) or []))
+
+
+def _harness_busy(lane: str) -> bool:
+    """W4.5：该 harness 上任一 run 在跑、有补抓或已有排队任务都不许切会话。"""
+    if not FORK:
+        return False
+    with LOCK:
+        if LANE_OCCUPY.get(lane, 0) > 0 or LANE_PATCH.get(lane, 0) > 0:
+            return True
+        if _lane_queue_has_ask_locked(lane):
+            return True
+        for rec in RUNS.values():
+            lane_rec = (rec.get("lanes") or {}).get(lane)
+            if lane_rec and lane_rec.get("busy"):
+                return True
+        return False
+
+
+def _drain_locked(run_id: str | None = None):
+    for name in QUEUES:
+        keep = []
+        for kind, payload in QUEUES[name]:
+            if kind == "next":
+                key = _pending_key(payload)
+                if run_id is None or key == run_id or key.startswith(run_id + "|"):
+                    _pending_dec_locked(payload)
+                    continue
+            pr = payload.get("run_id") if isinstance(payload, dict) else ""
+            drop = (run_id is None) or (pr == run_id)
+            if drop:
+                if (kind in ("ask", "fork_lane") and isinstance(payload, dict)
+                        and payload.get("active")):
+                    _release_run_active_locked(pr)
+                if isinstance(payload, dict) and payload.get("pending_key"):
+                    _pending_dec_locked(payload)
+                continue
+            keep.append((kind, payload))
+        QUEUES[name][:] = keep
 
 
 def _drain_queue(run_id: str | None = None):
     """缺省清空全部；带 run_id 时只丢这个 run 的指令，不动别的 run。"""
-    # Dispatcher 线程可能已经把指令从 CMD 搬进私有队列，前后各清一次夹住中间态
-    _drop_routed(DISPATCH.clear(run_id))
-    keep = []
-    while True:
+    if FORK:
+        with LOCK:
+            _drain_locked(run_id)
+        return
+    while not CMD.empty():
         try:
-            kind, payload = CMD.get_nowait()
+            CMD.get_nowait()
         except queue.Empty:
             break
-        pr = payload.get("run_id") if isinstance(payload, dict) else ""
-        drop = run_id is None or pr == run_id
-        if drop:
-            if kind == "next":
-                _pending_dec(payload)
-            continue
-        keep.append((kind, payload))
-    for kind, payload in keep:
-        CMD.put((kind, payload))
-    _drop_routed(DISPATCH.clear(run_id))
 
 
 def _reset_pending():
@@ -219,70 +307,200 @@ def _reset_pending():
         PENDING_LANES.clear()
 
 
-class Dispatcher:
-    """CMD 仍是一条入口队列；这里按 payload.run_id 投进各 run 的私有队列。
-
-    V1 只有一台执行 Worker（Playwright sync API 不能同进程多线程驱动），
-    私有队列保证指令归属与顺序不串，执行仍由 Worker 串行取用。
-    """
-
-    def __init__(self):
-        self._cond = threading.Condition()
-        self._queues = {}
-        self._order = []
-        self._cursor = 0
-
-    def push(self, run_id: str, kind, payload):
-        with self._cond:
-            if run_id not in self._queues:
-                self._queues[run_id] = []
-                self._order.append(run_id)
-            self._queues[run_id].append((kind, payload))
-            self._cond.notify()
-
-    def take(self):
-        with self._cond:
-            while True:
-                for i in range(len(self._order)):
-                    rid = self._order[(self._cursor + i) % len(self._order)]
-                    q = self._queues.get(rid) or []
-                    if q:
-                        item = q.pop(0)
-                        self._cursor = (self._order.index(rid) + 1) % len(self._order)
-                        return rid, item[0], item[1]
-                self._cond.wait()
-
-    def clear(self, run_id: str | None = None) -> list:
-        """取走并返回被丢弃的指令；run_id=None 清全部。"""
-        with self._cond:
-            if run_id is None:
-                dropped = []
-                for q in self._queues.values():
-                    dropped.extend(q)
-                self._queues.clear()
-                self._order.clear()
-                self._cursor = 0
-                return dropped
-            dropped = self._queues.pop(run_id, [])
-            if run_id in self._order:
-                self._order.remove(run_id)
-                self._cursor = 0
-            return dropped
-
-    def qsize(self) -> int:
-        with self._cond:
-            return sum(len(q) for q in self._queues.values())
+def _release_run_active_locked(rid: str):
+    """调用方必须已持有 LOCK。"""
+    if not rid:
+        return
+    RUN_ACTIVE[rid] = max(0, RUN_ACTIVE.get(rid, 1) - 1)
+    RUN_IDLE.notify_all()
 
 
-DISPATCH = Dispatcher()
+def _release_run_active(rid: str):
+    """释放主线 ask 计数；control 的下一轮等它归零。"""
+    if not rid:
+        return
+    with RUN_IDLE:
+        _release_run_active_locked(rid)
+
+
+def _lane_for(kind: str, payload) -> str:
+    if kind == "bind":
+        return payload if payload in LANE_NAMES else "doubao"
+    if kind in ("sessions", "models"):
+        return payload[0] if payload and payload[0] in LANE_NAMES else "doubao"
+    if kind == "model":
+        return payload[0] if payload and payload[0] in LANE_NAMES else "doubao"
+    if kind == "doubao_mode":
+        return "doubao"
+    if isinstance(payload, dict):
+        lane = payload.get("lane") or payload.get("target")
+        if lane in LANE_NAMES:
+            return lane
+    return "doubao"
 
 
 def _dispatch_loop():
-    """单入口 CMD → 按 run_id 分拣到私有队列。仅 PB_FORK=1 时启动。"""
+    """单入口 CMD → control / 两条 lane 私有队列。仅 PB_FORK=1 时启动。"""
     while True:
         kind, payload = CMD.get()
-        rid = payload.get("run_id") if isinstance(payload, dict) else ""
-        DISPATCH.push(rid or "", kind, payload)
+        if kind == "next":
+            target = "control"
+        elif kind in LANE_KINDS:
+            target = _lane_for(kind, payload)
+        else:
+            target = "control"
+        _q_push(target, (kind, payload))
+
+
+_TIMING_LOCK = threading.Lock()
+
+
+def _write_lane_timing(lane: str, rid: str, take_ts: float, done_ts: float):
+    """E7b 白盒证据：每条 lane 的 [take_ts, done_ts] 落到该 run 目录。"""
+    if not rid:
+        return
+    try:
+        line = json.dumps({
+            "lane": lane, "run_id": rid,
+            "take_ts": round(take_ts, 3), "done_ts": round(done_ts, 3),
+        }, ensure_ascii=False)
+        path = os.path.join(ROOT, "runs", rid, "lane-timing.jsonl")
+        with _TIMING_LOCK:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _store_of(payload: dict):
+    rid = payload.get("run_id") or ""
+    return RunStore(ROOT, run_id=rid) if rid else None
+
+
+def _run_lane_cmd(lane: str, kind: str, payload):
+    if kind in ("ask", "fork_lane"):
+        payload["_ask_started"] = True
+        turn = CORE._ask_now(
+            lane, payload.get("text") or "",
+            direct=bool(payload.get("direct")),
+            quiet=bool(payload.get("quiet")),
+            store=_store_of(payload),
+            timeout=int(payload.get("timeout") or 0),
+            persist=bool(payload.get("persist", True)),
+            active_counted=bool(payload.get("active")),
+        )
+        if payload.get("box") is not None:
+            payload["box"]["turn"] = turn
+        return
+    if kind == "review":
+        payload["box"]["turn"] = CORE._ask_now(
+            lane, payload.get("prompt") or "", quiet=True, persist=False,
+            store=_store_of(payload), timeout=int(payload.get("timeout") or 180),
+        )
+        return
+    if kind == "open":
+        CORE.on_open(payload)
+    elif kind == "bind":
+        CORE.on_bind(payload)
+    elif kind == "sessions":
+        CORE.on_sessions(payload)
+    elif kind == "models":
+        CORE.on_models(payload)
+    elif kind == "model":
+        CORE.on_model(payload)
+    elif kind == "doubao_mode":
+        CORE.on_doubao_mode(payload)
+    elif kind == "recover":
+        CORE.on_recover(payload)
+    else:
+        CORE.set_status(f"未知 lane 指令：{kind}")
+
+
+def _lane_loop(lane: str):
+    while True:
+        kind, payload = _q_take(lane)
+        take_ts = time.time()
+        busy = kind in ("ask", "fork_lane", "review", "recover", "retro_lane")
+        if busy:
+            with LOCK:
+                LANE_OCCUPY[lane] = LANE_OCCUPY.get(lane, 0) + 1
+        started = False
+        try:
+            _run_lane_cmd(lane, kind, payload)
+            started = True
+        except Exception as e:
+            with LOCK:
+                STATE["status"] = f"错误：{e}"
+            box = payload.get("box") if isinstance(payload, dict) else None
+            ev = payload.get("ev") if isinstance(payload, dict) else None
+            if box is not None:
+                box["error"] = str(e)
+            if ev is not None:
+                ev.set()
+            if (not started and isinstance(payload, dict) and payload.get("active")
+                    and not payload.get("_ask_started")):
+                _release_run_active(payload.get("run_id"))
+        finally:
+            done_ts = time.time()
+            if busy:
+                with LOCK:
+                    LANE_OCCUPY[lane] = max(0, LANE_OCCUPY.get(lane, 0) - 1)
+            if (kind in ("ask", "fork_lane") and isinstance(payload, dict)
+                    and payload.get("timing", True)):
+                _write_lane_timing(lane, payload.get("run_id") or "", take_ts, done_ts)
+            if isinstance(payload, dict) and payload.get("pending_key"):
+                with LOCK:
+                    _pending_dec_locked(payload)
+
+
+def _run_control_cmd(kind: str, payload):
+    if kind == "next":
+        ok = CORE.on_next(payload.get("interject", ""), payload.get("bind") or {},
+                          payload.get("role") or "boss",
+                          run_id=payload.get("run_id") or "",
+                          pending_key=payload.get("pending_key") or "")
+        if not ok and payload.get("pending_key"):
+            with LOCK:
+                _pending_dec_locked(payload)
+    elif kind == "start":
+        CORE.on_start(payload.get("topic", ""), payload.get("bind"),
+                      payload.get("role") or "boss")
+    elif kind == "host":
+        CORE.on_host(payload.get("text", ""), payload.get("agent") or "host")
+    elif kind == "new":
+        CORE.on_new()
+    elif kind == "retro":
+        CORE.on_retro()
+    elif kind == "fork":
+        CORE.on_fork(payload)
+    elif kind == "merge":
+        CORE.on_merge(payload)
+    elif kind == "dispute":
+        CORE.on_dispute(payload)
+    elif kind == "fork_cancel":
+        CORE.on_fork_cancel(payload)
+    elif kind == "conclude":
+        CORE.on_conclude(payload)
+    elif kind == "noop":
+        CORE.set_status("已停止")
+    else:
+        CORE.set_status(f"未知指令：{kind}")
+
+
+def _control_loop():
+    while True:
+        kind, payload = _q_take("control")
+        with LOCK:
+            STATE["worker_cmd"] = kind
+            STATE["worker_since"] = time.time()
+        try:
+            _run_control_cmd(kind, payload)
+        except Exception as e:
+            CORE.set_status(f"错误：{e}")
+        finally:
+            with LOCK:
+                STATE["worker_cmd"] = ""
+                STATE["worker_since"] = None
 
 
 def _public_runs() -> list:
@@ -483,9 +701,11 @@ def auto_beep():
 
 
 class Worker(threading.Thread):
+    """业务逻辑集合。PB_FORK=0 时自己就是执行线程；PB_FORK=1 时无自身线程，
+    由 control / 两条 lane 线程调用其中的方法（适配器随线程各自持有）。"""
+
     def __init__(self):
         super().__init__(daemon=True)
-        self.adapters = {}
         self.store = None
         self._desk_up = False
         self._desk_next_try = 0.0  # 桌面端拉起失败后的下次重试时间
@@ -513,15 +733,13 @@ class Worker(threading.Thread):
                     if STATE["busy"]:
                         STATE["status"] = "doubao 正在生成…"
             self._desk_up = up
-            cur = self.adapters.get(name)
+            cur = relay._CACHE.get(name)
             if cur is not None and not str(getattr(cur, "cdp", "")).endswith(f":{config.DOUBAO_CDP_PORT}"):
                 # 旧版本可能缓存过网页版适配器，统一换回桌面版
-                self.adapters.pop(name, None)
                 relay._CACHE.pop(name, None)
                 with LOCK:
                     MODEL_CACHE.pop(name, None)
-        if name not in self.adapters:
-            self.adapters[name] = relay.get_adapter(name)
+        ad = relay.get_adapter(name)
         if name == "doubao":
             with LOCK:
                 if self._desk_up:
@@ -530,7 +748,7 @@ class Worker(threading.Thread):
                     STATE["doubao_channel"] = "桌面端未就绪：" + self._desk_note[:80]
                 else:
                     STATE["doubao_channel"] = "桌面端未就绪"
-        return self.adapters[name]
+        return ad
 
     @staticmethod
     def set_status(text):
@@ -538,27 +756,11 @@ class Worker(threading.Thread):
             STATE["status"] = text
 
     def run(self):
+        """PB_FORK=0 的旧路径：单 Worker 直取 CMD，行为与改造前一致。"""
         while True:
-            if FORK:
-                _, kind, payload = DISPATCH.take()
-            else:
-                kind, payload = CMD.get()
+            kind, payload = CMD.get()
             # 每接一条新指令就解除"停止"状态，否则停止过后一条指令会被吞掉
             CANCEL.clear()
-            if kind == "next":
-                _pending_dec(payload)
-                if FORK and isinstance(payload, dict):
-                    rid = payload.get("run_id") or ""
-                    if rid:
-                        _run_events(rid)["cancel"].clear()
-            if FORK and isinstance(payload, dict):
-                pr = payload.get("run_id") or ""
-                with LOCK:
-                    active = STATE.get("run_id") or ""
-                if pr and active and pr != active:
-                    # 本阶段只有一台执行 Worker：非活跃 run 的指令不落到别人家的 store
-                    self.set_status(f"run {pr} 暂不可执行（当前 {active}）")
-                    continue
             if kind == "next" and payload.get("auto"):
                 with LOCK:
                     auto_on = bool(STATE["auto"])
@@ -623,8 +825,7 @@ class Worker(threading.Thread):
                     STATE["bound"][name] = {"ok": False, "why": why}
                     STATE["status"] = f"{name}：失败 {why}"
                 return
-            self.adapters.pop("doubao", None)   # 换了通道就重建适配器
-            relay._CACHE.pop("doubao", None)
+            relay._CACHE.pop("doubao", None)   # 换了通道就重建适配器
         ok, why = self._ad(name).ready()
         with LOCK:
             STATE["bound"][name] = {"ok": ok, "why": why}
@@ -684,7 +885,8 @@ class Worker(threading.Thread):
         leader = role == "leader"
         self._host_turn(("话题：" if not leader else role_say(role)) + topic,
                         agent=role_agent(role))
-        self._ask("workbuddy", (role_say(role) + topic) if leader else topic)
+        self._submit_ask("workbuddy", (role_say(role) + topic) if leader else topic,
+                         store=self.store)
 
     def on_doubao_mode(self, mode):
         self.set_status(f"豆包切到 {mode} 模式…")
@@ -756,31 +958,69 @@ class Worker(threading.Thread):
 
     def on_open(self, payload):
         target, sid = payload["target"], payload["id"]
+        ev, box = payload.get("ev"), payload.get("box")
         self.set_status(f"切换 {target} 会话…")
         try:
             self._ad(target).open_session(sid)
             with LOCK:
                 STATE["status"] = f"{target} 已切到会话 {sid}"
+            if box is not None:
+                box["ok"] = True
         except Exception as e:
             with LOCK:
                 STATE["status"] = f"切换失败：{e}"
+            if box is not None:
+                box["error"] = str(e)
+        finally:
+            if ev is not None:
+                ev.set()
 
-    def on_next(self, interject, bind=None, role="boss"):
+    def on_next(self, interject, bind=None, role="boss", run_id="", pending_key=""):
+        """返回 True 表示已交给 lane；False 表示拒绝，调用方释放 PENDING。"""
         raw_all = (interject or "").strip()
         target, direct_text = relay.parse_mention(raw_all)
         leader = role == "leader"
         say = role_say(role)
         host_agent = role_agent(role)
+        rid = (run_id or "").strip()
+
+        # 定向到已有的非主线 run（双列 dual-send / 子 run 续聊）：发给它自己的 lane
+        if FORK and rid and (self.store is None or rid != self.store.run_id):
+            st = RunStore(ROOT, run_id=rid)
+            meta = RunMeta.load(st.dir, rid)
+            if meta.kind == "direct" and meta.state == "running":
+                text = direct_text.strip() if target else raw_all
+                if not text:
+                    self.set_status("输入为空")
+                    return False
+                lane = meta.origin_lane if meta.origin_lane in LANE_NAMES else "doubao"
+                self._submit_ask(lane, (say + text) if leader else text,
+                                 store=st, direct=True, pending_key=pending_key)
+                return True
+            self.set_status(f"run {rid} 不可接收指令（{meta.kind}/{meta.state}）")
+            return False
+
+        # 主线下一轮必须等上一轮结束并落盘，否则会读到旧的 speaker/last_output
+        if FORK and self.store is not None:
+            rid = self.store.run_id
+            with RUN_IDLE:
+                while RUN_ACTIVE.get(rid, 0) > 0:
+                    RUN_IDLE.wait()
+            ev = _run_events(rid)
+            if ev["cancel"].is_set() or ev["stop"].is_set():
+                self.set_status("已停止")
+                return False
 
         # 没有正在进行的 run：第一条消息直接开新会话，不再要求先点「开始」
         if not self.store:
             text = direct_text.strip() if target else raw_all
             if not text:
                 self.set_status("输入一句话开始新对话")
-                return
+                return False
             if FORK and target:
-                self._ask_direct(target, (say + text) if leader else text)
-                return
+                self._ask_direct(target, (say + text) if leader else text,
+                                 pending_key=pending_key)
+                return True
             _sync_active()
             self.store = RunStore(ROOT)
             self.store.bind({
@@ -808,30 +1048,34 @@ class Worker(threading.Thread):
             STOP.clear()
             if target:
                 self._host_turn(say + raw_all, agent=host_agent)
-                self._ask(target, (say + text) if leader else text, direct=True)
+                self._submit_ask(target, (say + text) if leader else text,
+                                 store=self.store, direct=True,
+                                 pending_key=pending_key)
             else:
                 self._host_turn(("话题：" if not leader else say) + text,
                                 agent=host_agent)
-                self._ask("workbuddy", (say + text) if leader else text)
-            return
+                self._submit_ask("workbuddy", (say + text) if leader else text,
+                                 store=self.store, pending_key=pending_key)
+            return True
 
         # @某人 = 单聊：跳过模板包装，只发给他，另一个模型不动
         if target:
             text = direct_text.strip()
             if not text:
                 self.set_status(f"@{target} 后面没有内容")
-                return
+                return False
             if FORK:
-                self._ask_direct(target, (say + text) if leader else text)
-                return
+                self._ask_direct(target, (say + text) if leader else text,
+                                 pending_key=pending_key)
+                return True
             self._host_turn(say + raw_all, agent=host_agent)
-            self._ask(target, (say + text) if leader else text, direct=True)
-            return
+            self._ask_now(target, (say + text) if leader else text, direct=True)
+            return True
         if FORK and self.store is not None:
             meta = RunMeta.load(self.store.dir, self.store.run_id)
             if meta.state in ("frozen", "disputed", "merged"):
                 self.set_status(f"主线 {meta.state}，先合并/裁决再继续")
-                return
+                return False
         with LOCK:
             who = STATE["speaker"]
             last = STATE["last_output"]
@@ -849,10 +1093,11 @@ class Worker(threading.Thread):
             self._host_turn(say + raw, agent=host_agent)
         if not text.strip():
             self.set_status("没有可发送的内容")
-            return
-        self._ask(who, text)
+            return False
+        self._submit_ask(who, text, store=self.store, pending_key=pending_key)
+        return True
 
-    def _ask_direct(self, target, text):
+    def _ask_direct(self, target, text, pending_key=""):
         """私聊独立成 run（W6）：自己的目录/流水/bind，主线 turns 不沾。"""
         parent = self.store
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -880,7 +1125,8 @@ class Worker(threading.Thread):
         })
         _ensure_run(run.run_id, run)
         self.set_status(f"私聊 {target} · run={run.run_id}")
-        self._ask(target, text, direct=True, store=run)
+        self._submit_ask(target, text, store=run, direct=True,
+                         pending_key=pending_key)
 
     def on_new(self):
         """新对话：研讨会上一场有内容时先在后台安静复盘，再清空实时会话。"""
@@ -935,13 +1181,70 @@ class Worker(threading.Thread):
                 q["started_at"] = cur["started_at"]
             STATE["progress"] = q
 
-    def _ask(self, name, text, direct=False, quiet=False, store=None, timeout=0,
-             persist=True):
+    def _submit_ask(self, name, text, *, store=None, direct=False, quiet=False,
+                    persist=True, timeout=0, timing=True, pending_key=""):
+        """fork 下投给 lane 常驻线程；旧路径同步执行，保持 v1 行为。"""
+        if FORK:
+            return self._enqueue_ask(name, text, store=store, direct=direct,
+                                     quiet=quiet, persist=persist,
+                                     timeout=timeout, timing=timing,
+                                     pending_key=pending_key)
+        return self._ask_now(name, text, direct=direct, quiet=quiet, store=store,
+                             timeout=timeout, persist=persist)
+
+    def _ask_sync(self, name, text, *, store=None, direct=False, quiet=False,
+                  persist=False, timeout=0):
+        if FORK:
+            return self._ask_wait(name, text, store=store, direct=direct,
+                                  quiet=quiet, persist=persist, timeout=timeout)
+        return self._ask_now(name, text, direct=direct, quiet=quiet, store=store,
+                             timeout=timeout, persist=persist)
+
+    def _enqueue_ask(self, name, text, *, store=None, direct=False, quiet=False,
+                     persist=True, timeout=0, timing=True, pending_key=""):
+        """把一条真实发言投给该 lane 的常驻线程；调用方立即返回。"""
+        run_store = store or self.store
+        if run_store is None:
+            self.set_status("没有可写入的 run")
+            return
+        active = bool(FORK and self.store is not None
+                      and run_store.run_id == self.store.run_id)
+        if active:
+            with RUN_IDLE:
+                RUN_ACTIVE[run_store.run_id] = RUN_ACTIVE.get(run_store.run_id, 0) + 1
+        _q_push(name, ("ask", {
+            "lane": name, "run_id": run_store.run_id, "text": text,
+            "direct": direct, "quiet": quiet, "persist": persist,
+            "timeout": timeout, "timing": timing, "active": active,
+            "pending_key": pending_key,
+        }))
+
+    def _ask_wait(self, name, text, *, store=None, direct=False, quiet=False,
+                  persist=False, timeout=0, timing=False):
+        """内部同步问句（互评/复盘）：等 lane 线程回结果。"""
+        run_store = store or self.store
+        ev = threading.Event()
+        box = {}
+        _q_push(name, ("ask", {
+            "lane": name, "run_id": run_store.run_id if run_store else "",
+            "text": text, "direct": direct, "quiet": quiet,
+            "persist": persist, "timeout": timeout, "timing": timing,
+            "active": False, "ev": ev, "box": box,
+        }))
+        ev.wait()
+        if "error" in box:
+            raise box["error"]
+        return box.get("turn")
+
+    def _ask_now(self, name, text, direct=False, quiet=False, store=None, timeout=0,
+                 persist=True, active_counted=False):
+        """在 lane 线程内真正驱动 harness；turn 落盘先于 busy 释放。"""
         # WorkBuddy / 豆包都可能跑长任务（抓日志、改代码）；统一给 15 分钟，
         # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
         timeout = timeout or 900
         run_store = store or self.store
-        independent = run_store is not None and run_store is not self.store
+        active_id = self.store.run_id if self.store is not None else ""
+        independent = run_store is not None and run_store.run_id != active_id
         if FORK and run_store is not None:
             ev = _run_events(run_store.run_id)
         else:
@@ -949,170 +1252,189 @@ class Worker(threading.Thread):
         if ev["cancel"].is_set():
             self.set_status("已停止")
             ev["stop"].clear()
-            return
+            if active_counted and run_store is not None:
+                _release_run_active(run_store.run_id)
+            return None
         ev["stop"].clear()
         token = uuid.uuid4().hex
         started = time.time()
-        with LOCK:
-            auto_on = bool(STATE["auto"])
-            STATE["busy"] = True
-            STATE["busy_agent"] = name
-            STATE["busy_since"] = started
-            STATE["stopping"] = False
-            STATE["progress"] = {
-                "agent": name,
-                "token": token,
-                "started_at": started,
-                "phase": "waiting",
-                "label": "准备中",
-                "step": "",
-                "steps": [],
-                "source": "fallback",
-                "updated_at": started,
-            }
-        self.set_status(f"{name} 正在生成…")
-        if independent:
-            with LOCK:
-                rec = RUNS.get(run_store.run_id)
-                if rec is None:
-                    rec = _new_run_record(run_store.run_id, "direct", "running")
-                    RUNS[run_store.run_id] = rec
-                rec.update({"busy": True, "busy_agent": name, "busy_since": started,
-                            "status": f"{name} 正在生成…"})
-        _sync_active()
         t0 = started
         handoff = None
+        turn = None
         try:
-            ad = self._ad(name)
-            # 两边都必须回到绑定的会话再发；切不过去就报错，不能发到当前碰巧打开的会话
-            if run_store is not None:
-                sid = self._bound_sid(run_store, name)
-                if sid:
-                    try:
-                        cur = str(ad.current_session() or "").strip()
-                    except Exception:
-                        cur = ""
-                    if cur != sid:
-                        try:
-                            ad.open_session(sid)
-                        except Exception as exc:
-                            raise RuntimeError(f"session_switch_failed: {exc}")
-                        try:
-                            cur2 = str(ad.current_session() or "").strip()
-                        except Exception:
-                            cur2 = ""
-                        if cur2 != sid:
-                            raise RuntimeError(
-                                f"session_switch_failed: 当前 {cur2 or '未知'} != 绑定 {sid}"
-                            )
-
-            def on_progress(p):
-                self._set_progress(name, token, p)
-
-            send_text = text
-            if not quiet:
-                # 记录里只留用户/对方的原话，约束只发给 harness
-                send_text = text.rstrip() + "\n\n" + relay.role_guard(name)
-                if auto_on:
-                    send_text += "\n\n" + relay.auto_guard()
-            turn = ad.ask(send_text, timeout=timeout, on_progress=on_progress,
-                          should_stop=ev["stop"].is_set)
-            if not quiet:
-                turn.prompt = text
-                if auto_on:
-                    handoff = automode.parse_marker(turn.output)
-                    if handoff:
-                        turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
-                        turn.output = automode.strip_marker(turn.output)
-                        turn.extra["len"] = len(turn.output)
-        except Exception as exc:
-            turn = Turn(
-                id="", agent=name, prompt=text, output="", status="error",
-                started_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
-                ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-                duration_ms=int((time.time() - t0) * 1000),
-                raw_ref="", extra={"reason": str(exc) or "adapter_error"},
-            )
-        finally:
             with LOCK:
-                STATE["busy"] = False
-                STATE["busy_agent"] = None
-                STATE["busy_since"] = None
-                STATE["progress"] = None
-                STATE["stopping"] = False
+                auto_on = bool(STATE["auto"])
                 if independent:
                     rec = RUNS.get(run_store.run_id)
+                    if rec is None:
+                        rec = _new_run_record(run_store.run_id, "direct", "running")
+                        RUNS[run_store.run_id] = rec
+                    rec.update({"busy": True, "busy_agent": name,
+                                "busy_since": started,
+                                "status": f"{name} 正在生成…"})
+                    lane_rec = rec["lanes"].setdefault(
+                        name, {"busy": False, "pending": 0})
+                    lane_rec["busy"] = True
+                else:
+                    STATE["busy"] = True
+                    STATE["busy_agent"] = name
+                    STATE["busy_since"] = started
+                    STATE["stopping"] = False
+                    STATE["progress"] = {
+                        "agent": name,
+                        "token": token,
+                        "started_at": started,
+                        "phase": "waiting",
+                        "label": "准备中",
+                        "step": "",
+                        "steps": [],
+                        "source": "fallback",
+                        "updated_at": started,
+                    }
+            if not independent:
+                self.set_status(f"{name} 正在生成…")
+            _sync_active()
+            try:
+                ad = self._ad(name)
+                # 两边都必须回到绑定的会话再发；切不过去就报错，不能发到当前碰巧打开的会话
+                if run_store is not None:
+                    sid = self._bound_sid(run_store, name)
+                    if sid:
+                        try:
+                            cur = str(ad.current_session() or "").strip()
+                        except Exception:
+                            cur = ""
+                        if cur != sid:
+                            try:
+                                ad.open_session(sid)
+                            except Exception as exc:
+                                raise RuntimeError(f"session_switch_failed: {exc}")
+                            try:
+                                cur2 = str(ad.current_session() or "").strip()
+                            except Exception:
+                                cur2 = ""
+                            if cur2 != sid:
+                                raise RuntimeError(
+                                    f"session_switch_failed: 当前 {cur2 or '未知'} != 绑定 {sid}"
+                                )
+
+                def on_progress(p):
+                    self._set_progress(name, token, p)
+
+                send_text = text
+                if not quiet:
+                    # 记录里只留用户/对方的原话，约束只发给 harness
+                    send_text = text.rstrip() + "\n\n" + relay.role_guard(name)
+                    if auto_on:
+                        send_text += "\n\n" + relay.auto_guard()
+                turn = ad.ask(send_text, timeout=timeout, on_progress=on_progress,
+                              should_stop=ev["stop"].is_set)
+                if not quiet:
+                    turn.prompt = text
+                    if auto_on:
+                        handoff = automode.parse_marker(turn.output)
+                        if handoff:
+                            turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
+                            turn.output = automode.strip_marker(turn.output)
+                            turn.extra["len"] = len(turn.output)
+            except Exception as exc:
+                turn = Turn(
+                    id="", agent=name, prompt=text, output="", status="error",
+                    started_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
+                    ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    duration_ms=int((time.time() - t0) * 1000),
+                    raw_ref="", extra={"reason": str(exc) or "adapter_error"},
+                )
+            if persist and turn is not None and run_store is not None:
+                if direct:
+                    turn.extra["direct"] = True
+                    turn.extra["mention"] = name
+                target = run_store
+                # 先落盘再释放 busy：合并前置把 busy=false 当作“产出已稳定”
+                target.save(turn)
+                if quiet:
+                    # 复盘跑在上一场的 store 上，不污染新对话的轮次与说话人
+                    with LOCK:
+                        if turn.status == "ok":
+                            STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+                    with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"),
+                              "w", encoding="utf-8") as f:
+                        f.write(turn.output or "")
+                elif independent:
+                    # 私聊独立 run：只进自己的 turns/流水，主线轮次与 last_output 不动
+                    with LOCK:
+                        rec2 = RUNS.get(target.run_id)
+                        if rec2 is None:
+                            rec2 = _new_run_record(target.run_id, "direct", "running")
+                            RUNS[target.run_id] = rec2
+                        rec2["turns"].append({
+                            "id": turn.id, "agent": name, "status": turn.status,
+                            "output": turn.output, "ms": turn.duration_ms,
+                            "reason": turn.extra.get("reason", ""),
+                            "prompt": text[:600],
+                        })
+                        if turn.status == "ok":
+                            rec2["last_output"] = turn.output
+                            rec2["status"] = f"@{name} 私聊完成"
+                            STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+                        elif turn.status == "interrupted":
+                            rec2["status"] = f"@{name} 已停止"
+                        else:
+                            rec2["status"] = (f"@{name} {turn.status}："
+                                              f"{turn.extra.get('reason','')}")
+                    with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"),
+                              "w", encoding="utf-8") as f:
+                        f.write(turn.output or "")
+                else:
+                    with LOCK:
+                        STATE["turns"].append({
+                            "id": turn.id, "agent": name, "status": turn.status,
+                            "output": turn.output, "ms": turn.duration_ms,
+                            "reason": turn.extra.get("reason", ""),
+                            "prompt": text[:600],
+                        })
+                        # 指示灯只表示连接可用性：成功一轮能证明连接正常；
+                        # 超时/生成失败不代表断联，不要把指示器染红。
+                        if turn.status == "ok":
+                            STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
+                            STATE["last_output"] = turn.output
+                            STATE["speaker"] = relay.other(name)
+                            STATE["status"] = (
+                                f"第 {len(STATE['turns'])} 轮完成，轮到 {STATE['speaker']}")
+                        elif turn.status == "interrupted":
+                            STATE["status"] = f"{name} 已停止"
+                        else:
+                            STATE["status"] = (f"{name} {turn.status}："
+                                               f"{turn.extra.get('reason','')}")
+                    _sync_active()
+                    with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"),
+                              "w", encoding="utf-8") as f:
+                        f.write(turn.output or "")
+        finally:
+            with LOCK:
+                if independent:
+                    rec = RUNS.get(run_store.run_id) if run_store is not None else None
                     if rec is not None:
                         rec.update({"busy": False, "busy_agent": None,
                                     "busy_since": None, "progress": None,
                                     "stopping": False})
-        _sync_active()
-        if not persist:
-            # 互评这类内部问句不落盘，避免污染 lane 的段序列
-            return turn
-        if direct:
-            turn.extra["direct"] = True
-            turn.extra["mention"] = name
-        target = run_store
-        target.save(turn)
-        if quiet:
-            # 复盘跑在上一场的 store 上，不污染新对话的轮次与说话人
-            with LOCK:
-                if turn.status == "ok":
-                    STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
-            with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
-                f.write(turn.output or "")
-            return turn
-        if independent:
-            # 私聊独立 run：只进自己的 turns/流水，主线轮次与 last_output 不动
-            with LOCK:
-                rec = RUNS.get(target.run_id)
-                if rec is None:
-                    rec = _new_run_record(target.run_id, "direct", "running")
-                    RUNS[target.run_id] = rec
-                rec["turns"].append({
-                    "id": turn.id, "agent": name, "status": turn.status,
-                    "output": turn.output, "ms": turn.duration_ms,
-                    "reason": turn.extra.get("reason", ""),
-                    "prompt": text[:600],
-                })
-                if turn.status == "ok":
-                    rec["last_output"] = turn.output
-                    rec["status"] = f"@{name} 私聊完成"
-                    STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
-                elif turn.status == "interrupted":
-                    rec["status"] = f"@{name} 已停止"
+                        lane_rec = (rec.get("lanes") or {}).get(name)
+                        if lane_rec is not None:
+                            lane_rec["busy"] = False
                 else:
-                    rec["status"] = f"@{name} {turn.status}：{turn.extra.get('reason','')}"
-            with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
-                f.write(turn.output or "")
-            return turn
-        with LOCK:
-            STATE["turns"].append({
-                "id": turn.id, "agent": name, "status": turn.status,
-                "output": turn.output, "ms": turn.duration_ms,
-                "reason": turn.extra.get("reason", ""),
-                "prompt": text[:600],
-            })
-            # 指示灯只表示连接可用性：成功一轮能证明连接正常；
-            # 超时/生成失败不代表断联，不要把指示器染红。
-            if turn.status == "ok":
-                STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
-            if turn.status == "ok":
-                STATE["last_output"] = turn.output
-                STATE["speaker"] = relay.other(name)
-                STATE["status"] = f"第 {len(STATE['turns'])} 轮完成，轮到 {STATE['speaker']}"
-            elif turn.status == "interrupted":
-                STATE["status"] = f"{name} 已停止"
-            else:
-                STATE["status"] = f"{name} {turn.status}：{turn.extra.get('reason','')}"
-        _sync_active()
-        with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"), "w", encoding="utf-8") as f:
-            f.write(turn.output or "")
-        with LOCK:
-            auto_now = bool(STATE["auto"])
-        if auto_now and not quiet and not direct:
-            self._auto_after(turn, handoff)
+                    STATE["busy"] = False
+                    STATE["busy_agent"] = None
+                    STATE["busy_since"] = None
+                    STATE["progress"] = None
+                    STATE["stopping"] = False
+            if active_counted and run_store is not None:
+                _release_run_active(run_store.run_id)
+            _sync_active()
+        if turn is not None and persist and not quiet and not direct:
+            with LOCK:
+                auto_now = bool(STATE["auto"])
+            if auto_now:
+                self._auto_after(turn, handoff)
         return turn
 
     def _auto_stop(self, reason, detail=""):
@@ -1277,8 +1599,8 @@ class Worker(threading.Thread):
         for name in ("doubao", "workbuddy"):
             self.set_status(f"复盘：{name} 正在写成长记录…")
             try:
-                turn = self._ask(name, relay.retro_prompt(name),
-                                 direct=True, quiet=quiet, store=store, timeout=90)
+                turn = self._ask_sync(name, relay.retro_prompt(name),
+                                      direct=True, quiet=quiet, store=store, timeout=90)
             except Exception as e:
                 results[name] = f"error: {e}"
                 continue
@@ -1344,25 +1666,36 @@ class Worker(threading.Thread):
         if not a or not b:
             self.set_status("两侧任务都必填")
             return
-        fork_seq = parent.n + 1
+        # 原子分叉：fork_seq 由 run 写线程的同一计数器 reserve()，不再读 parent.n
+        w = _writer_for(parent.dir)
         made = []
+
+        def do_fork():
+            seq = w.store._next_seq()
+            try:
+                cd = self._new_child(parent, "doubao", a, seq)
+                made.append(cd)
+                cw = self._new_child(parent, "workbuddy", b, seq)
+                made.append(cw)
+                rec = w.store._write_turn_local({
+                    "kind": "fork", "lane": "host", "agent": "host", "status": "ok",
+                    "output": f"分叉：豆包「{a[:40]}」/ WB「{b[:40]}」",
+                    "fork_ref": [cd.run_id, cw.run_id],
+                }, "frozen", seq)
+                if rec.get("seq") != seq:
+                    raise RuntimeError("fork_seq 与分叉点不一致")
+                return cd, cw
+            except Exception:
+                for c in made:
+                    shutil.rmtree(c.dir, ignore_errors=True)
+                    with LOCK:
+                        RUNS.pop(c.run_id, None)
+                w.store.n -= 1        # 未写盘，归还这个序号
+                raise
+
         try:
-            cd = self._new_child(parent, "doubao", a, fork_seq)
-            made.append(cd)
-            cw = self._new_child(parent, "workbuddy", b, fork_seq)
-            made.append(cw)
-            rec = parent.write_turn({
-                "kind": "fork", "lane": "host", "agent": "host", "status": "ok",
-                "output": f"分叉：豆包「{a[:40]}」/ WB「{b[:40]}」",
-                "fork_ref": [cd.run_id, cw.run_id],
-            }, next_state="frozen")
-            if rec.get("seq") != fork_seq:
-                raise RuntimeError("fork_seq 与分叉点不一致")
+            cd, cw = w.submit(do_fork)
         except Exception as e:
-            for c in made:
-                shutil.rmtree(c.dir, ignore_errors=True)
-                with LOCK:
-                    RUNS.pop(c.run_id, None)
             parent.set_state("running")
             _sync_active()
             self.set_status(f"分叉失败：{e}")
@@ -1374,11 +1707,10 @@ class Worker(threading.Thread):
             if rec_parent is not None:
                 rec_parent["state"] = "frozen"
         _sync_active()
-        self.set_status("已分叉，两条 lane 开始执行…")
-        # 单执行 Worker 串行驱动两条 lane；数据与队列仍按 run 隔离
-        self._ask("doubao", a, direct=True, store=cd)
-        self._ask("workbuddy", b, direct=True, store=cw)
-        self.set_status("两侧已产出，等待合并")
+        # 两条 lane 各自常驻线程并发执行，不再由单 Worker 串行
+        self._enqueue_ask("doubao", a, store=cd, direct=True)
+        self._enqueue_ask("workbuddy", b, store=cw, direct=True)
+        self.set_status("已分叉，两条 lane 并行执行…")
 
     @staticmethod
     def _snapshot_text(snapshots: dict) -> str:
@@ -1392,8 +1724,8 @@ class Worker(threading.Thread):
             parts.append(f"【{'豆包' if lane == 'doubao' else 'WB'}】\n{body or '（无产出）'}")
         return "\n\n".join(parts)
 
-    def _review_lane(self, lane, snapshots, child_store):
-        prompt = (
+    def _review_prompt(self, snapshots) -> str:
+        return (
             "只做一次互评，不要继续原任务，也不要改写任何产出。下面是分叉期间两条 lane 的冻结产出：\n\n"
             + self._snapshot_text(snapshots)
             + "\n\n只输出一个 JSON 对象，不要输出 JSON 之外的任何文字：\n"
@@ -1401,8 +1733,9 @@ class Worker(threading.Thread):
             '"detail": "一句话"}], "minor": ["一句话"], "verdict": "统一|分歧"}\n'
             "blocking 只允许上面四类；其余问题一律放进 minor。"
         )
-        turn = self._ask(lane, prompt, quiet=True, persist=False,
-                         store=child_store, timeout=180)
+
+    @staticmethod
+    def _parse_review(lane, turn):
         if turn is None or turn.status != "ok":
             raise RuntimeError(f"{lane} 互评失败：{getattr(turn, 'status', 'no-turn')}")
         text = turn.output or ""
@@ -1446,6 +1779,52 @@ class Worker(threading.Thread):
             parts.append(f"【{'豆包' if lane == 'doubao' else 'WB'}】\n{body[:1500] or '（无产出）'}")
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _freeze_snapshots(parent, children, fork_seq):
+        """快照写入父 run 的写线程，与补抓/结构记录同一 FIFO。"""
+        w = _writer_for(parent.dir)
+
+        def do():
+            out = {}
+            for lane, cid in children.items():
+                path = os.path.join(w.store.dir, "snapshots",
+                                    f"{fork_seq:04d}-{lane}.json")
+                if os.path.isfile(path):
+                    verify_snapshot(path)
+                else:
+                    child = RunStore(ROOT, run_id=cid)
+                    path = w.store._write_snapshot_local(
+                        fork_seq, lane, child._lane_turns(lane), cid)
+                out[lane] = path
+            return out
+
+        return w.submit(do)
+
+    @staticmethod
+    def _commit_merge(parent, data, summary, next_state, children):
+        """merge 记录与 merge turn 共用写线程 reserve 出的同一个 seq。"""
+        w = _writer_for(parent.dir)
+
+        def do():
+            seq = w.store._next_seq()
+            written = False
+            try:
+                w.store._write_turn_local({
+                    "kind": "merge", "lane": "host", "agent": "host", "status": "ok",
+                    "output": summary,
+                    "fork_ref": [children["doubao"], children["workbuddy"]],
+                }, next_state, seq)
+                written = True
+                data["merge_seq"] = seq
+                w.store._write_merge_local(seq, data)
+            except Exception:
+                if not written:
+                    w.store.n -= 1
+                raise
+            return seq
+
+        return w.submit(do)
+
     def on_merge(self, payload):
         parent = self.store
         pid = payload.get("parent_id") or ""
@@ -1458,36 +1837,36 @@ class Worker(threading.Thread):
             return
         fork, children = _fork_children(pid)
         fork_seq = int(fork["seq"])
-        snapshots = {}
         try:
-            for lane, cid in children.items():
-                path = os.path.join(parent.dir, "snapshots",
-                                    f"{fork_seq:04d}-{lane}.json")
-                if os.path.isfile(path):
-                    verify_snapshot(path)
-                else:
-                    child = RunStore(ROOT, run_id=cid)
-                    path = parent.write_snapshot(
-                        fork_seq, lane, turns=child._lane_turns(lane), run_id=cid)
-                snapshots[lane] = path
+            snapshots = self._freeze_snapshots(parent, children, fork_seq)
         except Exception as e:
             self.set_status(f"快照冻结失败：{e}")
             return
         self.set_status("快照已冻结，两侧互评中…")
+        prompt = self._review_prompt(snapshots)
+        jobs = {}
+        for lane, cid in children.items():
+            ev, box = threading.Event(), {}
+            _q_push(lane, ("review", {
+                "lane": lane, "run_id": cid, "prompt": prompt,
+                "timeout": 180, "ev": ev, "box": box,
+            }))
+            jobs[lane] = (ev, box)
         try:
             reviews = {}
-            for lane, cid in children.items():
-                reviews[lane] = self._review_lane(
-                    lane, snapshots, RunStore(ROOT, run_id=cid))
+            for lane, (ev, box) in jobs.items():
+                ev.wait()
+                if "error" in box:
+                    raise RuntimeError(box["error"])
+                reviews[lane] = self._parse_review(lane, box.get("turn"))
         except Exception as e:
             self.set_status(f"互评失败，主线保持 frozen：{e}")
             return
         verdict, blocking, minor = self._judge_reviews(reviews)
-        merge_seq = parent.n + 1
         summary = (self._merge_summary(snapshots) if verdict == "unified"
                    else "合并：互评判分歧，等待老板选择")
+        next_state = "running" if verdict == "unified" else "disputed"
         data = {
-            "merge_seq": merge_seq,
             "fork_seq": fork_seq,
             "parent_id": pid,
             "state": verdict,
@@ -1500,13 +1879,11 @@ class Worker(threading.Thread):
             "minor": minor,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        parent.write_merge(merge_seq, data)
-        next_state = "running" if verdict == "unified" else "disputed"
-        parent.write_turn({
-            "kind": "merge", "lane": "host", "agent": "host", "status": "ok",
-            "output": summary,
-            "fork_ref": [children["doubao"], children["workbuddy"]],
-        }, next_state=next_state)
+        try:
+            self._commit_merge(parent, data, summary, next_state, children)
+        except Exception as e:
+            self.set_status(f"合并记录写入失败：{e}")
+            return
         for cid in children.values():
             RunStore(ROOT, run_id=cid).set_state("merged")
         with LOCK:
@@ -1745,7 +2122,7 @@ class Handler(BaseHTTPRequestHandler):
             _sync_active()
             with LOCK:
                 rid = STATE.get("run_id") or ""
-                STATE["pending"] = (int(PENDING.get(rid, 0))
+                STATE["pending"] = (_pending_for(rid)
                                     if FORK and rid else CMD.qsize())
                 data = dict(STATE)
                 if FORK:
@@ -1875,6 +2252,19 @@ class Handler(BaseHTTPRequestHandler):
             if target not in ("doubao", "workbuddy") or not sid:
                 self._json({"ok": False, "error": "参数不对"}, 400)
                 return
+            if FORK:
+                # 走 lane 线程同步执行，确保“返回成功”时已经切好
+                ev, box = threading.Event(), {}
+                CMD.put(("open", {"target": target, "id": sid, "ev": ev, "box": box}))
+                ev.wait(25)
+                if not box:
+                    self._json({"ok": False, "error": "后台忙，等一轮跑完再试"}, 409)
+                    return
+                if "error" in box:
+                    self._json({"ok": False, "error": box["error"]}, 409)
+                    return
+                self._json({"ok": True})
+                return
             CMD.put(("open", {"target": target, "id": sid}))
         elif path == "/api/retro":
             with LOCK:
@@ -1983,30 +2373,48 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 busy = STATE["busy"]
                 active = STATE.get("run_id") or ""
-                rid = (payload.get("run_id") or "").strip() or active
-                pending = int(PENDING.get(rid, 0)) if rid else 0
+                req_rid = (payload.get("run_id") or "").strip()
+            rid = req_rid or active
+            lane_hint = _mention_lane(payload.get("interject"))
+            key = rid or "__new__"
+            if lane_hint:
+                key += "|" + lane_hint      # 双列/私聊按 lane 各算一条，互不误伤
             data = {
                 "interject": payload.get("interject", ""),
                 "bind": payload.get("bind") or {},
                 "role": role,
                 "run_id": rid,
+                "pending_key": key,
+                "pending_lane": lane_hint,
             }
             if FORK:
+                # 只接受当前主线 / 已存在的 direct run；其余明确 409，绝不“收了再丢”
+                if rid and rid != active:
+                    rdir = os.path.join(ROOT, "runs", rid)
+                    if not os.path.isdir(rdir):
+                        self._json({"ok": False, "error": "unknown run_id"}, 409)
+                        return
+                    m = RunMeta.load(rdir, rid)
+                    if m.kind != "direct" or m.state != "running":
+                        self._json({"ok": False,
+                                    "error": f"run 不可接收指令（{m.kind}/{m.state}）"}, 409)
+                        return
                 with LOCK:
-                    known = (not rid) or rid == active or rid in RUNS
-                if not known:
-                    self._json({"ok": False, "error": "unknown run_id"}, 400)
-                    return
-                if pending > 0:
-                    self._json({"ok": False, "error": "该 run 已有一条指令在排队"}, 409)
-                    return
-                _queue_next(data)
-            else:
-                if not CMD.empty():
-                    self._json({"ok": False, "error": "已有一条指令在排队"}, 409)
-                    return
-                data.pop("run_id", None)
-                CMD.put(("next", data))
+                    if PENDING.get(data["pending_key"], 0) > 0:
+                        self._json({"ok": False, "error": "该 run 已有一条指令在排队"}, 409)
+                        return
+                    _pending_inc_locked(data)
+                    QUEUES["control"].append(("next", data))
+                    QCOND.notify_all()
+                self._json({"ok": True, "queued": True})
+                return
+            if not CMD.empty():
+                self._json({"ok": False, "error": "已有一条指令在排队"}, 409)
+                return
+            data.pop("run_id", None)
+            data.pop("pending_key", None)
+            data.pop("pending_lane", None)
+            CMD.put(("next", data))
             if busy:
                 self._json({"ok": True, "queued": True})
                 return
@@ -2163,7 +2571,7 @@ def _recover_watchdog():
                 rid = STATE.get("run_id") or ""
                 busy = bool(STATE.get("busy"))
                 turns = list(STATE.get("turns") or [])
-            queued = CMD.qsize() + (DISPATCH.qsize() if FORK else 0)
+            queued = CMD.qsize() + (_q_size() if FORK else 0)
             if not rid or busy or queued or STOP.is_set():
                 continue
             now = time.time()
@@ -2196,7 +2604,7 @@ def _recover_watchdog():
 
 def start_server(port=None):
     """起服务并把 serve_forever 丢到后台线程，返回 srv。桌面壳用这个。"""
-    global WORKER
+    global WORKER, CORE
     memory.ensure()
     os.makedirs(config.RUNTIME_DIR, exist_ok=True)
     try:
@@ -2205,9 +2613,17 @@ def start_server(port=None):
     except Exception:
         STATE["doubao_mode"] = "visible"
     if FORK:
-        threading.Thread(target=_dispatch_loop, daemon=True).start()
-    WORKER = Worker()
-    WORKER.start()
+        # 执行端拓扑：control 一条 + 每条 lane 一条常驻线程；没有全局 Worker 消费所有队列
+        CORE = Worker()
+        WORKER = CORE
+        threading.Thread(target=_dispatch_loop, daemon=True, name="pb-dispatch").start()
+        threading.Thread(target=_control_loop, daemon=True, name="pb-control").start()
+        for lane in LANE_NAMES:
+            threading.Thread(target=_lane_loop, args=(lane,),
+                             daemon=True, name=f"pb-lane-{lane}").start()
+    else:
+        WORKER = Worker()
+        WORKER.start()
     ensure_leader_token()
     if not WATCHDOG["started"]:
         WATCHDOG["started"] = True

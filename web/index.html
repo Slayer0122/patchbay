@@ -1615,6 +1615,7 @@ const FORK = {
   childTurns: {doubao: [], workbuddy: []}, busy: {doubao: false, workbuddy: false},
   focus: 'doubao', sendTo: 'doubao', loadedKey: {}, produced: false,
   lastState: null, viewState: '',
+  startAt: {doubao: 0, workbuddy: 0}, startChild: {doubao: '', workbuddy: ''},
 };
 let forkMask = null;
 let mergeMask = null;
@@ -1709,6 +1710,21 @@ function makeLane(info, lane) {
     busy.appendChild(el('span', 'spin'));
     busy.appendChild(el('span', '', '正在生成…'));
     body.appendChild(busy);
+  } else if (child && !turns.length) {
+    /* 冷启动：lane 线程/适配器未就绪前不谎报“正在生成” */
+    if (FORK.startChild[lane] !== child.run_id || !FORK.startAt[lane]) {
+      FORK.startChild[lane] = child.run_id;
+      FORK.startAt[lane] = Date.now();
+    }
+    const age = Date.now() - FORK.startAt[lane];
+    const wait = el('div', 'lane-busy');
+    if (age < 3000) {
+      wait.appendChild(el('span', 'spin'));
+      wait.appendChild(el('span', '', '接入中…'));
+    } else {
+      wait.appendChild(el('span', '', '启动失败，可重试'));
+    }
+    body.appendChild(wait);
   } else if (!turns.length) {
     body.appendChild(el('div', 'lane-empty', child ? '还没有产出' : '这一侧尚未建立 run'));
   } else {
@@ -1820,6 +1836,8 @@ function updateForkUI(s) {
       FORK.loadedKey = {};
       FORK.produced = false;
       FORK.childTurns = {doubao: [], workbuddy: []};
+      FORK.startAt = {doubao: 0, workbuddy: 0};
+      FORK.startChild = {doubao: '', workbuddy: ''};
       renderForkView(s, true);
       paintSendTo();
     } else if (FORK.viewState !== info.active.state) {

@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 import time
 
 from .store import RunStore
@@ -61,11 +62,46 @@ def other(name: str) -> str:
     return "workbuddy" if name.lower() == "doubao" else "doubao"
 
 
-_CACHE = {}
+class _ThreadLocalCache:
+    """适配器缓存按线程隔离：page/playwright 句柄不能跨线程复用。
+
+    每条 lane 一个常驻线程，因此等价于按 lane 持有；旧路径只有 Worker 一个线程。
+    """
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def _d(self) -> dict:
+        d = getattr(self._local, "d", None)
+        if d is None:
+            d = {}
+            self._local.d = d
+        return d
+
+    def __contains__(self, key):
+        return key in self._d()
+
+    def __getitem__(self, key):
+        return self._d()[key]
+
+    def __setitem__(self, key, value):
+        self._d()[key] = value
+
+    def get(self, key, default=None):
+        return self._d().get(key, default)
+
+    def pop(self, key, default=None):
+        return self._d().pop(key, default)
+
+    def clear(self):
+        self._d().clear()
+
+
+_CACHE = _ThreadLocalCache()
 
 
 def get_adapter(name: str):
-    """同名适配器只建一个实例：Playwright 的 sync API 在同一进程里不能起两次。"""
+    """同一线程内同名适配器只建一个实例（跨线程各持一份）。"""
     name = name.lower()
     if name in _CACHE:
         return _CACHE[name]
