@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -67,7 +68,22 @@ STOP = threading.Event()
 # V2：创建流程串行化（检查→建目录→写 bind→登记 RUNS 同一临界区）
 CREATE_LOCK = threading.Lock()
 CREATE_ACTIVE = False   # 已受理但尚未完成登记的创建请求（防并发双建）
+# V2：删除流程串行化（校验→删目录→清登记）；只删 Patchbay 记录，不动客户端会话
+DELETE_LOCK = threading.Lock()
 BOOT_AT = time.time()
+
+# 检查更新：优先读远端 version.json（带更新要点），缺失时退回 pyproject.toml 的版本号
+UPDATE_URLS = (
+    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/version.json",
+    "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/version.json",
+    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/pyproject.toml",
+    "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/pyproject.toml",
+)
+UPDATE_TIMEOUT = 4
+FALLBACK_VERSION = "1.0.0"
+UPDATE_LOCK = threading.Lock()
+UPDATE_CANCEL = None      # 正在进行的检查的取消事件
+UPDATE_TOKEN = ""         # 发起检查的页面令牌：关弹窗时只取消自己那次
 
 
 class SessionBusy(Exception):
@@ -122,6 +138,7 @@ def _new_run_record(run_id: str, kind: str = "discuss", state: str = "running") 
         "run_id": run_id,
         "kind": kind,
         "state": state,
+        "parent_id": None,
         "status": "未开始",
         "turns": [],
         "speaker": "doubao",
@@ -147,13 +164,15 @@ def _ensure_run(run_id: str, store=None) -> dict | None:
         return None
     with LOCK:
         rec = RUNS.get(run_id)
+        meta = getattr(store, "meta", None) if store is not None else None
         if rec is None:
             kind, state = "discuss", "running"
-            meta = getattr(store, "meta", None) if store is not None else None
             if meta is not None:
                 kind, state = meta.kind, meta.state
             rec = _new_run_record(run_id, kind, state)
             RUNS[run_id] = rec
+        if meta is not None:
+            rec["parent_id"] = meta.parent_id
         return rec
 
 
@@ -603,16 +622,27 @@ def _control_loop():
 
 
 def _public_runs() -> list:
-    """§6.1 的 runs[]：每项只带 run_id/kind/state/lanes/busy。"""
+    """§6.1 的 runs[]：当前主线 + 它的分叉子 run。
+
+    只投影当前拓扑：别的会话、私聊、已合并的老分叉子项都不混进来，
+    否则前端按 lane 找子 run 时会认错对象。
+    """
     if not FORK:
         return []
     with LOCK:
+        active = STATE.get("run_id") or ""
         snaps = [(rid, rec["kind"], rec["state"], bool(rec["busy"]),
+                  rec.get("parent_id"),
                   {name: (bool(lane.get("busy")), int(lane.get("pending", 0)))
                    for name, lane in rec["lanes"].items()})
                  for rid, rec in RUNS.items()]
     rows = []
-    for rid, kind, state, busy, lane_state in snaps:
+    for rid, kind, state, busy, parent_id, lane_state in snaps:
+        if not active:
+            continue
+        if rid != active and (kind != "direct" or parent_id != active
+                              or state == "merged"):
+            continue
         bind = load_bind(os.path.join(ROOT, "runs", rid))
         info = {x["lane"]: x for x in bind["lanes"]}
         names = [x["lane"] for x in bind["lanes"]] or list(lane_state)
@@ -727,6 +757,213 @@ def _cancel_block_reason(parent_id: str) -> str:
             return f"{lane} 已产生结果，不能取消"
     return ""
 
+
+def _direct_children(run_id: str) -> list:
+    """扫 runs/ 找 parent_id 指向该 run 的全部 direct 子 run（不受列表 40 条上限影响）。"""
+    base = os.path.join(ROOT, "runs")
+    out = []
+    if not os.path.isdir(base):
+        return out
+    for name in os.listdir(base):
+        if name == run_id:
+            continue
+        d = os.path.join(base, name)
+        if not os.path.isdir(d):
+            continue
+        meta = RunMeta.load(d, name)
+        if meta.kind == "direct" and meta.parent_id == run_id:
+            out.append(name)
+    return out
+
+
+def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
+    """把已有 discuss run 恢复为当前主线（重启后打开会话、点回分支时用）。
+
+    返回 False 表示后台还有任务、或当前主线不允许切走；调用方只按历史记录查看，
+    不能为了“看一眼旧记录”把正在跑的 run 顶掉。
+    """
+    rdir = os.path.join(ROOT, "runs", run_id)
+    meta = RunMeta.load(rdir, run_id)
+    store = RunStore(ROOT, run_id=run_id)
+    if meta.state in ("frozen", "disputed"):
+        # 分支中：STATE 只装分叉点之前的主线回合，两侧子 run 由分支视图单独投影
+        turns = RunStore.load_turns(ROOT, run_id)
+    else:
+        # 含合并记录的主线要连总结一起恢复，否则重启后总结会消失
+        turns = RunStore.load_merged_view(ROOT, run_id)["turns"]
+    speaker, last_output = "workbuddy", ""
+    for t in reversed(turns):
+        if t.get("agent") in LANE_NAMES and t.get("status") == "ok":
+            speaker = relay.other(t["agent"])
+            last_output = t.get("output") or ""
+            break
+    _sync_active()      # 先把旧主线的内存状态落回 RUNS，再切
+    with LOCK:
+        active = STATE.get("run_id") or ""
+        if active and active != run_id and not allow_switch:
+            return False
+        if (STATE.get("busy") or STATE.get("stopping") or STATE.get("worker_cmd")
+                or CREATE_ACTIVE or _any_lane_busy_locked()
+                or any(QUEUES[name] for name in QUEUES)
+                or any(PENDING.values()) or any(PENDING_LANES.values())
+                or any(RUN_ACTIVE.values())):
+            return False
+        STATE.update({
+            "run_id": run_id, "turns": turns, "speaker": speaker,
+            "last_output": last_output, "busy": False, "busy_agent": None,
+            "busy_since": None, "progress": None, "stopping": False,
+            "pending": 0, "auto": False, "auto_rounds": 0,
+            "auto_sign": 0, "auto_stop": None,
+            "status": f"已恢复，run={run_id}",
+        })
+    if CORE is not None:
+        CORE.store = store
+    _ensure_run(run_id, store)
+    if meta.state in ("frozen", "disputed"):
+        # 分支要能接着操作，两侧子 run 也必须在 RUNS 里，否则列里找不到 lane
+        for cid in _direct_children(run_id):
+            _ensure_run(cid, RunStore(ROOT, run_id=cid))
+    _sync_active()
+    ev = _run_events(run_id)
+    ev["cancel"].clear()
+    ev["stop"].clear()
+    CANCEL.clear()
+    STOP.clear()
+    return True
+
+
+def _run_busy_reason(run_id: str) -> str:
+    """单条 run 是否有在跑/排队的工作（补抓由调用方另查）。"""
+    with LOCK:
+        if (STATE.get("run_id") or "") == run_id and STATE.get("busy"):
+            return "正在生成"
+        rec = RUNS.get(run_id)
+        if rec is not None:
+            if rec.get("busy") or any(
+                    lane.get("busy") for lane in (rec.get("lanes") or {}).values()):
+                return "正在生成"
+            if int(rec.get("pending") or 0) > 0:
+                return "还有排队指令"
+        if RUN_ACTIVE.get(run_id, 0) > 0:
+            return "正在生成"
+        if _pending_for(run_id) > 0:
+            return "还有排队指令"
+        for qname in QUEUES:
+            for _kind, payload in QUEUES[qname]:
+                if not isinstance(payload, dict):
+                    continue
+                if str(payload.get("run_id") or "") == run_id:
+                    return "还有排队指令"
+                key = _pending_key(payload)
+                if key == run_id or key.startswith(run_id + "|"):
+                    return "还有排队指令"
+    return ""
+
+
+def _delete_block_reason(run_id: str) -> str:
+    """删除前置：分支中的父子不删，正在生成/排队/补抓的 run 也不删。"""
+    rdir = os.path.join(ROOT, "runs", run_id)
+    if not os.path.isdir(rdir):
+        return "not_found"
+    meta = RunMeta.load(rdir, run_id)
+    if meta.kind == "discuss" and meta.state in ("frozen", "disputed"):
+        return "这条会话正在分支中，先取消分支或完成合并再删除"
+    if meta.kind == "direct" and meta.parent_id:
+        pdir = os.path.join(ROOT, "runs", meta.parent_id)
+        if os.path.isdir(pdir):
+            pmeta = RunMeta.load(pdir, meta.parent_id)
+            if pmeta.kind == "discuss" and pmeta.state in ("frozen", "disputed"):
+                return "所属会话正在分支中，先取消分支或完成合并再删除"
+    # RunStore 构造会补目录，所以必须放在 isdir 校验之后
+    if RunStore(ROOT, run_id=run_id).patch_pending:
+        return "这条会话还有补抓在途，稍后再删"
+    with LOCK:
+        # control 线程正在处理任一指令时不删：避免删到它手里的 store
+        worker_cmd = bool(STATE.get("worker_cmd"))
+    if worker_cmd:
+        return "后台还有操作在跑，稍后再删"
+    if meta.kind == "discuss":
+        # 连带删除前，任何一条分叉子记录在跑都先拒绝，避免删到一半
+        for cid in _direct_children(run_id):
+            if RunStore(ROOT, run_id=cid).patch_pending:
+                return "分叉子记录还有补抓在途，稍后再删"
+            why = _run_busy_reason(cid)
+            if why:
+                return f"分叉子记录{why}，稍后再删"
+    why = _run_busy_reason(run_id)
+    if why:
+        return f"这条会话{why}，稍后再删"
+    return ""
+
+
+def _delete_run_tree(run_id: str) -> list:
+    """删除一条 Patchbay 记录；主线会连带删掉它全部分叉子记录。
+
+    只动 runs/<id>/ 与内存登记，绝不删除或切换豆包、WB 客户端里的原始会话。
+    """
+    meta = RunMeta.load(os.path.join(ROOT, "runs", run_id), run_id)
+    targets = [run_id]
+    if meta.kind == "discuss":
+        targets.extend(x for x in _direct_children(run_id) if x not in targets)
+    errors = []
+    for target in targets:
+        d = os.path.join(ROOT, "runs", target)
+        if not os.path.isdir(d):
+            continue
+        try:
+            shutil.rmtree(d)
+        except Exception as e:      # 部分失败时仍清理已经删掉的登记
+            errors.append(f"{target}: {e}")
+    removed = [t for t in targets
+               if not os.path.isdir(os.path.join(ROOT, "runs", t))]
+    with LOCK:
+        # 守卫已挡住排队；这里再兜底清掉并发塞进来的目标指令
+        for qname in QUEUES:
+            keep = []
+            for kind, payload in QUEUES[qname]:
+                if isinstance(payload, dict):
+                    pr = str(payload.get("run_id") or "")
+                    key = _pending_key(payload)
+                    hit = pr in removed or any(
+                        key == t or key.startswith(t + "|") for t in removed)
+                    if hit:
+                        if payload.get("pending_key"):
+                            _pending_dec_locked(payload)
+                        continue
+                keep.append((kind, payload))
+            QUEUES[qname][:] = keep
+        released = False
+        for target in removed:
+            RUNS.pop(target, None)
+            RUN_EVENTS.pop(target, None)
+            if RUN_ACTIVE.pop(target, 0):
+                released = True
+            for key in [k for k in PENDING
+                        if k == target or k.startswith(target + "|")]:
+                PENDING.pop(key, None)
+            for key in [k for k in PENDING_LANES if k[0] == target]:
+                PENDING_LANES.pop(key, None)
+        if released:
+            # 兜底：若并发塞进来的 ask 刚登记过 active 计数，唤醒等它的控制线程
+            with RUN_IDLE:
+                RUN_IDLE.notify_all()
+        if STATE.get("run_id") in removed:
+            STATE.update({
+                "status": "未开始", "run_id": "", "turns": [], "speaker": "doubao",
+                "last_output": "", "busy": False, "busy_agent": None,
+                "busy_since": None, "progress": None, "stopping": False,
+                "pending": 0, "auto": False, "auto_rounds": 0,
+                "auto_sign": 0, "auto_stop": None,
+            })
+    # 控制台还握着被删 run 的 store 时一并松开，下一条消息会新开会话
+    if (CORE is not None and getattr(CORE, "store", None) is not None
+            and getattr(CORE.store, "run_id", "") in removed):
+        CORE.store = None
+    if errors:
+        raise RuntimeError("；".join(errors))
+    return removed
+
+
 # 组长（Codex 等外部接入方）凭据：本机文件，删掉即撤销，重启后重新生成。
 LEADER_LABEL = config.LEADER_LABEL
 LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
@@ -734,7 +971,7 @@ LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
 # 老板专属操作：组长可以主持（绑定/续会/点名/读记录），但不能替老板拍板或改环境。
 LEADER_BLOCKED = {
     "/api/new", "/api/stop", "/api/auto", "/api/model",
-    "/api/doubao_mode", "/api/approve",
+    "/api/doubao_mode", "/api/approve", "/api/delete",
 }
 
 
@@ -1060,7 +1297,8 @@ class Worker(threading.Thread):
             box["code"] = 409
             box["run_id"] = e.run_id
         except SessionMissing as e:
-            box["error"] = f"会话可能已失效，请重新选择（{e.lane}）"
+            box["error"] = "会话可能已失效，请重新选择（" \
+                + relay.PERSONA_NAME.get(e.lane, e.lane) + "）"
             box["code"] = 409
         except SessionUnavailable as e:
             box["error"] = str(e)
@@ -1086,7 +1324,8 @@ class Worker(threading.Thread):
             self.set_status(f"会话已被 {e.run_id} 占用，先结束那一场")
             return
         except SessionMissing as e:
-            self.set_status(f"会话可能已失效，请重新选择（{e.lane}）")
+            self.set_status("会话可能已失效，请重新选择（"
+                            + relay.PERSONA_NAME.get(e.lane, e.lane) + "）")
             return
         except Exception as e:
             self.set_status(f"创建失败：{e}")
@@ -2260,6 +2499,77 @@ class Worker(threading.Thread):
         self.set_status("已收口，随时可以接着谈")
 
 
+def _local_version() -> str:
+    """本机版本：优先读仓库 pyproject.toml，读不到时退回内置版本号。"""
+    try:
+        import tomllib
+        path = os.path.join(ROOT, "pyproject.toml")
+        with open(path, "rb") as f:
+            ver = str((tomllib.load(f).get("project") or {}).get("version") or "").strip()
+        return ver or FALLBACK_VERSION
+    except Exception:
+        return FALLBACK_VERSION
+
+
+def _version_key(v: str) -> tuple:
+    """把 v1.2.3 / 1.2.3-beta 归一成可比较的数字元组。"""
+    parts = []
+    for token in re.split(r"[.\-+_]", str(v or "").strip().lstrip("vV")):
+        m = re.match(r"^\d+", token)
+        if not m:
+            break
+        parts.append(int(m.group(0)))
+    return tuple(parts)
+
+
+def _needs_update(current: str, latest: str) -> bool:
+    a, b = _version_key(current), _version_key(latest)
+    n = max(len(a), len(b))
+    a += (0,) * (n - len(a))
+    b += (0,) * (n - len(b))
+    return b > a
+
+
+def _fetch_update(cancel: threading.Event, timeout: int = UPDATE_TIMEOUT) -> dict:
+    """按顺序尝试 version.json / pyproject.toml；cancel 置位时尽快返回。"""
+    last = ""
+    for url in UPDATE_URLS:
+        if cancel.is_set():
+            return {"cancelled": True}
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Patchbay-UpdateCheck/1.0",
+                "Accept": "application/json, text/plain, */*",
+            })
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read(256 * 1024)
+            text = raw.decode("utf-8")
+            notes, link = [], ""
+            if url.endswith(".toml"):
+                import tomllib
+                data = tomllib.loads(text)
+                version = str((data.get("project") or {}).get("version") or "").strip()
+            else:
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise ValueError("bad json")
+                version = str(data.get("version") or "").strip()[:40]
+                raw_notes = data.get("notes") or []
+                if isinstance(raw_notes, str):
+                    raw_notes = [raw_notes]
+                if isinstance(raw_notes, list):
+                    notes = [str(x).strip()[:200] for x in raw_notes if str(x).strip()][:12]
+                link = str(data.get("url") or "").strip()
+                if link and not link.lower().startswith(("http://", "https://")):
+                    link = ""
+            if not version:
+                raise ValueError("no version")
+            return {"version": version, "notes": notes, "url": link, "source": url}
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+    return {"error": last or "无法获取远端版本"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2397,6 +2707,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        global UPDATE_CANCEL, UPDATE_TOKEN
         if not self._local_request_ok():
             self._json({"ok": False, "error": "forbidden origin"}, 403)
             return
@@ -2413,6 +2724,49 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
         except Exception:
             payload = {}
+
+        if path == "/api/update/check":
+            token = str(payload.get("token") or "")[:80]
+            with UPDATE_LOCK:
+                if UPDATE_CANCEL is not None:
+                    UPDATE_CANCEL.set()
+                UPDATE_CANCEL = threading.Event()
+                UPDATE_TOKEN = token
+                cancel = UPDATE_CANCEL
+            ev, box = threading.Event(), {}
+
+            def run():
+                try:
+                    box.update(_fetch_update(cancel))
+                except Exception as e:
+                    box["error"] = str(e)
+                finally:
+                    ev.set()
+
+            threading.Thread(target=run, daemon=True).start()
+            if not ev.wait(UPDATE_TIMEOUT * len(UPDATE_URLS) + 3):
+                self._json({"ok": False, "error": "检查超时", "cancelled": cancel.is_set()})
+                return
+            if cancel.is_set() or box.get("cancelled"):
+                self._json({"ok": False, "cancelled": True})
+                return
+            if box.get("error"):
+                self._json({"ok": False, "error": box["error"]})
+                return
+            current = _local_version()
+            latest = str(box.get("version") or "")
+            self._json({"ok": True, "current": current, "latest": latest,
+                        "update": _needs_update(current, latest),
+                        "notes": box.get("notes") or [], "url": box.get("url") or ""})
+            return
+
+        if path == "/api/update/cancel":
+            token = str(payload.get("token") or "")[:80]
+            with UPDATE_LOCK:
+                if UPDATE_CANCEL is not None and (not token or token == UPDATE_TOKEN):
+                    UPDATE_CANCEL.set()
+            self._json({"ok": True})
+            return
 
         if path == "/api/model":
             target = payload.get("target", "")
@@ -2497,6 +2851,72 @@ class Handler(BaseHTTPRequestHandler):
                     print(f"[rename] {rid} WB 同步{harness}：{box.get('error') or ''}",
                           flush=True)
             self._json({"ok": True, "title": meta.topic, "harness": harness})
+            return
+        elif path == "/api/run/activate":
+            if not FORK:
+                self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
+                return
+            rid = (payload.get("run_id") or "").strip()
+            if (not rid or rid in (".", "..")
+                    or not re.fullmatch(r"[A-Za-z0-9._-]+", rid)):
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            runs_root = os.path.realpath(os.path.join(ROOT, "runs"))
+            rdir = os.path.realpath(os.path.join(runs_root, rid))
+            if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+                self._json({"ok": False, "error": "run 不存在"}, 404)
+                return
+            meta = RunMeta.load(rdir, rid)
+            if meta.kind != "discuss":
+                self._json({"ok": False, "error": "分支子记录不能设为当前会话"}, 409)
+                return
+            if meta.state not in ("running", "frozen", "disputed"):
+                self._json({"ok": False, "error": f"run 当前 {meta.state}，不能恢复"}, 409)
+                return
+            bind = load_bind(rdir)
+            if not any(str(x.get("session_id") or "").strip() for x in bind["lanes"]):
+                self._json({"ok": False, "error": "没有绑定会话，只能回放"}, 409)
+                return
+            allow = bool(payload.get("allow_switch"))
+            with LOCK:
+                active = STATE.get("run_id") or ""
+            if active == rid:
+                self._json({"ok": True, "activated": True, "already": True,
+                            "state": meta.state})
+                return
+            if active and not allow:
+                self._json({"ok": True, "activated": False, "reason": "runs_active",
+                            "state": meta.state})
+                return
+            if not _restore_active_run(rid, allow_switch=allow):
+                self._json({"ok": True, "activated": False, "reason": "runs_active",
+                            "state": meta.state})
+                return
+            self._json({"ok": True, "activated": True, "state": meta.state})
+            return
+        elif path == "/api/delete":
+            rid = (payload.get("run_id") or "").strip()
+            if (not rid or rid in (".", "..")
+                    or not re.fullmatch(r"[A-Za-z0-9._-]+", rid)):
+                self._json({"ok": False, "error": "参数不对"}, 400)
+                return
+            with DELETE_LOCK:
+                runs_root = os.path.realpath(os.path.join(ROOT, "runs"))
+                rdir = os.path.realpath(os.path.join(runs_root, rid))
+                # 目录必须直属于 runs/，挡掉 "."/".." 与 Windows 尾部点号归一化
+                if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+                    self._json({"ok": False, "error": "run 不存在"}, 404)
+                    return
+                reason = _delete_block_reason(rid)
+                if reason:
+                    self._json({"ok": False, "error": reason}, 409)
+                    return
+                try:
+                    deleted = _delete_run_tree(rid)
+                except Exception as e:
+                    self._json({"ok": False, "error": str(e)}, 500)
+                    return
+            self._json({"ok": True, "run_id": rid, "deleted": deleted})
             return
         elif path == "/api/start":
             topic = (payload.get("topic") or "").strip()

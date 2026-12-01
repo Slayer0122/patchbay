@@ -802,9 +802,12 @@ class RunStore:
                     # 快照/互评仍走 _lane_turns，只取该 lane 的模型产出。
                     for t in RunStore.load_turns(root, cid):
                         t_lane = lane if t.get("agent") in ("doubao", "workbuddy") else "host"
-                        out.append(RunStore._turn_view(
+                        view = RunStore._turn_view(
                             t, lane=t_lane, fork_seq=r.get("seq"),
-                            prefix=f"{r.get('seq')}-{t_lane}"))
+                            prefix=f"{r.get('seq')}-{t_lane}")
+                        # 合并视图按 side 把整段对话分回左右两列（host 回合靠它归属）
+                        view["side"] = lane
+                        out.append(view)
                 continue
             if kind not in ("turn", "merge", "conclude"):
                 continue

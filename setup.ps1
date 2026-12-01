@@ -379,11 +379,15 @@ function New-DesktopShortcut([string]$python) {
         $pyw = Join-Path (Split-Path $python -Parent) "pythonw.exe"
         $wsh = New-Object -ComObject WScript.Shell
         $sc = $wsh.CreateShortcut($lnk)
-        if (Test-Path $pyw) {
+        # 统一走 Patchbay.cmd：由它注入 PB_FORK=1，否则快捷方式直启 app.py 会丢分叉/合并
+        $cmd = Join-Path $Root "Patchbay.cmd"
+        if (Test-Path $cmd) {
+            $sc.TargetPath = $cmd
+        } elseif (Test-Path $pyw) {
             $sc.TargetPath = $pyw
             $sc.Arguments = "`"$Root\app.py`""
         } else {
-            $sc.TargetPath = Join-Path $Root "Patchbay.cmd"
+            $sc.TargetPath = $cmd
         }
         $sc.WorkingDirectory = $Root
         $sc.Description = "Patchbay 跳线盘"
@@ -494,12 +498,23 @@ $started = $false
 if (-not (Test-Server $base)) {
     $pyw = Join-Path (Split-Path $py.Exe -Parent) "pythonw.exe"
     if (-not (Test-Path $pyw)) { $pyw = $py.Exe }
-    $startArgs = @{
-        FilePath = $pyw
-        ArgumentList = @("`"$Root\app.py`"")
-        WorkingDirectory = $Root
+    $cmd = Join-Path $Root "Patchbay.cmd"
+    if (Test-Path $cmd) {
+        # 走 Patchbay.cmd 以注入 PB_FORK=1；cmd 内部 start pythonw 后立即退出
+        $startArgs = @{
+            FilePath = "cmd.exe"
+            ArgumentList = @("/c", "`"$cmd`"")
+            WorkingDirectory = $Root
+            WindowStyle = "Hidden"
+        }
+    } else {
+        $startArgs = @{
+            FilePath = $pyw
+            ArgumentList = @("`"$Root\app.py`"")
+            WorkingDirectory = $Root
+        }
+        if ($pyw -eq $py.Exe) { $startArgs["WindowStyle"] = "Hidden" }
     }
-    if ($pyw -eq $py.Exe) { $startArgs["WindowStyle"] = "Hidden" }
     Start-Process @startArgs
     $started = $true
     Write-Host "  正在启动..." -ForegroundColor DarkGray

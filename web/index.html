@@ -71,6 +71,8 @@
   button { background:var(--panel); color:var(--fg); border:1px solid var(--line);
     padding:8px 14px; border-radius:6px; cursor:pointer; font-size:13px; white-space:nowrap; }
   button.primary { background:var(--me); border-color:var(--me); color:#fff; }
+  button.danger { background:#7a3535; border-color:#7a3535; color:#fff; }
+  button.danger:hover { background:#8b3d3d; border-color:#8b3d3d; }
   button:disabled { opacity:.4; cursor:default; }
 
   .bar { padding:10px 16px 8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap;
@@ -96,6 +98,9 @@
   .model-pop .mi:hover { background:#25282d; }
   .model-pop .mi.cur { color:#8fd3ae; }
   .model-pop .mi.cur::after { content:'✓'; float:right; margin-left:8px; }
+  .model-pop .mi.danger { color:#e08a8a; border-top:1px solid #2a2d31;
+    margin-top:4px; padding-top:9px; }
+  .model-pop .mi.danger:hover { background:#2a1d1d; }
   .model-pop .mh { padding:6px 10px 8px; color:#6f7276; font-size:11px; }
   .model-pop .mi.refresh { color:#6f7276; font-size:11px; border-top:1px solid #2a2d31;
     margin-top:4px; flex:0 0 auto; }
@@ -346,6 +351,12 @@
   .lane-busy .spin { width:9px; height:9px; border-radius:50%; border:2px solid #34363a;
     border-top-color:#5fa87f; animation:spin .8s linear infinite; }
   .lane-empty { color:#55585c; font-size:11.5px; padding:8px 10px; }
+  /* 合并后的两列：记录保留可翻阅，但不再接受输入 */
+  .lane-col.ro { cursor:default; }
+  .lane-col.ro:hover { border-color:#26272a; }
+  .lane-ro { padding:6px 8px 2px; text-align:center; font-size:10.5px;
+    color:#5f6267; border-top:1px dashed #2a2d31; }
+  .lineage .tag.merged { color:#d9b26a; border-color:#4a3b2a; background:#26221a; }
 
   footer .quick[hidden] { display:none; }
 
@@ -376,6 +387,9 @@
     font:12.5px/1.6 "Microsoft YaHei UI","Segoe UI",sans-serif; }
   #bcast-input:focus { border-color:#3f444a; }
   #bcast-bar button { height:38px; }
+  /* 双发发送键：与主发送键一致，绿底向上箭头，圆角方形 */
+  #bcast-send { width:38px; padding:0; border-radius:8px; font-size:16px;
+    line-height:1; display:flex; align-items:center; justify-content:center; }
   #bcast-btn.on { background:#26221a; border-color:#4a3b2a; color:#d9b26a; }
 
   /* 每列自带输入：只进该列 */
@@ -386,6 +400,9 @@
   .lane-compose textarea:focus { border-color:#3f444a; }
   .lane-compose textarea:disabled { opacity:.45; }
   .lane-compose button { height:34px; padding:0 12px; border-radius:8px; font-size:12px; }
+  /* 分支列发送键：沿用主发送键的绿底箭头，尺寸配合 34px 输入框做成圆角方形 */
+  .lane-compose button.lane-send { width:34px; padding:0; border-radius:8px; font-size:16px;
+    line-height:1; display:flex; align-items:center; justify-content:center; }
   .bcast-tag { display:block; font-size:10.5px; color:#d9b26a; margin:3px 2px 0; }
 
   /* 只读回放 */
@@ -399,6 +416,10 @@
     background:transparent; color:#6f7276; font-size:13px; line-height:14px;
     visibility:hidden; }
   .item:hover .dots, .item.cur .dots { visibility:visible; }
+  /* 触屏/无 hover 设备没有“悬停才出现”，三点菜单常显，删除入口不至于摸不到 */
+  @media (hover: none), (pointer: coarse) {
+    .item .dots { visibility:visible; }
+  }
   .item .dots:hover { color:#e6e8ea; }
   .item input.rename { flex:1; min-width:0; background:#101113; color:#e9e9ea;
     border:1px solid #3f444a; border-radius:4px; padding:2px 4px;
@@ -419,6 +440,16 @@
   .merge-panel .merge-body { font-size:13px; color:#c8c9cc; line-height:1.8;
     padding:2px 2px 8px; white-space:pre-wrap; }
   .merge-panel .merge-hint { color:#6f7276; font-size:11px; }
+
+  /* 删除会话确认弹窗 */
+  .del-panel { width:460px; }
+  .del-panel .del-title { font-size:13.5px; color:#e6e8ea; line-height:1.7;
+    padding:2px 2px 6px; word-break:break-word; overflow-wrap:anywhere; }
+  .del-panel .del-warn { font-size:12.5px; color:#d9a0a0; line-height:1.8;
+    padding:0 2px 6px; }
+  .del-panel .del-note { font-size:11px; color:#6f7276; line-height:1.7;
+    padding:0 2px 4px; }
+  .del-panel .mem-foot { flex-wrap:wrap; }
 
   /* ---------- 合并点与总结块 ---------- */
   .merge-line { align-self:stretch; display:flex; align-items:center; gap:10px;
@@ -472,7 +503,36 @@
   .help-q[open] summary::before { content:'▾'; }
   .help-q b { color:#dcdee2; font-size:12.5px; }
   .help-q p { margin:5px 0 0 18px; color:#9a9da2; font-size:12px; line-height:1.75; }
-  .help-links { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+  .help-links { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
+  .help-links .help-more { color:#9a9da2; font-size:12px; }
+
+  /* ---------- 检查更新 ---------- */
+  .upd-panel { width:460px; }
+  .upd-body { overflow-y:auto; max-height:62vh; min-height:150px;
+    display:flex; flex-direction:column; }
+  .upd-checking { display:flex; align-items:center; justify-content:center;
+    gap:9px; padding:36px 6px; color:#b9bdc3; font-size:12.5px; }
+  .upd-spin { width:15px; height:15px; flex:0 0 auto; border-radius:50%;
+    border:2px solid #33363b; border-top-color:#5fa87f;
+    animation:spin .9s linear infinite; }
+  .upd-ok { flex-direction:column; gap:9px; padding:30px 6px 32px; }
+  .upd-ok .upd-ver { font-size:18px; color:#8fd3ae; }
+  .upd-ok .upd-hint { font-size:11.5px; color:#6f7276; }
+  .upd-flow { display:flex; flex-direction:column; align-items:center;
+    gap:4px; padding:14px 0 2px; }
+  .upd-label { font-size:11px; color:#6f7276; letter-spacing:.4px; }
+  .upd-current { font-size:15px; color:#b9bdc3; }
+  .upd-arrow { color:#5fa87f; font-size:16px; line-height:1; margin:3px 0; }
+  .upd-latest { font-size:20px; font-weight:600; color:#8fd3ae; }
+  .upd-notes-title { margin:14px 0 6px; font-size:11px; color:#6f7276; }
+  .upd-notes { margin:0; padding:0 0 2px 18px; color:#8b8e93;
+    font-size:12px; line-height:1.8; }
+  .upd-notes li { margin:2px 0; }
+  .upd-err { color:#c98a8a; font-size:12.5px; line-height:1.7;
+    padding:26px 4px; text-align:center; word-break:break-word; }
+  .upd-actions { display:flex; gap:8px; align-items:center; margin-top:12px;
+    padding-top:10px; border-top:1px solid #202225; }
+  .upd-actions .sp { flex:1; }
 
   /* 窄窗：双列转上下 */
   @media (max-width: 520px) {
@@ -505,6 +565,7 @@
     <span><span class="dot" id="dot-workbuddy"></span>小陈</span>
     <button class="model-btn" id="model-workbuddy" data-target="workbuddy" title="切换小陈模型">模型 ▾</button>
     <span class="sep"></span>
+    <button id="update-btn" title="检查是否有新版本">检查更新</button>
     <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
     <button id="help-btn" title="使用说明与反馈入口">帮助</button>
     <span id="chinfo" class="muted"></span>
@@ -544,7 +605,7 @@
       <div id="bcast-bar">
         <textarea id="bcast-input" rows="1"
           placeholder="同时对两边说；Enter 发送，Shift+Enter 换行"></textarea>
-        <button class="primary" id="bcast-send">发</button>
+        <button class="primary" id="bcast-send" title="发送（Enter）" aria-label="发送">↑</button>
         <button id="bcast-close">收起</button>
       </div>
     </div>
@@ -1294,17 +1355,20 @@ async function openPicker() {
   ok.onclick = async () => {
     if (!PICK.doubao || !PICK.workbuddy) return;
     ok.disabled = true;
+    ok.textContent = '创建中...';
     err.textContent = '';
     const bind = {lanes: [
       {lane: 'doubao', session_id: PICK.doubao.id, title: PICK.doubao.title},
       {lane: 'workbuddy', session_id: PICK.workbuddy.id, title: PICK.workbuddy.title},
     ]};
-    const res = await api('/api/session/new', {bind});
+    const res = await api('/api/session/new', {bind})
+      .catch(e => ({ok: false, error: String(e)}));
     if (!res || res.ok === false) {
       const code = (res && res.error) || '';
       err.textContent = code === 'runs_active' ? '有任务在跑，请先停止或等它结束'
         : code === 'session_busy' ? '所选会话已被其它对话占用，请换一条'
         : ('创建失败：' + (code || '未知'));
+      ok.textContent = '创建';
       ok.disabled = !(PICK.doubao && PICK.workbuddy);
       return;
     }
@@ -1418,25 +1482,131 @@ function openRunMenu(r, row, btn) {
   document.querySelectorAll('.model-pop.run-menu').forEach(x => x.remove());
   const pop = el('div', 'model-pop run-menu');
   const rect = btn.getBoundingClientRect();
-  pop.style.left = Math.max(8, Math.min(rect.left - 120, innerWidth - 180)) + 'px';
-  pop.style.top = (rect.bottom + 4) + 'px';
+  pop.style.left = Math.max(8, Math.min(rect.left - 120, innerWidth - 158)) + 'px';
   pop.style.width = '150px';
-  const it = el('div', 'mi', '重命名');
-  it.onclick = (e) => {
+  pop.style.maxWidth = 'calc(100vw - 16px)';
+  const rename = el('div', 'mi', '重命名');
+  rename.onclick = (e) => {
     e.stopPropagation();
-    pop.remove();
+    close();
     startRename(r, row);
   };
-  pop.appendChild(it);
+  pop.appendChild(rename);
+  const del = el('div', 'mi danger', '删除会话');
+  del.onclick = (e) => {
+    e.stopPropagation();
+    close();
+    openDeleteDialog(r);
+  };
+  pop.appendChild(del);
+  // 先量高度再定 top：靠近窗口底部时向上展开，窄窗也不越界
+  pop.style.visibility = 'hidden';
   document.body.appendChild(pop);
+  const ph = pop.getBoundingClientRect().height;
+  let top = rect.bottom + 4;
+  if (top + ph > innerHeight - 8) top = Math.max(8, rect.top - ph - 4);
+  pop.style.top = top + 'px';
+  pop.style.visibility = '';
+  const close = () => {
+    pop.remove();
+    document.removeEventListener('mousedown', off, true);
+    window.removeEventListener('resize', close);
+    window.removeEventListener('scroll', close, true);
+  };
+  const off = (ev) => {
+    if (pop.contains(ev.target)) return;
+    close();
+  };
   setTimeout(() => {
-    const off = (ev) => {
-      if (pop.contains(ev.target)) return;
-      pop.remove();
-      document.removeEventListener('mousedown', off, true);
-    };
     document.addEventListener('mousedown', off, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
   }, 0);
+}
+
+let delMask = null;
+
+function closeDeleteDialog() {
+  if (delMask) { delMask.remove(); delMask = null; }
+}
+
+function resetAfterDelete() {
+  CUR_RUN = null;
+  NEW_PENDING = false;
+  FOLLOW_LIVE = false;    // 停在默认首页；有实时 run 时由「回到当前」按钮主动切回
+  MERGED_VIEW = false;
+  MERGED_BRANCH = false;
+  lastCount = -1;
+  lastSig = null;
+  seen = new Set();
+  optimistic = [];
+  EMPTY_HINT = '在左边选一条会话，或点「新建」组合两边会话开始';
+  setReadOnly(false);
+  chat.innerHTML = '';
+  addDivider('会话已删除');
+  document.getElementById('runid').textContent = '';
+  document.getElementById('golive').hidden = true;
+}
+
+function openDeleteDialog(r) {
+  if (delMask) return;
+  const title = runTitle(r);
+  delMask = el('div', 'mask');
+  const panel = el('div', 'mem-panel del-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '删除会话'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeDeleteDialog;
+  head.appendChild(x);
+  panel.appendChild(head);
+  const body = el('div', 'del-body');
+  body.appendChild(el('div', 'del-title', '确定永久删除「' + title + '」？'));
+  body.appendChild(el('div', 'del-warn',
+    '将删除这条 Patchbay 会话及关联的全部历史记录（回合、分叉、合并与总结），操作不可撤销。'));
+  body.appendChild(el('div', 'del-note',
+    '只删除 Patchbay 内的记录；豆包与 WB 客户端里的原始会话不会被删除或切换。'));
+  panel.appendChild(body);
+  const foot = el('div', 'mem-foot');
+  foot.appendChild(el('span', 'hint', ''));
+  const cancel = el('button', '', '取消');
+  cancel.onclick = closeDeleteDialog;
+  const ok = el('button', 'danger', '永久删除');
+  ok.onclick = async () => {
+    ok.disabled = true;
+    cancel.disabled = true;
+    try {
+      const res = await api('/api/delete', {run_id: r.run_id});
+      if (!res || res.ok === false || res.error) {
+        addSys('删除失败：' + ((res && res.error) || '未知'), true);
+        ok.disabled = false;
+        cancel.disabled = false;
+        return;
+      }
+      const deleted = res.deleted || [r.run_id];
+      closeDeleteDialog();
+      deleted.forEach(id => {
+        delete RUN_CACHE[id];
+        EXPANDED_RUNS.delete(id);
+      });
+      const wasCurrent = !!CUR_RUN && deleted.indexOf(CUR_RUN) >= 0;
+      await loadRuns(false);
+      if (wasCurrent) {
+        resetAfterDelete();
+        addSys('已删除会话「' + title + '」；历史记录已清除。');
+      } else {
+        addSys('已删除会话「' + title + '」');
+      }
+    } catch (e) {
+      addSys('删除失败：' + e, true);
+      ok.disabled = false;
+      cancel.disabled = false;
+    }
+  };
+  foot.appendChild(cancel);
+  foot.appendChild(ok);
+  panel.appendChild(foot);
+  delMask.appendChild(panel);
+  document.body.appendChild(delMask);
 }
 
 function comboParts(r) {
@@ -1558,6 +1728,7 @@ let NEW_PENDING = false;   // 新对话流程中，别把旧 run 又渲染回来
 let FOLLOW_LIVE = true;    // false = 正在翻旧记录，不跟着当前 run 跳
 let SERVER_RUN = null;     // 服务端当前 run，用来识别新开的一段
 let MERGED_VIEW = false;   // 正在看合并视图：实时轮次不要盖掉段序列
+let MERGED_BRANCH = false; // 合并记录的双列只读视图：挡实时平铺，但不挡主输入续写
 let READ_ONLY = false;     // 只读回放：输入与发送全禁用
 let EMPTY_HINT = '在左边选好两边的会话，输入第一条消息开始';
 
@@ -1580,17 +1751,38 @@ async function openRun(runId, fromClick, skipReload) {
     // 点侧栏打开时先刷新 runs 缓存，避免拿旧的 state 判断“是否已合并”
     if (fromClick && !skipReload) await loadRuns(false);
     const d = await api('/api/run?id=' + encodeURIComponent(runId));
-    const mergedView = !!d.merged;
+    const bind = (d.bind || {});
+    const ids = bindIds({bind});
+    const cached = RUN_CACHE[runId] || {};
+    // 重启后服务端没有当前 run：点开有绑定的会话就恢复成当前主线，
+    // 否则分支状态、分叉按钮都拿不到 RUNS 里的数据。
+    // 自动打开（fromClick 为空）只允许在服务端没有 active run 时恢复，避免刷新页面时抢走正在用的会话。
+    let activated = false;
+    let runState = cached.state || '';
+    if ((cached.kind || 'discuss') !== 'direct' && (ids.doubao || ids.workbuddy)) {
+      try {
+        const act = await api('/api/run/activate', {
+          run_id: runId,
+          allow_switch: !!fromClick,
+        });
+        activated = !!(act && act.ok && act.activated);
+        if (activated && act.state) runState = act.state;
+      } catch (e) { /* 恢复失败就按历史记录查看 */ }
+    }
+    const branchView = activated && runState === 'frozen';
+    const mergedView = !!d.merged && !branchView;
     MERGED_VIEW = mergedView;
-    // 只有用户自己点开旧记录时才停止跟随；合并视图要停在段序列上，不跟实时列表抢重绘
-    if (fromClick) FOLLOW_LIVE = mergedView ? false : (runId === SERVER_RUN);
+    if (activated) {
+      SERVER_RUN = runId;
+      FOLLOW_LIVE = true;
+    } else if (fromClick) {
+      // 只有用户自己点开旧记录时才停止跟随；合并视图要停在段序列上，不跟实时列表抢重绘
+      FOLLOW_LIVE = mergedView ? false : (runId === SERVER_RUN);
+    }
     NEW_PENDING = false;
     CUR_RUN = runId;
     lastCount = -1;
     lastSig = null;
-    const bind = (d.bind || {});
-    const ids = bindIds({bind});
-    const cached = RUN_CACHE[runId] || {};
     // bind.lanes 有值 → 恢复绑定（选中该会话）；为空或已合并 → 只读回放
     if (ids.doubao) SEL.doubao = {id: ids.doubao, title: (bind.doubao || {}).title || ''};
     if (ids.workbuddy) SEL.workbuddy = {id: ids.workbuddy, title: (bind.workbuddy || {}).title || ''};
@@ -1600,6 +1792,37 @@ async function openRun(runId, fromClick, skipReload) {
       ? '只读回放：这条分支已合并，记录保留但不能再发送。'
       : '只读回放：这条记录没有绑定会话，不能继续发送。');
     seen = new Set(); optimistic = [];
+    MERGED_BRANCH = false;
+    // 切到别的 run：旧的分支编辑态必须退掉，否则主发送键会误投到旧 lane
+    if (FORK.active && FORK.parentId !== runId) {
+      FORK.active = false;
+      FORK.viewState = '';
+      FORK.branchDrawn = false;
+    }
+    if (branchView) {
+      // 分支视图由下一次轮询的 updateForkUI 渲染；先把合并时间线挡住，避免子 run 被平铺
+      if (!(FORK.active && FORK.parentId === runId)) {
+        chat.innerHTML = '';
+        addDivider('正在恢复分支…');
+      }
+      document.getElementById('runid').textContent = 'run ' + runId;
+      document.getElementById('golive').hidden = true;
+      return;
+    }
+    if (mergedView) {
+      // 合并记录：主线 + 两列只读对话 + 合并总结 + 合并后的续写
+      let turns = d.turns || [];
+      if (d.topic && turns.length && !turns.some(t => t.agent === 'host' || t.agent === 'leader')) {
+        turns = [{id: 'topic-' + runId, agent: 'host', status: 'ok',
+                  output: d.topic, ms: 0, reason: '', prompt: ''}].concat(turns);
+      }
+      MERGED_BRANCH = runId === SERVER_RUN;
+      FORK.branchDrawn = false;
+      renderMergedBranch({run_id: runId, turns}, {live: false});
+      document.getElementById('runid').textContent = 'run ' + runId + ' · 合并记录';
+      document.getElementById('golive').hidden = FOLLOW_LIVE;
+      return;
+    }
     chat.innerHTML = '';
     let turns = d.turns || [];
     // 旧 run 没把老板的话落成回合：用 bind.topic 补一条，对话才是完整的
@@ -1966,7 +2189,11 @@ function forkInfo(s) {
   for (const lane of ['doubao', 'workbuddy']) {
     byLane[lane] = children.find(r => (r.lanes || []).some(l => l.lane === lane)) || null;
   }
-  return {active, children, byLane, mode: active.state === 'frozen'};
+  // frozen=可编辑的分支；running 且已有 merge 回合=合并记录（两列只读保留）
+  const hasMerge = (s.turns || []).some(t => t.kind === 'merge');
+  const mode = active.state === 'frozen' ? 'frozen'
+    : (active.state === 'running' && hasMerge) ? 'merged' : '';
+  return {active, children, byLane, mode, hasMerge};
 }
 
 /* 双列里不走逐字动画：直接落最终文本；在跑的一侧只显示“正在生成…” */
@@ -2070,12 +2297,13 @@ function sendBcast() {
   addSys('已同时发给两边');
 }
 
-function makeLane(info, lane) {
+function makeLane(info, lane, readOnly) {
   const child = info.byLane[lane];
-  const col = el('section', 'lane-col' + (FORK.focus === lane ? ' focus' : ''));
+  const col = el('section', 'lane-col' + (readOnly ? ' ro'
+    : (FORK.focus === lane ? ' focus' : '')));
   col.dataset.lane = lane;
   const head = el('div', 'lane-head');
-  head.appendChild(el('span', 'dot' + (child && child.busy ? ' ok' : '')));
+  head.appendChild(el('span', 'dot' + (!readOnly && child && child.busy ? ' ok' : '')));
   head.appendChild(el('span', '', NAMES[lane]));
   head.appendChild(el('span', 'meta', child ? child.run_id : '等待 lane run'));
   col.appendChild(head);
@@ -2084,7 +2312,9 @@ function makeLane(info, lane) {
   // 生成中也保留已有对话（含老板的提问），只在底部追加忙碌提示，
   // 不能整段替换成「正在生成…」，否则提问和已产出的内容都会消失。
   for (const t of turns) paintLaneTurn(body, t);
-  if (child && child.busy) {
+  if (readOnly) {
+    if (!turns.length) body.appendChild(el('div', 'lane-empty', '没有产出'));
+  } else if (child && child.busy) {
     const busy = el('div', 'lane-busy');
     busy.appendChild(el('span', 'spin'));
     busy.appendChild(el('span', '', '正在生成…'));
@@ -2108,6 +2338,10 @@ function makeLane(info, lane) {
     body.appendChild(el('div', 'lane-empty', child ? '还没有产出' : '这一侧尚未建立 run'));
   }
   col.appendChild(body);
+  if (readOnly) {
+    col.appendChild(el('div', 'lane-ro', '分支已合并，记录只读'));
+    return col;
+  }
 
   // 每列自带输入：只进该列；Enter 发送，Shift+Enter 换行
   const comp = el('div', 'lane-compose');
@@ -2115,7 +2349,9 @@ function makeLane(info, lane) {
   ta.rows = 1;
   ta.placeholder = `只发给${NAMES[lane]}；Enter 发送`;
   ta.value = FORK.drafts[lane] || '';
-  const sendBtn = el('button', '', '发');
+  const sendBtn = el('button', 'primary lane-send', '↑');
+  sendBtn.title = '发送（Enter）';
+  sendBtn.setAttribute('aria-label', '发送');
   const grow = () => {
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 96) + 'px';
@@ -2164,7 +2400,10 @@ function renderForkView(s, firstTime) {
   band.appendChild(el('span', 'mono', info.active.run_id));
   chat.appendChild(band);
 
-  for (const t of (s.turns || [])) paintLaneTurn(chat, t);
+  for (const t of (s.turns || [])) {
+    if (t.kind === 'merge') { addMergeBlock(t); continue; }
+    paintLaneTurn(chat, t);
+  }
   const line = el('div', 'fork-line');
   line.appendChild(el('span', '', '分叉点'));
   chat.appendChild(line);
@@ -2193,6 +2432,106 @@ function renderForkView(s, firstTime) {
   return true;
 }
 
+/* 合并记录：主线 → 分叉点 → 两列只读对话 → 合并总结 → 续写。
+   两列不再提供输入框，但整段历史都按原样保留，方便随时翻阅。 */
+function renderMergedBranch(d, opts) {
+  opts = opts || {};
+  const turns = (d && d.turns) || [];
+  const prevScroll = chat.scrollTop;
+  const atBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120;
+  const firstShow = !FORK.branchDrawn;
+  streamSeq++;                     // 取消未跑完的逐字动画
+  chat.innerHTML = '';
+
+  const band = el('div', 'lineage');
+  band.appendChild(el('span', 'tag merged', '已合并'));
+  band.appendChild(el('span', '', '两侧对话只读保留，可随时翻阅'));
+  band.appendChild(el('span', 'spacer'));
+  band.appendChild(el('span', 'mono', (d && d.run_id) || ''));
+  chat.appendChild(band);
+
+  let laneTurns = [];
+  let lastSide = '';
+  const flushLane = () => {
+    if (!laneTurns.length) return;
+    const seq = laneTurns[0].fork_seq || 0;
+    const line = el('div', 'fork-line');
+    line.appendChild(el('span', '', seq ? `分叉点 F${seq}` : '分叉点'));
+    chat.appendChild(line);
+    const cols = el('div', 'fork-cols');
+    for (const lane of ['doubao', 'workbuddy']) {
+      const col = el('section', 'lane-col ro');
+      col.dataset.lane = lane;
+      const head = el('div', 'lane-head');
+      head.appendChild(el('span', 'dot'));
+      head.appendChild(el('span', '', NAMES[lane]));
+      head.appendChild(el('span', 'meta', (seq ? `F${seq} · ` : '') + '已合并'));
+      col.appendChild(head);
+      const body = el('div', 'lane-body');
+      const list = laneTurns.filter(t => t.side === lane);
+      for (const t of list) paintLaneTurn(body, t);
+      if (!list.length) body.appendChild(el('div', 'lane-empty', '没有产出'));
+      col.appendChild(body);
+      col.appendChild(el('div', 'lane-ro', '分支已合并，记录只读'));
+      cols.appendChild(col);
+    }
+    chat.appendChild(cols);
+    laneTurns = [];
+    lastSide = '';
+  };
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    // 旧后端没有 side：按 lane 顺序补回左右归属（host 回合看同段最近/下一个模型回合）
+    if (t.fork_seq && !t.side) {
+      if (t.lane === 'doubao' || t.lane === 'workbuddy') {
+        t.side = t.lane;
+        lastSide = t.lane;
+      } else if (t.lane === 'host') {
+        for (let j = i + 1; j < turns.length; j++) {
+          const n = turns[j];
+          if (n.kind === 'merge') break;
+          if (n.lane === 'doubao' || n.lane === 'workbuddy') {
+            t.side = n.lane;
+            break;
+          }
+        }
+        if (!t.side && lastSide) t.side = lastSide;
+      }
+    }
+    if (t.kind === 'merge') { flushLane(); addMergeBlock(t); continue; }
+    if (t.side) { laneTurns.push(t); continue; }
+    paintLaneTurn(chat, t);
+  }
+  flushLane();
+  FORK.branchDrawn = true;
+
+  if (opts.live) {
+    const hosted = turns.filter(t => t.agent === 'host' || t.agent === 'leader')
+      .map(t => t.output || '');
+    optimistic = optimistic.filter(txt => {
+      if (hosted.some(o => o.includes(txt))) return false;
+      const row = rowFor('host');
+      row.appendChild(bubble(txt));
+      chat.appendChild(row);
+      return true;
+    });
+  }
+  if (firstShow || atBottom) chat.scrollTop = chat.scrollHeight;
+  else chat.scrollTop = prevScroll;
+}
+
+/* 实时合并视图：/api/run 的段序列比 STATE.turns 多出两列子 run 的完整对话 */
+async function refreshMergedBranch(runId) {
+  let d = null;
+  try {
+    d = await api('/api/run?id=' + encodeURIComponent(runId));
+  } catch (e) { return; }
+  if (!d || !d.merged) return;
+  if (!MERGED_BRANCH || FORK.active || FORK.viewState !== 'merged'
+      || FORK.parentId !== runId || CUR_RUN !== runId) return;
+  renderMergedBranch(d, {live: true});
+}
+
 function updateForkUI(s) {
   FORK.lastState = s;
   const info = forkInfo(s);
@@ -2204,17 +2543,21 @@ function updateForkUI(s) {
     && lanes.length >= 2 && lanes.every(l => !l.busy);
   forkBtn.disabled = !(idle && active.state === 'running');
 
-  const mode = !!info && info.mode;
+  // 只有正在看服务端当前 run 时才驱动实时分支/合并视图；翻旧记录时不要抢屏
+  const onThis = !!info && CUR_RUN === info.active.run_id;
+  const mode = onThis ? info.mode : '';
   const footer = document.querySelector('footer');
-  footer.classList.toggle('branching', mode);
-  document.getElementById('quick').hidden = mode;
+  footer.classList.toggle('branching', mode === 'frozen');
+  document.getElementById('quick').hidden = mode === 'frozen';
   if (!mode) {
-    if (FORK.active) {
+    MERGED_BRANCH = false;
+    if (FORK.active || FORK.branchDrawn) {
       FORK.active = false;
       FORK.viewState = '';
       FORK.loadedKey = {};
       FORK.produced = false;
       FORK.drafts = {doubao: '', workbuddy: ''};
+      FORK.branchDrawn = false;
       closeBcast(false);
       // 合并/取消后回到实时主线：openRun 会把“有 fork 记录的 discuss”标成
       // MERGED_VIEW，如果不在这里清掉，poll 的实时渲染会被一直挡住，
@@ -2224,6 +2567,30 @@ function updateForkUI(s) {
       lastSig = null;
     }
     return false;
+  }
+
+  // 合并记录：两列对话只读保留，主输入框继续可用（同树续写）
+  if (mode === 'merged') {
+    MERGED_BRANCH = true;
+    if (FORK.viewState !== 'merged') {
+      // 从分支态切过来：退出编辑态，主发送键改回发主线
+      FORK.active = false;
+      FORK.viewState = 'merged';
+      FORK.parentId = info.active.run_id;
+      FORK.mergedSig = '';
+      FORK.branchDrawn = false;
+      FORK.loadedKey = {};
+      if (FORK.bcastOpen) closeBcast(false);
+      FORK.compose = {doubao: null, workbuddy: null};
+      syncBcastDisabled();
+    }
+    const sig = (s.turns || []).map(
+      t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
+    if (FORK.mergedSig !== sig) {
+      FORK.mergedSig = sig;
+      refreshMergedBranch(info.active.run_id);
+    }
+    return true;
   }
 
   // 主线自身的 lane 与分叉子 run 的 lane 任一侧在跑，都不允许合并/取消
@@ -2488,8 +2855,9 @@ function openHelp() {
     body.appendChild(d);
   }
   const links = el('div', 'help-links');
+  links.appendChild(el('span', 'help-more', '没找到合适的解决方案？'));
   links.appendChild(spLink('GitHub Issues', 'https://github.com/Slayer0122/patchbay/issues'));
-  links.appendChild(spLink('邮件反馈', 'mailto:507658606@qq.com', true));
+  links.appendChild(spLink('邮件反馈（507658606@qq.com）', 'mailto:507658606@qq.com'));
   body.appendChild(links);
   panel.appendChild(body);
 
@@ -2501,6 +2869,156 @@ function openHelp() {
 }
 
 document.getElementById('help-btn').onclick = openHelp;
+
+/* ---------- 检查更新 ---------- */
+let updMask = null;
+let updAbort = null;
+let updToken = '';
+let updSeq = 0;
+
+function updEsc(e) { if (e.key === 'Escape') closeUpdate(); }
+
+function closeUpdate() {
+  if (!updMask && !updAbort && !updToken) return;
+  if (updMask) { updMask.remove(); updMask = null; }
+  document.removeEventListener('keydown', updEsc);
+  const token = updToken;
+  updToken = '';
+  updSeq++;
+  if (updAbort) {
+    try { updAbort.abort(); } catch (e) {}
+    updAbort = null;
+  }
+  /* 弹窗关了但服务端还在查：带 token 通知它立刻切断，只取消自己那一次 */
+  if (token) {
+    fetch('/api/update/cancel', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token}),
+      keepalive: true,
+    }).catch(() => {});
+  }
+}
+
+function paintUpdateResult(body, d) {
+  const cur = d.current || '?';
+  const latest = d.latest || '?';
+  body.innerHTML = '';
+  if (!d.update) {
+    const box = el('div', 'upd-checking upd-ok');
+    box.appendChild(el('span', 'upd-ver', 'v' + cur));
+    box.appendChild(el('span', 'upd-hint', '已是最新版本，无需更新'));
+    body.appendChild(box);
+  } else {
+    const flow = el('div', 'upd-flow');
+    flow.appendChild(el('span', 'upd-label', '当前版本'));
+    flow.appendChild(el('span', 'upd-current', 'v' + cur));
+    flow.appendChild(el('span', 'upd-arrow', '↓'));
+    flow.appendChild(el('span', 'upd-label', '最新版本'));
+    flow.appendChild(el('span', 'upd-latest', 'v' + latest));
+    body.appendChild(flow);
+    const notes = Array.isArray(d.notes) ? d.notes : [];
+    if (notes.length) {
+      body.appendChild(el('div', 'upd-notes-title', '主要更新'));
+      const ul = el('ul', 'upd-notes');
+      notes.forEach(n => ul.appendChild(el('li', '', String(n))));
+      body.appendChild(ul);
+    }
+  }
+  /* 已是最新版本时不放底部按钮：右上角已有关闭，避免上下两个「关闭」 */
+  if (!d.update) return;
+  const foot = el('div', 'upd-actions');
+  foot.appendChild(el('span', 'sp'));
+  if (d.url) foot.appendChild(spLink('查看更新', d.url));
+  const close = el('button', '', '稍后');
+  close.onclick = closeUpdate;
+  foot.appendChild(close);
+  body.appendChild(foot);
+}
+
+function paintUpdateError(body, msg) {
+  body.innerHTML = '';
+  body.appendChild(el('div', 'upd-err', msg));
+  const foot = el('div', 'upd-actions');
+  foot.appendChild(el('span', 'sp'));
+  const retry = el('button', '', '重试');
+  retry.onclick = () => runUpdateCheck(body);
+  foot.appendChild(retry);
+  const close = el('button', '', '关闭');
+  close.onclick = closeUpdate;
+  foot.appendChild(close);
+  body.appendChild(foot);
+}
+
+async function runUpdateCheck(body) {
+  if (!updMask) return;
+  const seq = ++updSeq;
+  const ctrl = new AbortController();
+  updAbort = ctrl;
+  const token = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  updToken = token;
+
+  body.innerHTML = '';
+  const box = el('div', 'upd-checking');
+  box.appendChild(el('span', 'upd-spin'));
+  box.appendChild(el('span', '', '正在检查更新…'));
+  body.appendChild(box);
+  const foot = el('div', 'upd-actions');
+  foot.appendChild(el('span', 'sp'));
+  const cancel = el('button', '', '取消');
+  cancel.onclick = closeUpdate;
+  foot.appendChild(cancel);
+  body.appendChild(foot);
+
+  let d = null;
+  let failed = '';
+  try {
+    const r = await fetch('/api/update/check', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({token}),
+      signal: ctrl.signal,
+    });
+    d = await r.json();
+  } catch (e) {
+    failed = (e && e.name === 'AbortError')
+      ? '检查已取消'
+      : '检查失败：' + ((e && e.message) || '网络错误');
+  }
+  if (seq !== updSeq || !updMask) return;
+  updAbort = null;
+  updToken = '';
+  if (failed) { paintUpdateError(body, failed); return; }
+  if (!d) { paintUpdateError(body, '检查失败：响应为空'); return; }
+  if (d.cancelled) { paintUpdateError(body, '检查已取消'); return; }
+  if (d.ok === false) { paintUpdateError(body, d.error || '检查失败'); return; }
+  paintUpdateResult(body, d);
+}
+
+function openUpdate() {
+  if (updMask) return;
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel upd-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '检查更新'));
+  head.appendChild(el('span', 'sub', '比对本地与远端版本'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeUpdate;
+  head.appendChild(x);
+  const body = el('div', 'upd-body');
+  panel.appendChild(head);
+  panel.appendChild(body);
+  mask.appendChild(panel);
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closeUpdate(); });
+  document.body.appendChild(mask);
+  updMask = mask;
+  document.addEventListener('keydown', updEsc);
+  runUpdateCheck(body);
+}
+
+document.getElementById('update-btn').onclick = openUpdate;
 
 /* ---------- 主循环 ---------- */
 let lastCount = -1;
@@ -2556,18 +3074,25 @@ async function poll() {
     const liveRun = s.run_id || '';
     if (!NEW_PENDING && liveRun && liveRun !== SERVER_RUN) {
       SERVER_RUN = liveRun;
-      if (FOLLOW_LIVE) { CUR_RUN = liveRun; lastCount = -1; }
+      if (FOLLOW_LIVE) {
+        CUR_RUN = liveRun;
+        MERGED_VIEW = false;    // 跟到实时主线时不能停在上一条的合并视图
+        MERGED_BRANCH = false;
+        lastCount = -1;
+      }
       loadRuns(false);
     }
     if (!NEW_PENDING && FOLLOW_LIVE && liveRun && liveRun !== CUR_RUN) {
       CUR_RUN = liveRun;
+      MERGED_VIEW = false;
+      MERGED_BRANCH = false;
       lastCount = -1;
       loadRuns(false);
     }
     // 只有正在看当前 run 时才跟着实时渲染；翻旧记录时不打扰。
     // 回合数不变但内容变了（例如超时回合被自动补抓）也要重绘。
     const sig = s.turns.map(t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
-    if (!FORK.active && !MERGED_VIEW && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
+    if (!FORK.active && !MERGED_VIEW && !MERGED_BRANCH && !NEW_PENDING && s.run_id && s.run_id === CUR_RUN &&
         (s.turns.length !== lastCount || sig !== lastSig)) {
       const grew = lastCount >= 0;
       lastCount = s.turns.length;
@@ -2583,7 +3108,8 @@ async function poll() {
       });
       chat.scrollTop = chat.scrollHeight;
     }
-    if (!FORK.active && !MERGED_VIEW && (!s.run_id || s.run_id === CUR_RUN)) {
+    if (!FORK.active && (!MERGED_VIEW || MERGED_BRANCH)
+        && (!s.run_id || s.run_id === CUR_RUN)) {
       renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
     }
   } catch (e) { /* 服务没起就静默 */ }
@@ -2683,6 +3209,7 @@ async function startNewChat() {
   NEW_PENDING = true;
   FOLLOW_LIVE = true;
   MERGED_VIEW = false;
+  MERGED_BRANCH = false;
   document.getElementById('golive').hidden = true;
   document.getElementById('runid').textContent = '';
   chat.innerHTML = '';
@@ -2740,6 +3267,7 @@ document.addEventListener('mousedown', (e) => {
 document.getElementById('golive').onclick = () => {
   FOLLOW_LIVE = true;
   MERGED_VIEW = false;
+  MERGED_BRANCH = false;
   document.getElementById('golive').hidden = true;
   if (SERVER_RUN) {
     CUR_RUN = SERVER_RUN;
