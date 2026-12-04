@@ -320,6 +320,90 @@ class WorkBuddyAdapter(Adapter):
             raw_ref="", extra={"reason": reason},
         )
 
+    # WorkBuddy 自己保存的会话数据：虚拟列表卸载、折叠块、渲染改动都不影响。
+    # 每条 request 含完整提问、回答文本块、state（completed/cancelled/…）和时间戳。
+    API_REQUESTS_JS = """async () => {
+      try {
+        const c = window.wb && window.wb.conversations;
+        if (!c || typeof c.get !== 'function') return {error: 'no_wb'};
+        const h = await c.get(c.currentId);
+        if (!h || typeof h.requests !== 'function') return {error: 'no_requests'};
+        const r = await h.requests();
+        const items = ((r && r.items) || []).map(it => {
+          const u = ((it.userMessage && it.userMessage.content) || [])
+            .map(b => (b && b.text) || '').join('\\n');
+          const blocks = (it.assistantMessage && it.assistantMessage.content) || [];
+          const texts = blocks.filter(b => (b && b.type) === 'text');
+          return {
+            id: it.id || '',
+            ts: it.timestamp || 0,
+            finish: it.finishTimestamp || it.completedAt || 0,
+            state: it.state || '',
+            user: u,
+            answer: texts.map(b => b.text || '').filter(Boolean).join('\\n\\n'),
+            message_ids: texts.map(b => b.messageId || '').filter(Boolean),
+          };
+        });
+        return {items};
+      } catch (e) { return {error: String(e)}; }
+    }"""
+
+    @classmethod
+    def _api_items(cls, page):
+        try:
+            data = page.evaluate(cls.API_REQUESTS_JS)
+        except Exception:
+            return []
+        if not isinstance(data, dict) or data.get("error"):
+            return []
+        return data.get("items") or []
+
+    @classmethod
+    def _api_match(cls, page, prompt, after_ts=0.0, occurrence=0):
+        """按提问文本找已完成回答；同一句话问过多次时取第 occurrence 条（按时间升序）。"""
+        key = _plain(prompt)[:16]
+        if not key:
+            return None
+        hits = []
+        for it in cls._api_items(page):
+            if it.get("state") != "completed":
+                continue
+            ts = float(it.get("ts") or 0) / 1000.0
+            if after_ts and ts and ts < after_ts - 2:
+                continue
+            if key not in _plain(it.get("user") or ""):
+                continue
+            if not (it.get("answer") or "").strip():
+                continue
+            hits.append(it)
+        if not hits:
+            return None
+        hits.sort(key=lambda x: float(x.get("ts") or 0))
+        return hits[min(max(0, occurrence), len(hits) - 1)]
+
+    def fetch(self, prompt: str, prior_prompts=None, wait: float = 8.0) -> str:
+        """只读补抓：从 WorkBuddy 会话数据取回答，不发消息、不切会话、不读 DOM。"""
+        try:
+            page = self._connect()
+        except Exception:
+            return ""
+        key = _plain(prompt)[:16]
+        occurrence = sum(
+            1 for p in (prior_prompts or [])
+            if key and _plain(p)[:16] == key
+        )
+        deadline = time.time() + max(0.0, wait)
+        while True:
+            try:
+                hit = self._api_match(page, prompt, occurrence=occurrence)
+            except Exception:
+                hit = None
+            if hit:
+                return (hit.get("answer") or "").strip()
+            if time.time() >= deadline:
+                return ""
+            time.sleep(0.6)
+
     # ---------- 回答 ----------
     def ask(self, prompt: str, timeout: int = 0, on_progress=None, should_stop=None) -> Turn:
         timeout = timeout or self.default_timeout
@@ -386,6 +470,9 @@ class WorkBuddyAdapter(Adapter):
         frame_id = ""
         finish_ts = 0.0
         done_ts = 0.0
+        api_src = ""
+        api_req = ""
+        api_tick = 0
         while time.time() < deadline:
             if should_stop and should_stop():
                 ok = self.stop(page)
@@ -405,6 +492,22 @@ class WorkBuddyAdapter(Adapter):
                     on_progress(self._progress(st, int((time.time() - t0_ts) * 1000)))
                 except Exception:
                     pass
+            # DOM 迟迟给不出完成信号时（虚拟列表卸载、折叠块被过滤、类名变动），
+            # 直接读 WorkBuddy 自己的会话数据，别等到 15 分钟超时才报抓不到。
+            api_tick += 1
+            if api_tick % 20 == 0 and (time.time() - echoed_ts) > 10:
+                try:
+                    hit = self._api_match(page, prompt, after_ts=sent_ts)
+                except Exception:
+                    hit = None
+                if hit:
+                    reply = (hit.get("answer") or "").strip()
+                    if reply:
+                        frame_id = (hit.get("message_ids") or [""])[-1]
+                        api_src = "workbuddy_api"
+                        api_req = hit.get("id") or ""
+                        finish_ts = done_ts = time.time()
+                        break
             # 必须是发送之后新长出来的回答帧，旧帧里的内容一律不要
             if not st.get("id") or st.get("id") == (frame_before.get("id") or ""):
                 continue
@@ -433,6 +536,19 @@ class WorkBuddyAdapter(Adapter):
         done_ts = done_ts or time.time()
 
         if not reply:
+            # 超时兜底：DOM 没等到完成帧，但会话数据里可能已经写完了
+            try:
+                hit = self._api_match(page, prompt, after_ts=sent_ts)
+            except Exception:
+                hit = None
+            if hit:
+                reply = (hit.get("answer") or "").strip()
+                if reply:
+                    frame_id = (hit.get("message_ids") or [""])[-1]
+                    api_src = "workbuddy_api"
+                    api_req = hit.get("id") or ""
+                    finish_ts = done_ts = time.time()
+        if not reply:
             return self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增回复")
         base = finish_ts or done_ts
         return Turn(
@@ -447,8 +563,9 @@ class WorkBuddyAdapter(Adapter):
                 "settle_ms": int((done_ts - base) * 1000),
                 "capture": {
                     "v": 2,
-                    "src": "workbuddy",
+                    "src": api_src or "workbuddy",
                     "frame_id": frame_id,
+                    "request_id": api_req,
                     "md_len": len(reply),
                     "has_table": extract.has_table(reply),
                     "has_code": extract.has_code(reply),
@@ -613,13 +730,21 @@ class WorkBuddyAdapter(Adapter):
             return ""
 
     def session_exists(self, sid) -> bool:
-        """只读校验：conversations.get(id) 不切会话，用于创建 run 之前。"""
+        """只读校验：conversations.get(id) 不切会话，用于创建 run 之前。
+
+        新版 WB 返回的是会话句柄，id/title 在 c.info 里，不再平铺在顶层；
+        只认 id 匹配，避免把别的会话句柄误判成存在。
+        """
         page = self._connect()
         try:
             return bool(page.evaluate("""async (sid) => {
                 try {
                     const c = await window.wb.conversations.get(String(sid));
-                    return !!(c && (c.id || c.title));
+                    if (!c) return false;
+                    const meta = c.info || c;
+                    if (!meta) return false;
+                    if (meta.id) return String(meta.id) === String(sid);
+                    return !!meta.title;
                 } catch (e) { return false; }
             }""", str(sid)))
         except Exception:

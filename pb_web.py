@@ -634,10 +634,13 @@ def _public_runs() -> list:
         snaps = [(rid, rec["kind"], rec["state"], bool(rec["busy"]),
                   rec.get("parent_id"),
                   {name: (bool(lane.get("busy")), int(lane.get("pending", 0)))
-                   for name, lane in rec["lanes"].items()})
+                   for name, lane in rec["lanes"].items()},
+                  rec.get("busy_agent"), rec.get("busy_since"),
+                  rec.get("progress"))
                  for rid, rec in RUNS.items()]
     rows = []
-    for rid, kind, state, busy, parent_id, lane_state in snaps:
+    for (rid, kind, state, busy, parent_id, lane_state,
+         busy_agent, busy_since, progress) in snaps:
         if not active:
             continue
         if rid != active and (kind != "direct" or parent_id != active
@@ -651,6 +654,9 @@ def _public_runs() -> list:
             "kind": kind,
             "state": state,
             "busy": busy,
+            "busy_agent": busy_agent,
+            "busy_since": busy_since,
+            "progress": progress,
             "lanes": [{
                 "lane": name,
                 "busy": lane_state.get(name, (False, 0))[0],
@@ -1495,10 +1501,6 @@ class Worker(threading.Thread):
             if not text:
                 self.set_status("输入一句话开始新对话")
                 return False
-            if FORK and target:
-                self._ask_direct(target, (say + text) if leader else text,
-                                 pending_key=pending_key)
-                return True
             _sync_active()
             self.store = RunStore(ROOT)
             self.store.bind({
@@ -1536,18 +1538,16 @@ class Worker(threading.Thread):
                                  store=self.store, pending_key=pending_key)
             return True
 
-        # @某人 = 单聊：跳过模板包装，只发给他，另一个模型不动
+        # @某人 = 单聊：只让被点名的一侧回答，但记录仍写进当前研讨会（不新建私聊 run）
         if target:
             text = direct_text.strip()
             if not text:
                 self.set_status(f"@{target} 后面没有内容")
                 return False
-            if FORK:
-                self._ask_direct(target, (say + text) if leader else text,
-                                 pending_key=pending_key, agent=host_agent)
-                return True
             self._host_turn(say + raw_all, agent=host_agent)
-            self._ask_now(target, (say + text) if leader else text, direct=True)
+            self._submit_ask(target, (say + text) if leader else text,
+                             store=self.store, direct=True,
+                             pending_key=pending_key)
             return True
         if FORK and self.store is not None:
             meta = RunMeta.load(self.store.dir, self.store.run_id)
@@ -1574,38 +1574,6 @@ class Worker(threading.Thread):
             return False
         self._submit_ask(who, text, store=self.store, pending_key=pending_key)
         return True
-
-    def _ask_direct(self, target, text, pending_key="", agent="host"):
-        """私聊独立成 run（W6）：自己的目录/流水/bind，主线 turns 不沾。"""
-        parent = self.store
-        now = time.strftime("%Y-%m-%dT%H:%M:%S")
-        topic = (text or "").strip()[:120]
-        run = RunStore(ROOT)
-        if run.meta is not None:
-            run.meta.kind = "direct"
-            run.meta.parent_id = parent.run_id if parent is not None else None
-            # 私聊不是分叉点，0 表示非 fork 派生，避免与真实 fork_seq 相撞
-            run.meta.fork_seq = 0
-            run.meta.origin_lane = target
-            run.meta.topic = topic
-            run.meta.updated_at = now
-            run.meta.save(run.dir)
-        sid = self._bound_sid(parent, target) if parent is not None else ""
-        title = ""
-        if parent is not None:
-            for item in load_bind(parent.dir)["lanes"]:
-                if item["lane"] == target:
-                    title = item.get("title") or ""
-        run.bind({
-            "topic": topic, "at": now, "ts": int(time.time()),
-            "lanes": [{"lane": target, "session_id": sid, "title": title}],
-            "broadcast_shared": [],
-        })
-        _ensure_run(run.run_id, run)
-        self.set_status(f"私聊 {target} · run={run.run_id}")
-        self._host_turn(text, agent=agent, store=run, echo=False)
-        self._submit_ask(target, text, store=run, direct=True,
-                         pending_key=pending_key)
 
     def on_new(self):
         """新对话：清空实时会话（V2 起不再触发复盘）。"""
@@ -1652,6 +1620,24 @@ class Worker(threading.Thread):
             if "started_at" not in q and cur.get("started_at"):
                 q["started_at"] = cur["started_at"]
             STATE["progress"] = q
+
+    def _set_run_progress(self, rid, name, token, p):
+        """私聊独立 run 的思考进度：与主线同一套结构，写进 RUNS 记录。"""
+        with LOCK:
+            rec = RUNS.get(rid)
+            if rec is None or rec.get("busy_agent") != name or rec.get("stopping"):
+                return
+            cur = rec.get("progress") or {}
+            if cur.get("token") and cur["token"] != token:
+                return
+            q = dict(p or {})
+            q["agent"] = name
+            q["token"] = token
+            q["updated_at"] = time.time()
+            q["steps"] = (q.get("steps") or [])[:5]
+            if "started_at" not in q and cur.get("started_at"):
+                q["started_at"] = cur["started_at"]
+            rec["progress"] = q
 
     def _submit_ask(self, name, text, *, store=None, direct=False, quiet=False,
                     persist=True, timeout=0, timing=True, pending_key=""):
@@ -1742,6 +1728,12 @@ class Worker(threading.Thread):
                         RUNS[run_store.run_id] = rec
                     rec.update({"busy": True, "busy_agent": name,
                                 "busy_since": started,
+                                "progress": {
+                                    "agent": name, "token": token,
+                                    "started_at": started, "phase": "waiting",
+                                    "label": "准备中", "step": "", "steps": [],
+                                    "source": "fallback", "updated_at": started,
+                                },
                                 "status": f"{name} 正在生成…"})
                     lane_rec = rec["lanes"].setdefault(
                         name, {"busy": False, "pending": 0})
@@ -1790,7 +1782,10 @@ class Worker(threading.Thread):
                                 )
 
                 def on_progress(p):
-                    self._set_progress(name, token, p)
+                    if independent:
+                        self._set_run_progress(run_store.run_id, name, token, p)
+                    else:
+                        self._set_progress(name, token, p)
 
                 send_text = text
                 if not quiet:
@@ -2021,7 +2016,7 @@ class Worker(threading.Thread):
         except Exception:
             return
         name = raw.get("agent", "")
-        if name != "doubao":
+        if name not in LANE_NAMES:
             return
         if raw.get("status") != "timeout" or (raw.get("output") or "").strip():
             return
@@ -2698,9 +2693,18 @@ class Handler(BaseHTTPRequestHandler):
             if not rid:
                 self._json({"ok": False, "error": "缺 id"}, 400)
                 return
+            # RunStore 构造会建目录：先确认 run 真存在，避免读错 id 也留下空记录
+            if (not re.fullmatch(r"[A-Za-z0-9._-]+", rid)
+                    or not os.path.isdir(os.path.join(ROOT, "runs", rid))):
+                self._json({"ok": False, "error": "not found"}, 404)
+                return
             bind = load_bind(os.path.join(ROOT, "runs", rid))
+            meta = RunMeta.load(os.path.join(ROOT, "runs", rid), rid)
             view = RunStore.load_merged_view(ROOT, rid)
             self._json({"ok": True, "run_id": rid, "bind": bind_sessions(bind),
+                        "kind": meta.kind, "state": meta.state,
+                        "origin_lane": meta.origin_lane,
+                        "parent_id": meta.parent_id, "fork_seq": meta.fork_seq,
                         "topic": bind.get("topic") or "",
                         "turns": view["turns"], "merged": view["merged"]})
             return
@@ -3082,10 +3086,24 @@ class Handler(BaseHTTPRequestHandler):
                     if PENDING.get(data["pending_key"], 0) > 0:
                         self._json({"ok": False, "error": "该 run 已有一条指令在排队"}, 409)
                         return
+                    # 只有目标 lane 真的在忙（或前面已有定向指令）才需要等；
+                    # 空闲时这条会立即发出，统一回 queued=True 会让界面误报“已排队”。
+                    lane = ""
+                    if rid and rid != active:
+                        lane = (m.origin_lane
+                                if m.origin_lane in LANE_NAMES else "doubao")
+                    elif lane_hint:
+                        lane = lane_hint
+                    if not lane:
+                        # 主线：首条固定发给 workbuddy，之后交给当前说话人
+                        lane = ("workbuddy" if (not active or not STATE["turns"])
+                                else (STATE["speaker"] or "workbuddy"))
+                    waiting = (LANE_OCCUPY.get(lane, 0) > 0
+                               or _lane_queue_has_ask_locked(lane))
                     _pending_inc_locked(data)
                     QUEUES["control"].append(("next", data))
                     QCOND.notify_all()
-                self._json({"ok": True, "queued": True}, 202)
+                self._json({"ok": True, "queued": waiting}, 202)
                 return
             if not CMD.empty():
                 self._json({"ok": False, "error": "已有一条指令在排队"}, 409)
@@ -3201,8 +3219,8 @@ class Handler(BaseHTTPRequestHandler):
 DESK_LOG = str(config.RUNTIME_DIR / "desk.log")
 WATCHDOG = {"started": False}
 RECOVER = {}             # "run_id/tid" -> {"tries", "next", "first", "gave_up"}
-RECOVER_MAX = 60         # 单条最多试 60 次
-RECOVER_TTL = 30 * 60    # 超过 30 分钟不再试
+RECOVER_MAX = 90         # 单条最多试 90 次
+RECOVER_TTL = 90 * 60    # 90 分钟内都还有机会补回来
 
 
 def _desk_log(msg):
@@ -3242,9 +3260,9 @@ def _desk_watchdog():
 
 
 def _recover_watchdog():
-    """定时扫描当前 run：豆包回合超时且没文本时，自动从页面补抓。
+    """定时扫描当前 run：任一侧回合超时且没文本时，自动从页面补抓。
 
-    ask() 在 15 分钟到期才落盘，所以这里补的是“回答其实已经生成、
+    ask() 到期才落盘，所以这里补的是“回答其实已经生成、
     只是当时没匹配上”的那一类。补抓走 Worker 队列，不并发操作页面。
     """
     while True:
@@ -3259,7 +3277,7 @@ def _recover_watchdog():
                 continue
             now = time.time()
             for t in reversed(turns):     # 最新的超时回合最可能还在页面上
-                if t.get("agent") != "doubao":
+                if t.get("agent") not in LANE_NAMES:
                     continue
                 if t.get("status") != "timeout" or (t.get("output") or "").strip():
                     continue
@@ -3278,7 +3296,7 @@ def _recover_watchdog():
                 st["tries"] += 1
                 st["next"] = now + (15 if st["tries"] <= 8 else 60)
                 with LOCK:
-                    STATE["status"] = f"豆包上一条超时，正在自动补抓 {t.get('id')}…"
+                    STATE["status"] = f"上一条超时，正在自动补抓 {t.get('id')}…"
                 CMD.put(("recover", {"run_id": rid, "tid": t.get("id")}))
                 break
         except Exception:

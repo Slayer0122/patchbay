@@ -1532,6 +1532,7 @@ function closeDeleteDialog() {
 
 function resetAfterDelete() {
   CUR_RUN = null;
+  CUR_RUN_LANE = '';
   NEW_PENDING = false;
   FOLLOW_LIVE = false;    // 停在默认首页；有实时 run 时由「回到当前」按钮主动切回
   MERGED_VIEW = false;
@@ -1632,9 +1633,18 @@ function comboFull(r) {
   return comboParts(r).map(x => NAMES[x.lane] + '「' + x.t + '」').join(' × ');
 }
 
+// 切换当前 run 后立刻刷新侧栏高亮：openRun 是异步的，只改 CUR_RUN 不会重绘列表，
+// 以前要再点一次（触发 loadRuns）才会变绿。
+function markCurrentRun() {
+  document.querySelectorAll('#list-runs .item[data-run-id]').forEach(row => {
+    row.classList.toggle('cur', row.dataset.runId === CUR_RUN);
+  });
+}
+
 function runRow(r, depth, kids) {
   const row = el('div', 'item' + (r.run_id === CUR_RUN ? ' cur' : '')
     + (depth ? ' child' : ''));
+  row.dataset.runId = r.run_id;
   if (kids && kids.length) {
     const caret = el('button', 'caret', EXPANDED_RUNS.has(r.run_id) ? '▾' : '▸');
     caret.title = '展开/收起分叉子项';
@@ -1724,6 +1734,7 @@ async function loadRuns(autoOpen) {
 }
 
 let CUR_RUN = null;
+let CUR_RUN_LANE = '';     // 当前打开的是私聊记录时固定投递的 lane（分叉双列走 sendFork，不计）
 let NEW_PENDING = false;   // 新对话流程中，别把旧 run 又渲染回来
 let FOLLOW_LIVE = true;    // false = 正在翻旧记录，不跟着当前 run 跳
 let SERVER_RUN = null;     // 服务端当前 run，用来识别新开的一段
@@ -1754,6 +1765,7 @@ async function openRun(runId, fromClick, skipReload) {
     const bind = (d.bind || {});
     const ids = bindIds({bind});
     const cached = RUN_CACHE[runId] || {};
+    directSig = turnsSig(d.turns);
     // 重启后服务端没有当前 run：点开有绑定的会话就恢复成当前主线，
     // 否则分支状态、分叉按钮都拿不到 RUNS 里的数据。
     // 自动打开（fromClick 为空）只允许在服务端没有 active run 时恢复，避免刷新页面时抢走正在用的会话。
@@ -1781,8 +1793,12 @@ async function openRun(runId, fromClick, skipReload) {
     }
     NEW_PENDING = false;
     CUR_RUN = runId;
+    CUR_RUN_LANE = (d.kind === 'direct' && !(d.fork_seq > 0)
+                    && (d.origin_lane === 'doubao' || d.origin_lane === 'workbuddy'))
+      ? d.origin_lane : '';
     lastCount = -1;
     lastSig = null;
+    markCurrentRun();
     // bind.lanes 有值 → 恢复绑定（选中该会话）；为空或已合并 → 只读回放
     if (ids.doubao) SEL.doubao = {id: ids.doubao, title: (bind.doubao || {}).title || ''};
     if (ids.workbuddy) SEL.workbuddy = {id: ids.workbuddy, title: (bind.workbuddy || {}).title || ''};
@@ -3025,6 +3041,23 @@ let lastCount = -1;
 let lastSig = null;   // 回合内容指纹：补抓文本写回后状态不变，也要重绘
 let lastAutoStop = null;   // 自动模式的停止原因只提示一次
 let lastWatch = Date.now();
+let directSig = '';        // 私聊记录已渲染的回合指纹
+let directSentAt = 0;      // 最近一次在私聊记录里发送的时间
+
+function turnsSig(turns) {
+  return (turns || []).map(
+    t => t.id + ':' + t.status + ':' + (t.output || '').length).join('|');
+}
+
+// 私聊记录不跟随主线 turns，发送后单独看这一条 run 有没有新回合并重绘
+async function refreshCurrentDirect() {
+  if (!CUR_RUN || !CUR_RUN_LANE) return;
+  try {
+    const d = await api('/api/run?id=' + encodeURIComponent(CUR_RUN));
+    if (turnsSig(d.turns) === directSig) return;
+    await openRun(CUR_RUN, false, true);
+  } catch (e) { /* 读不到就等下一次 */ }
+}
 async function poll() {
   let delay = 700;
   try {
@@ -3032,6 +3065,10 @@ async function poll() {
     STATE_SNAP = s;
     if (NEW_PENDING && !s.run_id) NEW_PENDING = false;
     if (s.busy || (s.pending || 0) > 0) delay = 300;
+    if (CUR_RUN_LANE) {
+      const rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
+      if (rec && rec.busy) delay = 300;   // 私聊生成中同样高频刷新思考进度
+    }
     if (FOLLOW_LIVE) {
       document.getElementById('runid').textContent = s.run_id ? 'run ' + s.run_id : '';
     }
@@ -3076,6 +3113,7 @@ async function poll() {
       SERVER_RUN = liveRun;
       if (FOLLOW_LIVE) {
         CUR_RUN = liveRun;
+        CUR_RUN_LANE = '';
         MERGED_VIEW = false;    // 跟到实时主线时不能停在上一条的合并视图
         MERGED_BRANCH = false;
         lastCount = -1;
@@ -3084,10 +3122,20 @@ async function poll() {
     }
     if (!NEW_PENDING && FOLLOW_LIVE && liveRun && liveRun !== CUR_RUN) {
       CUR_RUN = liveRun;
+      CUR_RUN_LANE = '';
       MERGED_VIEW = false;
       MERGED_BRANCH = false;
       lastCount = -1;
       loadRuns(false);
+    }
+    // 私聊记录：发送后两分钟内或该 run 还在生成时，检查有没有新回合
+    if (!NEW_PENDING && CUR_RUN && CUR_RUN_LANE) {
+      const rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
+      const laneBusy = !!(rec && (rec.busy
+        || (rec.lanes || []).some(l => l.busy || (l.pending || 0) > 0)));
+      if (laneBusy || Date.now() - directSentAt < 120000) {
+        await refreshCurrentDirect();
+      }
     }
     // 只有正在看当前 run 时才跟着实时渲染；翻旧记录时不打扰。
     // 回合数不变但内容变了（例如超时回合被自动补抓）也要重绘。
@@ -3108,19 +3156,25 @@ async function poll() {
       });
       chat.scrollTop = chat.scrollHeight;
     }
-    if (!FORK.active && (!MERGED_VIEW || MERGED_BRANCH)
-        && (!s.run_id || s.run_id === CUR_RUN)) {
-      renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
+    if (!FORK.active && (!MERGED_VIEW || MERGED_BRANCH)) {
+      if (!s.run_id || s.run_id === CUR_RUN) {
+        renderPending(s.busy ? s.busy_agent : null, s.busy_since, s.progress);
+      } else if (CUR_RUN_LANE) {
+        const rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
+        renderPending(rec && rec.busy ? rec.busy_agent : null,
+                      rec ? rec.busy_since : null, rec ? rec.progress : null);
+      }
     }
   } catch (e) { /* 服务没起就静默 */ }
   setTimeout(poll, delay);
 }
 
-function post(path, obj) {
+function post(path, obj, onOk) {
   api(path, obj).then(r => {
     if (!r) return;
     if (r.ok === false) addSys('没发出去：' + (r.error || ''), true);
     else if (r.queued) addSys('已排队，这一轮结束后自动发出');
+    if (r.ok !== false && onOk) onOk(r);
   });
 }
 
@@ -3206,6 +3260,7 @@ async function startNewChat() {
   EMPTY_HINT = '新对话：输入第一条消息开始';
   seen = new Set(); lastCount = -1; firstPaint = true; optimistic = [];
   CUR_RUN = null;
+  CUR_RUN_LANE = '';
   NEW_PENDING = true;
   FOLLOW_LIVE = true;
   MERGED_VIEW = false;
@@ -3222,7 +3277,8 @@ document.getElementById('send').onclick = () => {
   if (READ_ONLY) return;
   const v = document.getElementById('inter').value.trim();
   if (!v) return;
-  FOLLOW_LIVE = true;
+  const direct = CUR_RUN_LANE;
+  if (!direct) FOLLOW_LIVE = true;   // 私聊记录里发送时留在原对话，不跳回实时主线
   MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
   document.getElementById('inter').value = '';
@@ -3232,19 +3288,33 @@ document.getElementById('send').onclick = () => {
     return;
   }
   sendRight(v);
-  post('/api/next', {interject: addressed(v), bind: SEL});
+  if (direct) {
+    directSentAt = Date.now();
+    post('/api/next', {interject: v, bind: SEL, run_id: CUR_RUN},
+         r => { if (!r.queued) addSys(`已发给${NAMES[direct]}，正在回复…`); });
+  } else {
+    post('/api/next', {interject: addressed(v), bind: SEL});
+  }
 };
 
 document.getElementById('next').onclick = () => {
   if (READ_ONLY) return;
-  FOLLOW_LIVE = true;
+  const v = document.getElementById('inter').value.trim();
+  if (CUR_RUN_LANE && !v) return;   // 私聊记录没有“接力上一条”的语义
+  if (!CUR_RUN_LANE) FOLLOW_LIVE = true;
   MERGED_VIEW = false;
   document.getElementById('golive').hidden = true;
-  const v = document.getElementById('inter').value.trim();
   document.getElementById('inter').value = '';
   autoGrow();
   if (FORK.active) {
     if (v) sendFork(v, [FORK.focus]);
+    return;
+  }
+  if (CUR_RUN_LANE) {
+    sendRight(v);
+    directSentAt = Date.now();
+    post('/api/next', {interject: v, bind: SEL, run_id: CUR_RUN},
+         r => { if (!r.queued) addSys(`已发给${NAMES[CUR_RUN_LANE]}，正在回复…`); });
     return;
   }
   if (v) sendRight(v);
@@ -3271,6 +3341,7 @@ document.getElementById('golive').onclick = () => {
   document.getElementById('golive').hidden = true;
   if (SERVER_RUN) {
     CUR_RUN = SERVER_RUN;
+    CUR_RUN_LANE = '';
     lastCount = -1;
     loadRuns(false);
   }

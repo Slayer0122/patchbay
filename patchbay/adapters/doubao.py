@@ -60,6 +60,23 @@ _GEN_MARK_JS = r"""
       });
 """
 
+# agent 模式下「正在工作中 / 已处理 … / 继续处理任务中」都算仍在干活；
+# 完成后顶部会变成「共用时 …」。注意「继续处理任务」是完成后的按钮，不能当忙碌。
+# 正文节点还没出现时，状态条文字不能被当成回答。
+_BUSY_JS = r"""
+      const recvBusy = (recv) => {
+        if (!recv) return false;
+        const pre = recv.querySelector('[data-testid="preamble-elapsed"]');
+        const preText = pre ? (pre.innerText || '') : '';
+        if (/共用时/.test(preText)) return false;
+        if (/已处理|正在工作|继续处理任务中|正在生成|思考中|处理中/.test(preText)) {
+          return true;
+        }
+        const noText = !recv.querySelector('[data-testid="message_text_content"]');
+        return noText && /正在工作中|已处理|继续处理任务中|正在生成|思考中/.test(recv.innerText || '');
+      };
+"""
+
 
 class DoubaoAdapter(Adapter):
     name = "doubao"
@@ -222,7 +239,8 @@ class DoubaoAdapter(Adapter):
       const plain = s => norm(s).replace(/[#*`>_~\\[\\]()|!\\\\+-]/g, '');
       const main = document.querySelector('main');
       if (!main) return {found: false, gen: false, md: '', replyIds: [], sendCount: 0,
-                         streaming: false, thinkText: '', userId: ''};""" + _GEN_MARK_JS + """
+                         streaming: false, thinkText: '', userId: '', anchored: '',
+                         done: false, sendIdle: false};""" + _GEN_MARK_JS + _BUSY_JS + """
       const all = [...main.querySelectorAll(
         '[data-testid="send_message"], [data-testid="receive_message"]'
       )];
@@ -252,20 +270,31 @@ class DoubaoAdapter(Adapter):
       });
       const think = boxes.length ? boxes[boxes.length - 1] : null;
       let thinkText = think ? (think.innerText || '').trim() : '';
-      if (userIdx < 0) {
-        if (thinkText.length > 1200) thinkText = thinkText.slice(-1200);
-        return {found: false, gen, md: '', replyIds: [], sendCount, streaming: false,
-                thinkText, userId: ''};
-      }
-      const recvs = [];
-      for (let i = userIdx + 1; i < all.length; i++) {
-        if (all[i].getAttribute('data-testid') === 'send_message') break;
-        if (all[i].getAttribute('data-testid') === 'receive_message') recvs.push(all[i]);
+      // 发送键回到箭头 = 生成已结束；比任何文案都可靠
+      const sendBtn = document.querySelector('[data-testid="chat_input_send_button"]');
+      const sendIdle = !!(sendBtn && (sendBtn.innerHTML || '').includes('M4.93934'));
+      let anchored = 'send';
+      let recvs = [];
+      if (userIdx >= 0) {
+        for (let i = userIdx + 1; i < all.length; i++) {
+          if (all[i].getAttribute('data-testid') === 'send_message') break;
+          if (all[i].getAttribute('data-testid') === 'receive_message') recvs.push(all[i]);
+        }
+      } else {
+        // 提问气泡匹配不上（渲染差异 / 虚拟列表）时，用发送前快照之外的新回答兜底
+        const before = new Set(args.beforeIds || []);
+        recvs = before.size ? all.filter(e => {
+          if (e.getAttribute('data-testid') !== 'receive_message') return false;
+          const c = e.querySelector('[data-testid="message_content"]') || e;
+          const id = c.getAttribute('data-message-id') || e.getAttribute('data-message-id') || '';
+          return !!id && !before.has(id);
+        }) : [];
+        anchored = recvs.length ? 'fresh' : '';
       }
       if (!recvs.length) {
         if (thinkText.length > 1200) thinkText = thinkText.slice(-1200);
         return {found: false, gen, md: '', replyIds: [], sendCount, streaming: false,
-                thinkText, userId: ''};
+                thinkText, userId: '', anchored: '', done: false, sendIdle};
       }
       const replyIds = [];
       const mdParts = [];
@@ -277,11 +306,19 @@ class DoubaoAdapter(Adapter):
         const targets = texts.length
           ? texts
           : [...content.querySelectorAll('[class*="md-box-root"]')];
-        const use = targets.length ? targets : [content];
-        for (const t of use) {
-          if (t !== content && t.parentElement &&
+        for (const t of targets) {
+          if (t.parentElement &&
               t.parentElement.closest('[data-testid="message_text_content"]')) continue;
           const md = window.__pbDomToGfm ? window.__pbDomToGfm(t) : (t.innerText || '');
+          if (md && md.trim()) mdParts.push(md.trim());
+        }
+        if (!targets.length) {
+          // 没有正文节点时兜底：先去掉状态条和按钮，避免把「正在工作中」当成回答
+          const clone = content.cloneNode(true);
+          clone.querySelectorAll(
+            '[data-testid="preamble-elapsed"], button, [class*="loading-container"], .animate-spin'
+          ).forEach(n => n.remove());
+          const md = window.__pbDomToGfm ? window.__pbDomToGfm(clone) : (clone.innerText || '');
           if (md && md.trim()) mdParts.push(md.trim());
         }
         if (!thinkText) {
@@ -293,15 +330,17 @@ class DoubaoAdapter(Adapter):
         }
       }
       const lastRecv = recvs[recvs.length - 1];
+      const preEl = lastRecv.querySelector('[data-testid="preamble-elapsed"]');
+      const preText = preEl ? (preEl.innerText || '') : '';
+      const done = /共用时/.test(preText);
       const streaming = !!lastRecv.querySelector(
         '[data-testid="message_text_content"][data-streaming="true"]'
       );
       // agent 模式下思考/执行阶段也会有一小段正文，且主 loading 可能暂时消失；
-      // 顶部的「已处理」是“仍在干活”的结构化信号（完成后会变「共用时」）。
-      const pre = lastRecv.querySelector('[data-testid="preamble-elapsed"]');
-      const preText = pre ? (pre.innerText || '') : '';
-      const working = /已处理/.test(preText) || !!lastRecv.querySelector(
-        '.animate-spin, [class*="loading-container"]'
+      // 顶部的「已处理 / 正在工作中」是“仍在干活”的结构化信号（完成后会变「共用时」）。
+      // spinner 必须“真的在显示”才算忙：完成后的节点里常留隐藏的骨架屏。
+      const working = recvBusy(lastRecv) || genMark(
+        lastRecv, '.animate-spin, [class*="loading-container"]'
       ) || streaming;
       if (thinkText.length > 1200) thinkText = thinkText.slice(-1200);
       return {
@@ -309,14 +348,17 @@ class DoubaoAdapter(Adapter):
         gen,
         streaming,
         working,
+        done,
+        sendIdle,
+        anchored,
         md: mdParts.join('\\n\\n'),
         replyIds,
         sendCount,
         thinkText,
-        userId: all[userIdx].getAttribute('data-message-id') ||
+        userId: userIdx >= 0 ? (all[userIdx].getAttribute('data-message-id') ||
           (all[userIdx].querySelector('[data-message-id]')
             ? all[userIdx].querySelector('[data-message-id]').getAttribute('data-message-id')
-            : '') || '',
+            : '') || '') : '',
       };
     }"""
 
@@ -337,15 +379,14 @@ class DoubaoAdapter(Adapter):
 
     GENERATING_JS = """() => {
       const m = document.querySelector('main');
-      if (!m) return false;""" + _GEN_MARK_JS + """
+      if (!m) return false;""" + _GEN_MARK_JS + _BUSY_JS + """
       // 只看结构化信号：生成期间会挂 loading 容器 / 旋转指示器。
       // 不要在正文里找“正在思考/正在生成”这类词——回复内容本身就可能写到它们，
       // 一旦命中会让适配器永远以为还在生成。
       const recvs = [...m.querySelectorAll('[data-testid="receive_message"]')];
       const last = recvs[recvs.length - 1];
-      const pre = last && last.querySelector('[data-testid="preamble-elapsed"]');
-      // agent 模式执行工具时主 loading 会暂时消失，顶部仍显示「已处理」
-      const busy = !!(pre && /已处理/.test(pre.innerText || ''));
+      // agent 模式执行工具时主 loading 会暂时消失，顶部仍显示「已处理 / 正在工作中」
+      const busy = recvBusy(last);
       return busy || genMark(m, '[class*="loading-container"], .animate-spin');
     }"""
 
@@ -358,11 +399,10 @@ class DoubaoAdapter(Adapter):
             return False
 
     STOP_JS = """() => {
-      const main = document.querySelector('main');""" + _GEN_MARK_JS + """
+      const main = document.querySelector('main');""" + _GEN_MARK_JS + _BUSY_JS + """
       const recvs = [...document.querySelectorAll('[data-testid="receive_message"]')];
       const last = recvs[recvs.length - 1];
-      const pre = last && last.querySelector('[data-testid="preamble-elapsed"]');
-      const working = !!(pre && /已处理/.test(pre.innerText || ''));
+      const working = recvBusy(last);
       const gen = !!(main && (genMark(main, '[class*="loading-container"], .animate-spin') || working));
       if (!gen) return {ok: true, already: true};
       const btn = document.querySelector('[data-testid="chat_input_send_button"]') ||
@@ -434,6 +474,9 @@ class DoubaoAdapter(Adapter):
             if not self._generating(page):
                 break
             time.sleep(0.5)
+        if self._generating(page):
+            # 不能在生成中硬发：豆包会弹“清空会话”确认，点错会真的清空对话。
+            raise RuntimeError("harness_busy: 豆包上一轮还在生成，本次没有发送")
         try:
             page.keyboard.press("Escape")   # 关掉可能残留的模型/技能弹层
         except Exception:
@@ -494,15 +537,20 @@ class DoubaoAdapter(Adapter):
         for _ in range(2):
             try:
                 page.wait_for_function("""() => {
-                  const b = document.querySelector('[class*="send-btn-wrapper"] button');
-                  return b && !b.disabled;
+                  const b = document.querySelector('[data-testid="chat_input_send_button"]') ||
+                            document.querySelector('[class*="send-btn-wrapper"] button');
+                  if (!b || b.disabled) return false;
+                  const r = b.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
                 }""", timeout=2500, polling=50)
             except Exception:
                 pass
             box = page.evaluate("""() => {
-              const b = document.querySelector('[class*="send-btn-wrapper"] button');
-              if (!b) return null;
+              const b = document.querySelector('[data-testid="chat_input_send_button"]') ||
+                        document.querySelector('[class*="send-btn-wrapper"] button');
+              if (!b || b.disabled) return null;
               const r = b.getBoundingClientRect();
+              if (!r.width || !r.height) return null;
               return {x: r.x, y: r.y, w: r.width, h: r.height};
             }""")
             if box and box.get("w"):
@@ -519,31 +567,20 @@ class DoubaoAdapter(Adapter):
             if sent(1.5):
                 return "enter"
 
-        # 3) 最后再用输入框上方最右侧 28~48px 的按钮兜底
-        box = page.evaluate(
-            """
-            () => {
-              const c = document.querySelector('div.tiptap.ProseMirror');
-              if (!c) return null;
-              let el = c;
-              for (let i = 0; i < 8; i++) { if (el.parentElement) el = el.parentElement; }
-              const out = [];
-              for (const e of el.querySelectorAll('*')) {
-                const r = e.getBoundingClientRect();
-                if (r.width >= 28 && r.width <= 48 && r.height >= 28 && r.height <= 48) {
-                  out.push({x: r.x, y: r.y, w: r.width, h: r.height, tag: e.tagName});
-                }
-              }
-              if (!out.length) return null;
-              out.sort((a, b) => b.x - a.x);
-              return out[0];
-            }
-            """
-        )
+        # 3) 最后只认已知的发送按钮，不再按“右上方 28~48px”盲点：
+        #    那一带可能是「更多」菜单，点开后会点出清空会话之类的确认弹窗。
+        box = page.evaluate("""() => {
+          const b = document.querySelector('[data-testid="chat_input_send_button"]') ||
+                    document.querySelector('[class*="send-btn-wrapper"] button');
+          if (!b || b.disabled) return null;
+          const r = b.getBoundingClientRect();
+          if (!r.width || !r.height) return null;
+          return {x: r.x, y: r.y, w: r.width, h: r.height};
+        }""")
         if box:
             page.mouse.click(box["x"] + box["w"] / 2, box["y"] + box["h"] / 2)
             if sent(1.5):
-                return "fallback"
+                return "send-btn"
         raise RuntimeError("send_not_registered")
 
     # ---------- 回答 ----------
@@ -645,6 +682,24 @@ class DoubaoAdapter(Adapter):
             ) or "")
         except Exception:
             before_match_id = ""
+        # 发送前记录最近几条回答的 id：提问气泡匹配不上时，靠“新出现的回答”定位
+        try:
+            before_ids = page.evaluate(
+                """() => {
+                  const m = document.querySelector('main');
+                  if (!m) return [];
+                  return [...m.querySelectorAll('[data-testid="receive_message"]')]
+                    .slice(-6)
+                    .map(r => {
+                      const c = r.querySelector('[data-testid="message_content"]') || r;
+                      return c.getAttribute('data-message-id') ||
+                        r.getAttribute('data-message-id') || '';
+                    })
+                    .filter(Boolean);
+                }"""
+            ) or []
+        except Exception:
+            before_ids = []
 
         try:
             send_via = self._send(page, prompt)
@@ -705,6 +760,8 @@ class DoubaoAdapter(Adapter):
         last_cand = ""
         last_change = 0.0
         gen_done_ts = 0.0
+        last_st = {}
+        st2 = {}
         deadline = time.time() + timeout
         stable_window = 2.5
         while time.time() < deadline:
@@ -716,9 +773,11 @@ class DoubaoAdapter(Adapter):
                 )
             time.sleep(0.5)
             try:
-                st = page.evaluate(self.LOCATE_REPLY_JS, {"key": key})
+                st = page.evaluate(self.LOCATE_REPLY_JS,
+                                   {"key": key, "beforeIds": before_ids})
             except Exception as e:
                 return self._fail(t0, t0_ts, prompt, "error", f"locate_failed: {e}")
+            last_st = st
             if on_progress:
                 try:
                     on_progress(self._progress(st, int((time.time() - t0_ts) * 1000)))
@@ -727,17 +786,22 @@ class DoubaoAdapter(Adapter):
             now = time.time()
             # 新提问必须已经进入 DOM，否则可能抓到上一条回答。
             # 有 message-id 时按身份判断；没有 id 时才退回计数。
+            # anchored=fresh 表示提问气泡没匹配上，但出现了发送前不存在的回答。
+            anchored = st.get("anchored") or ""
             uid = str(st.get("userId") or "")
-            if uid and before_match_id and uid == before_match_id:
-                last_cand = ""
-                last_change = now
-                continue
-            if not uid and (st.get("sendCount") or 0) <= send_before:
-                last_cand = ""
-                last_change = now
-                continue
-            if (st.get("gen") or st.get("streaming") or st.get("working")
-                    or not st.get("found")):
+            if anchored != "fresh":
+                if uid and before_match_id and uid == before_match_id:
+                    last_cand = ""
+                    last_change = now
+                    continue
+                if not uid and (st.get("sendCount") or 0) <= send_before:
+                    last_cand = ""
+                    last_change = now
+                    continue
+            # 完成信号优先：出现「共用时」就不该再当“还在生成”
+            busy = bool(st.get("gen") or st.get("streaming")
+                        or (st.get("working") and not st.get("done")))
+            if busy or not st.get("found"):
                 last_cand = ""
                 last_change = now
                 continue
@@ -762,8 +826,11 @@ class DoubaoAdapter(Adapter):
                     "用户停止" if ok else "用户停止（harness 未确认停止）",
                 )
             time.sleep(1.0)
-            st2 = page.evaluate(self.LOCATE_REPLY_JS, {"key": key})
-            if st2.get("gen") or st2.get("streaming") or st2.get("working"):
+            st2 = page.evaluate(self.LOCATE_REPLY_JS,
+                                {"key": key, "beforeIds": before_ids})
+            busy2 = bool(st2.get("gen") or st2.get("streaming")
+                         or (st2.get("working") and not st2.get("done")))
+            if busy2:
                 last_cand = ""
                 last_change = time.time()
                 continue
@@ -777,7 +844,28 @@ class DoubaoAdapter(Adapter):
         done_ts = time.time()
 
         if not output:
-            return self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增文本")
+            # 兜底：循环里没匹配上，但页面上可能已经答完了
+            try:
+                out2 = self.fetch(prompt, wait=2.0)
+            except Exception:
+                out2 = ""
+            if out2:
+                output = out2
+                reply_ids = []
+        if not output:
+            turn = self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增文本")
+            turn.extra["capture_diag"] = {
+                "found": bool(last_st.get("found")),
+                "anchored": last_st.get("anchored") or "",
+                "gen": bool(last_st.get("gen")),
+                "streaming": bool(last_st.get("streaming")),
+                "working": bool(last_st.get("working")),
+                "done": bool(last_st.get("done")),
+                "send_idle": bool(last_st.get("sendIdle")),
+                "md_len": len(last_st.get("md") or ""),
+                "send_count": last_st.get("sendCount") or 0,
+            }
+            return turn
         if self._session_id:
             cur = self._url_sid(page)
             if cur != self._session_id:
@@ -824,9 +912,10 @@ class DoubaoAdapter(Adapter):
             page = self._connect()
         except Exception:
             return ""
-        if self._session_id:
+        sid = getattr(self, "_session_id", "")
+        if sid:
             try:
-                if self._url_sid(page) != self._session_id:
+                if self._url_sid(page) != sid:
                     return ""
             except Exception:
                 return ""
@@ -853,7 +942,8 @@ class DoubaoAdapter(Adapter):
                     return ""
                 if not st.get("found"):
                     continue
-                if st.get("gen") or st.get("streaming") or st.get("working"):
+                if (st.get("gen") or st.get("streaming")
+                        or (st.get("working") and not st.get("done"))):
                     break       # 还在生成，等下一轮
                 md = self._clean_gfm(st.get("md") or "")
                 if md:
@@ -906,7 +996,8 @@ class DoubaoAdapter(Adapter):
                 continue
             if re.fullmatch(r"消耗\s*[\d.]+", t):
                 continue
-            if re.fullmatch(r"正在思考.*|正在生成.*|停止生成.*|思考中.*", t):
+            if re.fullmatch(r"正在思考.*|正在生成.*|停止生成.*|思考中.*"
+                            r"|正在工作中|继续处理任务中|处理中|生成中", t):
                 continue
             if re.fullmatch(r"(豆包\s*)?[0-9.]+ ?(Pro|Lite|Max|Ultra|高|中|低)+", t):
                 continue
