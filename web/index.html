@@ -533,6 +533,10 @@
   .upd-actions { display:flex; gap:8px; align-items:center; margin-top:12px;
     padding-top:10px; border-top:1px solid #202225; }
   .upd-actions .sp { flex:1; }
+  .upd-tip { margin:10px 0 2px; text-align:center; font-size:11.5px; color:#6f7276; }
+  .upd-actions button.upd-primary { background:#2f6b4a; border-color:#3f8a60; color:#e8f5ee; }
+  .upd-actions button.upd-primary:hover { background:#377d56; }
+  .upd-actions button:disabled { opacity:.45; cursor:default; }
 
   /* 窄窗：双列转上下 */
   @media (max-width: 520px) {
@@ -2940,6 +2944,7 @@ function paintUpdateResult(body, d) {
       notes.forEach(n => ul.appendChild(el('li', '', String(n))));
       body.appendChild(ul);
     }
+    body.appendChild(el('div', 'upd-tip', '更新会拉取最新代码，完成后自动重启 Patchbay'));
   }
   /* 已是最新版本时不放底部按钮：右上角已有关闭，避免上下两个「关闭」 */
   if (!d.update) return;
@@ -2949,7 +2954,78 @@ function paintUpdateResult(body, d) {
   const close = el('button', '', '稍后');
   close.onclick = closeUpdate;
   foot.appendChild(close);
+  const apply = el('button', 'upd-primary', '立即更新');
+  apply.onclick = () => { apply.disabled = true; applyUpdate(body, d); };
+  foot.appendChild(apply);
   body.appendChild(foot);
+}
+
+async function applyUpdate(body, d) {
+  body.innerHTML = '';
+  const box = el('div', 'upd-checking');
+  box.appendChild(el('span', 'upd-spin'));
+  box.appendChild(el('span', '', '正在拉取更新，请不要关闭 Patchbay…'));
+  body.appendChild(box);
+
+  let r = null;
+  let failed = '';
+  try {
+    const resp = await fetch('/api/update/apply', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({confirm: true}),
+    });
+    r = await resp.json();
+  } catch (e) {
+    failed = '更新失败：' + ((e && e.message) || '网络中断');
+  }
+  if (!updMask) return;
+  if (failed) { paintUpdateError(body, failed); return; }
+  if (!r || r.ok === false) {
+    paintUpdateError(body, (r && r.error) || '更新失败');
+    return;
+  }
+  if (!r.updated) {
+    paintUpdateResult(body, {
+      current: r.version || d.current,
+      latest: r.version || d.latest,
+      update: false, notes: [], url: '',
+    });
+    return;
+  }
+  paintRestarting(body, r);
+}
+
+function paintRestarting(body, r) {
+  const oldPid = (STATE_SNAP && STATE_SNAP.pid) || null;
+  body.innerHTML = '';
+  const box = el('div', 'upd-checking');
+  box.appendChild(el('span', 'upd-spin'));
+  box.appendChild(el('span', '', '更新完成，正在重启 Patchbay…'));
+  body.appendChild(box);
+  body.appendChild(el('div', 'upd-tip',
+    '新版本 v' + (r.version || '') + '，窗口恢复后自动刷新'));
+
+  const started = Date.now();
+  const timer = setInterval(async () => {
+    if (!updMask) { clearInterval(timer); return; }
+    try {
+      const resp = await fetch('/api/state', {cache: 'no-store'});
+      if (resp.ok) {
+        const s = await resp.json();
+        /* 必须等到新的进程：重启前的旧服务也会正常响应 */
+        if (s && s.pid && s.pid !== oldPid) {
+          clearInterval(timer);
+          location.reload();
+          return;
+        }
+      }
+    } catch (e) { /* 服务还没起来 */ }
+    if (Date.now() - started > 45000) {
+      clearInterval(timer);
+      paintUpdateError(body, '重启超时：请手动关闭并重新打开 Patchbay');
+    }
+  }, 1000);
 }
 
 function paintUpdateError(body, msg) {

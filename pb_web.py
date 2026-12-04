@@ -11,6 +11,7 @@ import queue
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -84,6 +85,8 @@ FALLBACK_VERSION = "1.0.0"
 UPDATE_LOCK = threading.Lock()
 UPDATE_CANCEL = None      # 正在进行的检查的取消事件
 UPDATE_TOKEN = ""         # 发起检查的页面令牌：关弹窗时只取消自己那次
+UPDATE_APPLY_LOCK = threading.Lock()
+UPDATE_APPLY = {"running": False}   # 正在拉取更新（同一时刻只允许一个）
 
 
 class SessionBusy(Exception):
@@ -977,7 +980,7 @@ LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
 # 老板专属操作：组长可以主持（绑定/续会/点名/读记录），但不能替老板拍板或改环境。
 LEADER_BLOCKED = {
     "/api/new", "/api/stop", "/api/auto", "/api/model",
-    "/api/doubao_mode", "/api/approve", "/api/delete",
+    "/api/doubao_mode", "/api/approve", "/api/delete", "/api/update/apply",
 }
 
 
@@ -2494,11 +2497,11 @@ class Worker(threading.Thread):
         self.set_status("已收口，随时可以接着谈")
 
 
-def _local_version() -> str:
+def _local_version(root: str = ROOT) -> str:
     """本机版本：优先读仓库 pyproject.toml，读不到时退回内置版本号。"""
     try:
         import tomllib
-        path = os.path.join(ROOT, "pyproject.toml")
+        path = os.path.join(root, "pyproject.toml")
         with open(path, "rb") as f:
             ver = str((tomllib.load(f).get("project") or {}).get("version") or "").strip()
         return ver or FALLBACK_VERSION
@@ -2563,6 +2566,91 @@ def _fetch_update(cancel: threading.Event, timeout: int = UPDATE_TIMEOUT) -> dic
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
     return {"error": last or "无法获取远端版本"}
+
+
+def _git(args, cwd, timeout: int = 60):
+    """跑一条 git 命令；返回 (returncode, stdout, stderr)。"""
+    exe = shutil.which("git") or "git"
+    try:
+        p = subprocess.run(
+            [exe] + list(args), cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "git 命令超时"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def _update_block_reason() -> str:
+    """能不能现在更新：非 git 安装、没装 git、还有对话在跑都不行。"""
+    if not os.path.isdir(os.path.join(ROOT, ".git")):
+        return "当前安装不是 git 仓库，请从 Releases 下载新版"
+    if not shutil.which("git"):
+        return "没有找到 git 命令，请先安装 Git"
+    with LOCK:
+        busy = bool(STATE.get("busy") or STATE.get("pending"))
+    if busy:
+        return "还有对话在生成，等这一轮结束后再更新"
+    if FORK and _q_size():
+        return "还有任务在排队，稍后再更新"
+    return ""
+
+
+def _apply_update(root: str = ROOT):
+    """git fetch + merge --ff-only；返回 (ok, message, version, commits)。
+
+    只做快进合并，不碰未提交改动；有歧义就停下让人处理，绝不 reset。
+    """
+    rc, branch, _ = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
+    if rc != 0 or not branch or branch == "HEAD":
+        return False, "读不到当前分支（可能不是 git 仓库）", "", 0
+    rc, _, err = _git(["fetch", "origin", branch], root, timeout=150)
+    if rc != 0:
+        return False, "拉取失败：" + (err or "网络不可用"), "", 0
+    rc, count, _ = _git(["rev-list", "--count", "HEAD..FETCH_HEAD"], root)
+    try:
+        commits = int(count or 0)
+    except ValueError:
+        commits = 0
+    if commits <= 0:
+        return True, "已是最新代码", _local_version(root), 0
+    rc, dirty, _ = _git(["status", "--porcelain", "--untracked-files=no"], root)
+    if rc == 0 and dirty:
+        first = dirty.splitlines()[0][:100]
+        return False, f"本地有未提交的改动，请先提交或还原（{first}）", "", 0
+    rc, out, err = _git(["merge", "--ff-only", "FETCH_HEAD"], root, timeout=150)
+    if rc != 0:
+        return False, "合并失败：" + (err or out or "请手动处理后重试"), "", 0
+    return True, "更新完成", _local_version(root), commits
+
+
+def _schedule_restart(delay: int = 2) -> bool:
+    """拉完代码后自重启：等响应发回页面 → 杀掉自己 → 重新拉起 Patchbay 桌面壳。"""
+    launcher = os.path.join(ROOT, "Patchbay.cmd")
+    if not os.path.isfile(launcher):
+        return False
+    pid = os.getpid()
+    cmd = (
+        f'ping -n {max(2, int(delay) + 1)} 127.0.0.1 >nul & '
+        f'taskkill /PID {pid} /F >nul 2>&1 & '
+        f'start "" /b "{launcher}"'
+    )
+    flags = 0
+    if hasattr(subprocess, "DETACHED_PROCESS"):
+        flags |= subprocess.DETACHED_PROCESS
+    if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(
+            ["cmd", "/c", cmd], cwd=ROOT, creationflags=flags,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2762,6 +2850,37 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "current": current, "latest": latest,
                         "update": _needs_update(current, latest),
                         "notes": box.get("notes") or [], "url": box.get("url") or ""})
+            return
+
+        if path == "/api/update/apply":
+            if role != "boss":
+                self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
+                return
+            if not payload.get("confirm"):
+                self._json({"ok": False, "error": "缺少确认标记"}, 400)
+                return
+            with UPDATE_APPLY_LOCK:
+                if UPDATE_APPLY["running"]:
+                    self._json({"ok": False, "error": "正在更新，请稍候"}, 409)
+                    return
+                reason = _update_block_reason()
+                if reason:
+                    self._json({"ok": False, "error": reason}, 409)
+                    return
+                UPDATE_APPLY["running"] = True
+            try:
+                ok, msg, version, commits = _apply_update()
+            finally:
+                with UPDATE_APPLY_LOCK:
+                    UPDATE_APPLY["running"] = False
+            if not ok:
+                self._json({"ok": False, "error": msg}, 409)
+                return
+            restart = _schedule_restart() if commits > 0 else False
+            with LOCK:
+                STATE["status"] = msg
+            self._json({"ok": True, "updated": commits > 0, "commits": commits,
+                        "version": version, "message": msg, "restart": restart})
             return
 
         if path == "/api/update/cancel":
