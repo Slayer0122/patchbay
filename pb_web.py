@@ -5,6 +5,7 @@
 然后浏览器打开 http://127.0.0.1:8765
 """
 
+import base64
 import json
 import os
 import queue
@@ -73,15 +74,18 @@ CREATE_ACTIVE = False   # 已受理但尚未完成登记的创建请求（防并
 DELETE_LOCK = threading.Lock()
 BOOT_AT = time.time()
 
-# 检查更新：优先读远端 version.json（带更新要点），缺失时退回 pyproject.toml 的版本号
+# 检查更新：优先读远端 version.json（带更新要点），缺失时退回 pyproject.toml 的版本号。
+# raw.githubusercontent 的 CDN 会缓存几分钟且忽略查询参数，所以先用 GitHub API（缓存约 1 分钟）。
 UPDATE_URLS = (
-    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/version.json",
+    "https://api.github.com/repos/Slayer0122/patchbay/contents/version.json?ref=main",
     "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/version.json",
+    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/version.json",
+    "https://api.github.com/repos/Slayer0122/patchbay/contents/pyproject.toml?ref=main",
     "https://raw.githubusercontent.com/Slayer0122/patchbay/main/pyproject.toml",
     "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/pyproject.toml",
 )
 UPDATE_TIMEOUT = 4
-FALLBACK_VERSION = "1.0.0"
+FALLBACK_VERSION = "1.0.1"
 UPDATE_LOCK = threading.Lock()
 UPDATE_CANCEL = None      # 正在进行的检查的取消事件
 UPDATE_TOKEN = ""         # 发起检查的页面令牌：关弹窗时只取消自己那次
@@ -2531,9 +2535,12 @@ def _needs_update(current: str, latest: str) -> bool:
 def _fetch_update(cancel: threading.Event, timeout: int = UPDATE_TIMEOUT) -> dict:
     """按顺序尝试 version.json / pyproject.toml；cancel 置位时尽快返回。"""
     last = ""
-    for url in UPDATE_URLS:
+    # CDN（raw.githubusercontent / jsDelivr）会缓存几分钟，加时间戳参数强制拿最新
+    bust = f"_pb={int(time.time())}"
+    for base in UPDATE_URLS:
         if cancel.is_set():
             return {"cancelled": True}
+        url = base + ("&" if "?" in base else "?") + bust
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Patchbay-UpdateCheck/1.0",
@@ -2542,8 +2549,16 @@ def _fetch_update(cancel: threading.Event, timeout: int = UPDATE_TIMEOUT) -> dic
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read(256 * 1024)
             text = raw.decode("utf-8")
+            parts = urllib.parse.urlsplit(base)
+            if parts.netloc == "api.github.com":
+                # contents API：正文在 base64 的 content 字段里
+                data = json.loads(text)
+                content = str(data.get("content") or "")
+                if not content:
+                    raise ValueError("no content")
+                text = base64.b64decode(content).decode("utf-8")
             notes, link = [], ""
-            if url.endswith(".toml"):
+            if parts.path.endswith(".toml"):
                 import tomllib
                 data = tomllib.loads(text)
                 version = str((data.get("project") or {}).get("version") or "").strip()
