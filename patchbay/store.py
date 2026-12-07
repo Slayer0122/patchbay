@@ -754,6 +754,7 @@ class RunStore:
                 "ms": t.get("ms", t.get("duration_ms", 0)),
                 "reason": (t.get("extra") or {}).get("reason", ""),
                 "prompt": t.get("prompt", ""),
+                "direct": bool((t.get("extra") or {}).get("direct")),
                 "broadcast_id": t.get("broadcast_id") or "",
             })
         return items
@@ -777,6 +778,7 @@ class RunStore:
             "lane": lane,
             "fork_seq": fork_seq,
             "kind": t.get("kind") or "turn",
+            "direct": bool((t.get("extra") or {}).get("direct")),
             "broadcast_id": t.get("broadcast_id") or "",
         }
 

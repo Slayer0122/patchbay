@@ -226,6 +226,20 @@ def _mention_lane(interject) -> str:
     return target if target in LANE_NAMES else ""
 
 
+def _bridge_prompt(lane: str, boss_note: str = "") -> str:
+    """私聊转讨论：让刚私聊完的模型先向对方做一轮问题描述。"""
+    peer = relay.PERSONA_NAME.get(relay.other(lane), relay.other(lane))
+    note = (boss_note or "").strip()
+    head = f"老板刚刚说：{note}\n\n" if note else ""
+    return (
+        head
+        + f"〔交接说明：刚才的私聊只有你和老板参与，{peer}没有看到。"
+        f"请先向{peer}完整说明这次要讨论的问题：背景、目标、约束、"
+        "你已经得出的结论，以及希望对方一起讨论或解决什么。"
+        "只写这段说明，不要向老板提问，不要替对方发言。〕"
+    )
+
+
 def _pending_for(rid: str) -> int:
     """主线的 pending = 普通 next + 各 lane 的定向 next。调用方需持有 LOCK。"""
     if not rid:
@@ -481,6 +495,7 @@ def _store_of(payload: dict):
 def _run_lane_cmd(lane: str, kind: str, payload):
     if kind in ("ask", "fork_lane"):
         payload["_ask_started"] = True
+        forward = payload.get("forward") or {}
         turn = CORE._ask_now(
             lane, payload.get("text") or "",
             direct=bool(payload.get("direct")),
@@ -489,9 +504,17 @@ def _run_lane_cmd(lane: str, kind: str, payload):
             timeout=int(payload.get("timeout") or 0),
             persist=bool(payload.get("persist", True)),
             active_counted=bool(payload.get("active")),
+            bridge=bool(forward),
         )
         if payload.get("box") is not None:
             payload["box"]["turn"] = turn
+        # 私聊转讨论：上一棒的问题描述写完后，自动交给对方开始讨论
+        peer = str(forward.get("lane") or "")
+        if (peer in LANE_NAMES and turn is not None and turn.status == "ok"
+                and (turn.output or "").strip()):
+            run_store = _store_of(payload)
+            if run_store is not None:
+                CORE._enqueue_ask(peer, turn.output.strip(), store=run_store)
         return
     if kind == "session_check":
         # V1：创建前只读校验——ready + WB conversations.get(id)，不切会话
@@ -1565,11 +1588,25 @@ class Worker(threading.Thread):
             who = STATE["speaker"]
             last = STATE["last_output"]
             raw = raw_all
+            turns = list(STATE["turns"])
             if raw:
                 # 老板/组长插话 = 新指令，轮数从这一轮重新算
                 STATE["auto_rounds"] = 0
                 STATE["auto_sign"] = 0
                 STATE["auto_stop"] = None
+        # 私聊转讨论：最近一轮成功回合是 @私聊 → 先让该侧向对方做一轮问题描述，
+        # 完成后由 lane 线程把描述直接交给对方，避免对方完全不知道刚才聊了什么。
+        last_ok = next((t for t in reversed(turns)
+                        if t.get("agent") in LANE_NAMES
+                        and t.get("status") == "ok"), None)
+        if FORK and self.store is not None and last_ok and last_ok.get("direct"):
+            lane_a = last_ok["agent"]
+            if raw:
+                self._host_turn(say + raw, agent=host_agent)
+            self._submit_ask(lane_a, _bridge_prompt(lane_a, raw), store=self.store,
+                             pending_key=pending_key,
+                             forward_lane=relay.other(lane_a))
+            return True
         # 纯接力：对方原话直接发过去，只有插话时才附一句署名。
         text = last.strip()
         if raw:
@@ -1647,13 +1684,15 @@ class Worker(threading.Thread):
             rec["progress"] = q
 
     def _submit_ask(self, name, text, *, store=None, direct=False, quiet=False,
-                    persist=True, timeout=0, timing=True, pending_key=""):
+                    persist=True, timeout=0, timing=True, pending_key="",
+                    forward_lane=""):
         """fork 下投给 lane 常驻线程；旧路径同步执行，保持 v1 行为。"""
         if FORK:
             return self._enqueue_ask(name, text, store=store, direct=direct,
                                      quiet=quiet, persist=persist,
                                      timeout=timeout, timing=timing,
-                                     pending_key=pending_key)
+                                     pending_key=pending_key,
+                                     forward_lane=forward_lane)
         return self._ask_now(name, text, direct=direct, quiet=quiet, store=store,
                              timeout=timeout, persist=persist)
 
@@ -1666,7 +1705,8 @@ class Worker(threading.Thread):
                              timeout=timeout, persist=persist)
 
     def _enqueue_ask(self, name, text, *, store=None, direct=False, quiet=False,
-                     persist=True, timeout=0, timing=True, pending_key=""):
+                     persist=True, timeout=0, timing=True, pending_key="",
+                     forward_lane=""):
         """把一条真实发言投给该 lane 的常驻线程；调用方立即返回。"""
         run_store = store or self.store
         if run_store is None:
@@ -1682,6 +1722,7 @@ class Worker(threading.Thread):
             "direct": direct, "quiet": quiet, "persist": persist,
             "timeout": timeout, "timing": timing, "active": active,
             "pending_key": pending_key,
+            "forward": {"lane": forward_lane} if forward_lane else {},
         }))
 
     def _ask_wait(self, name, text, *, store=None, direct=False, quiet=False,
@@ -1702,7 +1743,7 @@ class Worker(threading.Thread):
         return box.get("turn")
 
     def _ask_now(self, name, text, direct=False, quiet=False, store=None, timeout=0,
-                 persist=True, active_counted=False):
+                 persist=True, active_counted=False, bridge=False):
         """在 lane 线程内真正驱动 harness；turn 落盘先于 busy 释放。"""
         # WorkBuddy / 豆包都可能跑长任务（抓日志、改代码）；统一给 15 分钟，
         # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
@@ -1804,6 +1845,8 @@ class Worker(threading.Thread):
                 if not quiet:
                     turn.prompt = text
                     turn.extra["auto_prompt"] = True
+                    if bridge:
+                        turn.extra["bridge"] = True
                     handoff = automode.parse_marker(turn.output)
                     if handoff:
                         turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
@@ -1865,6 +1908,8 @@ class Worker(threading.Thread):
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
                             "prompt": text[:600],
+                            "direct": bool(direct),
+                            "bridge": bool(bridge),
                             # V6：判停 votes 从这条推导（非 ok 轮为 None，不覆盖上次表态）
                             "handoff": turn.extra.get("handoff") or None,
                         })
@@ -1905,7 +1950,7 @@ class Worker(threading.Thread):
             if active_counted and run_store is not None:
                 _release_run_active(run_store.run_id)
             _sync_active()
-        if turn is not None and persist and not quiet and not direct:
+        if turn is not None and persist and not quiet and not direct and not bridge:
             with LOCK:
                 auto_now = bool(STATE["auto"])
             if auto_now:
