@@ -158,3 +158,29 @@ Round 1/2 的 WorkBuddy `composer_empty` 为 `false`，原因是其输入框 `in
 **判定：3b 未通过原始路径。** 生成中切 A 自己的会话后，A 的抓取没有落在原会话：回合以 `timeout`、0 字落盘，且错误原因不足以让调用方判断是“被切走”，原产出也没有进入记录。按 SPEC §3 的 3b 要求（“做不到则必须返回明确错误码且原产出不丢”），当前适配器不满足。
 
 **处置**：这正是 W4.5 的运行时兜底——lane 占用期间（任一 run 在跑 / 补抓在途 / 已排队）`/api/open` 一律返回 `409 harness_busy`，从入口上禁止自切。W4.5 判据已实测通过（见该提交记录）。本结论不改变第 4 节对 3a/1/2 的放行，但 3b 不能以 3a 通过代替。
+
+---
+
+## 7. W5 / W4.5 返工验收（验收方复核，2026-11-30）
+
+原始证据未改写；以下数字为验收方从 `runs/*/lane-timing.jsonl` 与 `turns/*.json` **重算**，不引用提交信息。
+
+**E7 / E7b：通过。** 同一 `parent_id=20261130-103109-427-1` 下的一对 direct run：
+
+| 项 | 豆包 | WB |
+|---|---|---|
+| 单独跑（`103123` / `103138`） | 15.26s | 10.39s |
+| 并行窗口（`103149-947` / `103149-998`） | 15.71s | 12.22s |
+
+- 墙钟 15.73s ≤ 1.3 × 15.26 = 19.84s（基准取较大者）
+- `overlap = 12.22s`（WB 整段落在豆包窗口内）≥ 0.3 × 12.22 = 3.67s
+- 产出核对：`0001-doubao.json` 79 字含 `PB-E7-A-005867`、不含 B；`0001-workbuddy.json` 80 字含 `PB-E7-B-005867`、不含 A。双向零串台、零丢失。
+
+**W4.5 / 202·409 / 单写线程：代码核对通过。** `_harness_busy` 在 `/api/open` 前置；`_pending_inc_locked` 与入队同 `LOCK`；`write_turn` / `patch_turn` / `save` 全部走 `_writer_for()` 的同一条队列，`fork` 的 `seq` 由写线程内 `_next_seq()` 产出（不再读 `parent.n`）。
+
+**遗留三项（不阻断已交付部分，需排期）：**
+
+1. **`/api/start` 是绕过协议的后门。** `pb_web.py:2244` 在 `FORK=1` 时仍执行 `_drain_queue(None)` + `_reset_pending()`：另一条 lane 已被 202 的排队指令会被静默丢掉，且 `on_start` 无条件把 `busy` 置 false、切换 `active_run`。这与本轮给 `/api/next` 定的“要么 202 要么 409”直接冲突。建议新增 W4.6：任一 lane 忙或任一队列非空时返回 409。
+   **复核补充（验收方）：入口不止一处。** `pb_web.py:2453` 的 `/api/new` 是同一段 `_drain_queue(None)` + `_reset_pending()` + `CANCEL.clear()`，注释写的还是“权威指令”；下游 `on_new`（`pb_web.py:1131`）会重置全局 `STATE`（`run_id` / `turns` / `busy` / `STOP`），并行时把两条 lane 的实时视图一起抹掉。**W4.6 范围已扩为 `/api/start` + `/api/new` 共用一个 `_authoritative_block()`，状态由“待定”改为“进 V1”**（SPEC W4.6、R25）。
+2. **工作区不干净。** `patchbay/adapters/doubao.py`（模型按钮改 `data-testid` + 支持 MiMo 名）与 `setup.ps1`（BOM）未提交。前者属默认路径改动、不受 `PB_FORK` 控制，E5“关掉与 v1 完全一致”因此严格不成立。**处置已定（SPEC R26）：`doubao.py` 单独 commit，不锁进开关；E5 措辞改为“除已记录的采集修复外与 v1 一致”，例外显式写入验收记录。**
+3. **E7b 存在噪声风险。** `lane-timing.jsonl` 混有 `queue-check` 的 0.03s 条目，其重叠阈值仅 0.01s。SPEC E7b 已补：只认同对的、长度 ≥ 5s 的区间。
