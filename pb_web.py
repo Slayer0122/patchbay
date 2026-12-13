@@ -608,7 +608,8 @@ def _run_control_cmd(kind: str, payload):
                           payload.get("role") or "boss",
                           run_id=payload.get("run_id") or "",
                           pending_key=payload.get("pending_key") or "",
-                          broadcast_id=payload.get("broadcast_id") or "")
+                          broadcast_id=payload.get("broadcast_id") or "",
+                          auto=bool(payload.get("auto")))
         if not ok and payload.get("pending_key"):
             with LOCK:
                 _pending_dec_locked(payload)
@@ -1464,7 +1465,7 @@ class Worker(threading.Thread):
                 ev.set()
 
     def on_next(self, interject, bind=None, role="boss", run_id="", pending_key="",
-                broadcast_id=""):
+                broadcast_id="", auto=False):
         """返回 True 表示已交给 lane；False 表示拒绝，调用方释放 PENDING。"""
         raw_all = (interject or "").strip()
         target, direct_text = relay.parse_mention(raw_all)
@@ -1500,8 +1501,17 @@ class Worker(threading.Thread):
                     RUN_IDLE.wait()
             ev = _run_events(rid)
             if ev["cancel"].is_set() or ev["stop"].is_set():
-                self.set_status("已停止")
-                return False
+                # 老板重新发消息 = 从「已停止」继续；自动接力不能复活已停止的 run，
+                # 否则点了停止还会被自动回合重新拉起来。
+                if auto or role != "boss":
+                    self.set_status("已停止")
+                    return False
+                ev["cancel"].clear()
+                ev["stop"].clear()
+                with LOCK:
+                    CANCEL.clear()
+                    STOP.clear()
+                self.set_status("继续")
 
         # V1 空 run：新建会话后的第一句不“接上一条”，直接问；
         # 主题取首行去换行截 24 字，不调模型。
@@ -3357,11 +3367,21 @@ class Handler(BaseHTTPRequestHandler):
                             p["source"] = "fallback"
                             STATE["progress"] = p
                 ev = _run_events(rid)
-                ev["cancel"].set()
-                ev["stop"].set()
+                if busy:
+                    ev["cancel"].set()
+                    ev["stop"].set()
+                    if is_active:
+                        CANCEL.set()
+                        STOP.set()
+                else:
+                    # 没有在跑的回合：只清队列，不置停止标记，
+                    # 否则下一次发送会被「已停止」永久拒绝。
+                    ev["cancel"].clear()
+                    ev["stop"].clear()
+                    if is_active:
+                        CANCEL.clear()
+                        STOP.clear()
                 if is_active:
-                    CANCEL.set()
-                    STOP.set()
                     CMD.put(("noop", {"run_id": rid}))
                 _sync_active()
                 self._json({"ok": True, "stopping": stopping})
