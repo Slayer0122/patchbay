@@ -85,7 +85,7 @@ UPDATE_URLS = (
     "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/pyproject.toml",
 )
 UPDATE_TIMEOUT = 4
-FALLBACK_VERSION = "1.0.2"
+FALLBACK_VERSION = "1.0.3"
 UPDATE_LOCK = threading.Lock()
 UPDATE_CANCEL = None      # 正在进行的检查的取消事件
 UPDATE_TOKEN = ""         # 发起检查的页面令牌：关弹窗时只取消自己那次
