@@ -1862,6 +1862,7 @@ class Worker(threading.Thread):
                         turn.extra["handoff"] = {"kind": handoff[0], "detail": handoff[1]}
                     # 剥离与 parse 成败解耦：默认注入下无条件剥离，转发文本绝不含标记
                     turn.output = automode.strip_marker(turn.output)
+                    turn.output = relay.strip_guard(turn.output)
                     turn.extra["len"] = len(turn.output)
             except Exception as exc:
                 turn = Turn(
@@ -2108,6 +2109,8 @@ class Worker(threading.Thread):
             out = fetch(raw.get("prompt") or "", prior_prompts=prior)
         except Exception:
             out = ""
+        if out:
+            out = relay.strip_guard(out)
         if not out:
             with LOCK:
                 if STATE["run_id"] == rid:

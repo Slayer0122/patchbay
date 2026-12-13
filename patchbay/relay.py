@@ -31,6 +31,15 @@ def auto_guard() -> str:
     )
 
 
+# 模型偶尔会把注入的身份约束原样回显，输出落盘前统一删掉
+_GUARD = re.compile(r"〔身份约束：[^〕]{0,500}〕\s*", re.S)
+
+
+def strip_guard(text: str) -> str:
+    """删掉输出里的身份约束段，避免回显进 Patchbay 记录。"""
+    return _GUARD.sub("", text or "").rstrip()
+
+
 # @点名：只认句首，跳过研讨协议直接单聊。支持 @小林 / @小陈 / @豆包 / @WorkBuddy / @doubao / @wb
 _MENTION = re.compile(r"^\s*[@＠]\s*(workbuddy|doubao|豆包|wb|小林|小陈)\s*[:：,，]?\s*", re.I)
 _ALIASES = {
