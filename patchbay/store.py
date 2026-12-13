@@ -296,6 +296,9 @@ class RunStore:
                 "duration_ms": turn.duration_ms,
                 "raw_ref": turn.raw_ref,
                 "extra": turn.extra,
+                "usage": turn.usage,
+                "finish_reason": turn.finish_reason,
+                "error_kind": turn.error_kind,
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -312,6 +315,8 @@ class RunStore:
             "broadcast_id": (turn.extra or {}).get("broadcast_id"),
             "ts": turn.ended_at or _now_iso(),
             "raw_ref": turn.raw_ref, "extra": turn.extra,
+            "usage": turn.usage, "finish_reason": turn.finish_reason,
+            "error_kind": turn.error_kind,
         })
         tid = f"{data['seq']:04d}-{lane}"
         turn.id = tid
@@ -487,6 +492,9 @@ class RunStore:
             "sha256": _sha256(out),
             "raw_ref": record.get("raw_ref") or "",
             "extra": record.get("extra") or {},
+            "usage": record.get("usage"),
+            "finish_reason": record.get("finish_reason") or "",
+            "error_kind": record.get("error_kind") or "",
         }
         if kind == "merge" and record.get("chosen"):  # 旧数据兼容，V2 不再写
             payload["chosen"] = record["chosen"]

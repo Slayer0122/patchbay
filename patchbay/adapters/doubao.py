@@ -12,7 +12,7 @@ import json
 import re
 import time
 
-from ..adapters.base import Adapter, Turn
+from ..adapters.base import Adapter, Turn, error_kind_of
 from .. import config
 from . import extract
 
@@ -1024,6 +1024,7 @@ class DoubaoAdapter(Adapter):
             started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=int((time.time() - t0_ts) * 1000),
             raw_ref="", extra={"reason": reason},
+            error_kind=error_kind_of(status, reason),
         )
 
     # ---------- 模型 ----------
