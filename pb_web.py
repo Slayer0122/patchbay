@@ -813,6 +813,35 @@ def _direct_children(run_id: str) -> list:
     return out
 
 
+def _run_work_locked(run_id: str) -> bool:
+    """这条 run 自己还有没有会写回 STATE 的工作（调用方必须持有 LOCK）。
+
+    只认它自己的在跑/排队：别的 run 的私聊、连接检测、列会话都不算。
+    以前用“任一 lane 忙 / 任一队列非空”一刀切，导致启动刷新期间点记录
+    被静默拒绝——界面显示 A，服务端其实还在 B，随后前端又把客户端拉回 B。
+    """
+    if not run_id:
+        return False
+    if (STATE.get("run_id") or "") == run_id and (
+            STATE.get("busy") or STATE.get("stopping")):
+        return True
+    if RUN_ACTIVE.get(run_id, 0) > 0:
+        return True
+    if any(v > 0 for k, v in PENDING.items()
+           if k == run_id or k.startswith(run_id + "|")):
+        return True
+    if any(v > 0 for (k, _lane), v in PENDING_LANES.items()
+           if k == run_id or k.startswith(run_id + "|")):
+        return True
+    for name in LANE_NAMES:
+        for kind, payload in (QUEUES.get(name) or []):
+            if kind != "ask" or not isinstance(payload, dict):
+                continue
+            if str(payload.get("run_id") or "") == run_id:
+                return True
+    return False
+
+
 def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
     """把已有 discuss run 恢复为当前主线（重启后打开会话、点回分支时用）。
 
@@ -839,11 +868,12 @@ def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
         active = STATE.get("run_id") or ""
         if active and active != run_id and not allow_switch:
             return False
-        if (STATE.get("busy") or STATE.get("stopping") or STATE.get("worker_cmd")
-                or CREATE_ACTIVE or _any_lane_busy_locked()
-                or any(QUEUES[name] for name in QUEUES)
-                or any(PENDING.values()) or any(PENDING_LANES.values())
-                or any(RUN_ACTIVE.values())):
+        # 创建/控制指令正在跑时不动主线（它们会重写 STATE 与 CORE.store）。
+        if STATE.get("worker_cmd") or CREATE_ACTIVE:
+            return False
+        # 只有“正在离开的这条主线”自己还有活时才挡：别的 run 的私聊、
+        # 连接检测、列会话都不该阻止用户把另一条记录设为当前主线。
+        if active and active != run_id and _run_work_locked(active):
             return False
         STATE.update({
             "run_id": run_id, "turns": turns, "speaker": speaker,
@@ -1448,13 +1478,28 @@ class Worker(threading.Thread):
     def on_open(self, payload):
         target, sid = payload["target"], payload["id"]
         ev, box = payload.get("ev"), payload.get("box")
+        sid = str(sid).strip()
         self.set_status(f"切换 {target} 会话…")
         try:
-            self._ad(target).open_session(sid)
+            ad = self._ad(target)
+            ad.open_session(sid)
+            # 一致性校验：适配器必须真的停在这条会话上才允许报成功。
+            # 只信 open_session 的返回值不够——点击被浮层吞掉、goto 落点不对时
+            # 它可能仍然返回 True，随后前端就会继续拿错会话发消息。
+            try:
+                cur = str(ad.current_session() or "").strip()
+            except Exception:
+                cur = ""
+            if cur != sid:
+                raise RuntimeError(
+                    f"session_switch_failed: 当前 {cur or '未知'} != 目标 {sid}")
             with LOCK:
                 STATE["status"] = f"{target} 已切到会话 {sid}"
+                bound = STATE["bound"].setdefault(target, {})
+                bound.update({"ok": True, "why": "会话列表正常", "id": sid})
             if box is not None:
                 box["ok"] = True
+                box["current"] = cur
         except Exception as e:
             with LOCK:
                 STATE["status"] = f"切换失败：{e}"

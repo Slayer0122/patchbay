@@ -1110,20 +1110,24 @@ class DoubaoAdapter(Adapter):
         return text.splitlines()[0].strip() if text else ""
 
     def _ensure_model_page(self) -> bool:
-        """首页没有模型选择器：先进入最近一个对话。"""
+        """首页没有模型选择器：先回到已绑定的会话，再退到最近一个对话。"""
         page = self._connect()
         if self._model_button(page):
             return True
-        try:
-            sid = page.evaluate("""() => {
-              for (const a of document.querySelectorAll('a[href*="/chat/"]')) {
-                const m = (a.getAttribute('href') || '').match(/\\/chat\\/(\\d+)/);
-                if (m) return m[1];
-              }
-              return '';
-            }""")
-        except Exception:
-            sid = ""
+        # 绑定过的会话优先：侧栏第一个链接可能正好是另一条对话，
+        # 拿它来“随便进一个会话”会把客户端带离目标会话。
+        sid = str(getattr(self, "_session_id", "") or "").strip()
+        if not sid:
+            try:
+                sid = page.evaluate("""() => {
+                  for (const a of document.querySelectorAll('a[href*="/chat/"]')) {
+                    const m = (a.getAttribute('href') || '').match(/\\/chat\\/(\\d+)/);
+                    if (m) return m[1];
+                  }
+                  return '';
+                }""")
+            except Exception:
+                sid = ""
         if not sid:
             return False
         try:
@@ -1255,8 +1259,10 @@ class DoubaoAdapter(Adapter):
 
     def current_session(self):
         page = self._connect()
-        m = page.url.rstrip("/").split("/")[-1]
-        return m if m.isdigit() else ""
+        # 只认路径里的 /chat/<id>：url 末尾可能带 query/斜杠，按整段取会把
+        # 正确的会话 id 判成空，进而触发误报“切换失败”。
+        m = re.search(r"/chat/(\d+)", page.url or "")
+        return m.group(1) if m else ""
 
     def open_session(self, sid):
         page = self._connect()

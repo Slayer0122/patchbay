@@ -1732,9 +1732,44 @@ async function loadRuns(autoOpen) {
     }
   }
   if (autoOpen) {
-    const first = items.find(r => (r.kind || 'discuss') !== 'direct') || items[0];
+    // 启动时优先恢复服务端正在跑的 run：只按列表第一条打开会把视图和会话
+    // 误导到另一条记录上（服务端主线没变，页面却显示旧记录）。
+    let first = items.find(r => (r.kind || 'discuss') !== 'direct') || items[0];
+    try {
+      const s = await api('/api/state');
+      const live = s && s.run_id ? items.find(r => r.run_id === s.run_id) : null;
+      if (live) {
+        first = live;
+      } else {
+        // 服务端刚启动、还没有主线：优先跟客户端“当前会话”所属的记录，
+        // 否则按列表第一条打开会把你刚切过去的会话又拽回另一条记录。
+        const owner = await ownerOfCurrentSessions(items);
+        if (owner) first = items.find(r => r.run_id === owner) || first;
+      }
+    } catch (e) { /* 读不到状态就退回第一条 */ }
     if (first) openRun(first.run_id);
   }
+}
+
+/* 启动时用客户端当前会话反查它属于哪条 Patchbay 记录（客户端没起来就返回空） */
+async function ownerOfCurrentSessions(items) {
+  for (const t of ['doubao', 'workbuddy']) {
+    try {
+      // 页面刷新时若后台正在跑长任务，/api/sessions 可能等到 25s；
+      // 启动恢复不能被它卡住，1.5s 拿不到就按旧逻辑退回第一条。
+      const d = await Promise.race([
+        api('/api/sessions?target=' + t),
+        new Promise(res => setTimeout(() => res(null), 1500)),
+      ]);
+      if (!d || d.ok === false) continue;
+      const cur = String(d.current || '');
+      const owner = (d.occupied || {})[t + ':' + cur] || '';
+      if (!owner) continue;
+      const rec = items.find(r => r.run_id === owner && (r.kind || 'discuss') !== 'direct');
+      if (rec) return owner;
+    } catch (e) { /* 换另一侧再试 */ }
+  }
+  return '';
 }
 
 let CUR_RUN = null;
@@ -1742,6 +1777,11 @@ let CUR_RUN_LANE = '';     // 当前打开的是私聊记录时固定投递的 l
 let NEW_PENDING = false;   // 新对话流程中，别把旧 run 又渲染回来
 let FOLLOW_LIVE = true;    // false = 正在翻旧记录，不跟着当前 run 跳
 let SERVER_RUN = null;     // 服务端当前 run，用来识别新开的一段
+let ALIGN_RUN = '';        // 刚切换过去的 run：窗口期内以服务端主线为准对齐客户端
+let ALIGN_AT = 0;
+let ALIGN_BIND = {doubao: '', workbuddy: ''};   // 刚切换过去那条记录自己的绑定（没绑定就是空）
+let STALE_SESSIONS = {doubao: '', workbuddy: ''};   // 切换前客户端停的会话：别当成新的手动切换
+let SYNC_FIRST = true;     // 首次连接检测：只恢复绑定，不把客户端的旧会话当成手动切换
 let MERGED_VIEW = false;   // 正在看合并视图：实时轮次不要盖掉段序列
 let MERGED_BRANCH = false; // 合并记录的双列只读视图：挡实时平铺，但不挡主输入续写
 let READ_ONLY = false;     // 只读回放：输入与发送全禁用
@@ -1768,12 +1808,19 @@ async function openRun(runId, fromClick, skipReload) {
     const d = await api('/api/run?id=' + encodeURIComponent(runId));
     const bind = (d.bind || {});
     const ids = bindIds({bind});
+    // 切换前两侧客户端应该停在哪：用于识别“还停在旧会话”的残留，
+    // 避免切换后把旧会话误判成用户新的手动切换又跟回去。
+    const prevIds = {
+      doubao: expectedSessionFor('doubao') || (SEL.doubao && SEL.doubao.id) || '',
+      workbuddy: expectedSessionFor('workbuddy') || (SEL.workbuddy && SEL.workbuddy.id) || '',
+    };
     const cached = RUN_CACHE[runId] || {};
     directSig = turnsSig(d.turns);
     // 重启后服务端没有当前 run：点开有绑定的会话就恢复成当前主线，
     // 否则分支状态、分叉按钮都拿不到 RUNS 里的数据。
     // 自动打开（fromClick 为空）只允许在服务端没有 active run 时恢复，避免刷新页面时抢走正在用的会话。
     let activated = false;
+    let activationBlocked = '';   // 非空 = 没切成当前主线，界面必须只读，避免发错会话
     let runState = cached.state || '';
     if ((cached.kind || 'discuss') !== 'direct' && (ids.doubao || ids.workbuddy)) {
       try {
@@ -1783,7 +1830,19 @@ async function openRun(runId, fromClick, skipReload) {
         });
         activated = !!(act && act.ok && act.activated);
         if (activated && act.state) runState = act.state;
-      } catch (e) { /* 恢复失败就按历史记录查看 */ }
+        else if (fromClick) {
+          activationBlocked = (act && act.error)
+            ? ('服务端拒绝：' + act.error)
+            : '另一条记录正在生成或还有排队指令';
+          addSys('没能切到「' + (d.topic || runId) + '」：' + activationBlocked
+            + '。为避免消息发到别的会话，这条先按只读显示；等它跑完再点一次即可。', true);
+        }
+      } catch (e) {
+        if (fromClick) {
+          activationBlocked = String(e);
+          addSys('切到这条记录失败：' + e, true);
+        }
+      }
     }
     const branchView = activated && runState === 'frozen';
     const mergedView = !!d.merged && !branchView;
@@ -1791,9 +1850,20 @@ async function openRun(runId, fromClick, skipReload) {
     if (activated) {
       SERVER_RUN = runId;
       FOLLOW_LIVE = true;
+      // 主线切过来了：立刻把两侧客户端对齐到这条记录的绑定会话，
+      // 不用等下一轮 60s 检测（那期间容易被当成“手动切走”又跟回去）。
+      ALIGN_RUN = runId;
+      ALIGN_AT = Date.now();
+      ALIGN_BIND = {doubao: ids.doubao || '', workbuddy: ids.workbuddy || ''};
+      setTimeout(() => syncLinks(true), 300);
     } else if (fromClick) {
       // 只有用户自己点开旧记录时才停止跟随；合并视图要停在段序列上，不跟实时列表抢重绘
       FOLLOW_LIVE = mergedView ? false : (runId === SERVER_RUN);
+      if (activationBlocked) {
+        ALIGN_RUN = '';
+        ALIGN_BIND = {doubao: '', workbuddy: ''};
+        STALE_SESSIONS = {doubao: '', workbuddy: ''};
+      }
     }
     NEW_PENDING = false;
     CUR_RUN = runId;
@@ -1806,11 +1876,20 @@ async function openRun(runId, fromClick, skipReload) {
     // bind.lanes 有值 → 恢复绑定（选中该会话）；为空或已合并 → 只读回放
     if (ids.doubao) SEL.doubao = {id: ids.doubao, title: (bind.doubao || {}).title || ''};
     if (ids.workbuddy) SEL.workbuddy = {id: ids.workbuddy, title: (bind.workbuddy || {}).title || ''};
-    const readOnly = cached.state === 'merged' || !(ids.doubao || ids.workbuddy);
+    // 主线切换成功：记下两侧切换前的会话，客户端还停在那里时继续对齐而不是跟回旧记录
+    for (const t of ['doubao', 'workbuddy']) {
+      const next = ids[t] || '';
+      STALE_SESSIONS[t] = (activated && prevIds[t] && prevIds[t] !== next)
+        ? prevIds[t] : '';
+    }
+    const readOnly = !!activationBlocked || cached.state === 'merged'
+      || !(ids.doubao || ids.workbuddy);
     EMPTY_HINT = d.topic || '新会话：输入第一条消息开始';
-    setReadOnly(readOnly, cached.state === 'merged'
-      ? '只读回放：这条分支已合并，记录保留但不能再发送。'
-      : '只读回放：这条记录没有绑定会话，不能继续发送。');
+    setReadOnly(readOnly, activationBlocked
+      ? ('只读：' + activationBlocked + '。等后台空下来再点一次这条记录即可切换。')
+      : (cached.state === 'merged'
+          ? '只读回放：这条分支已合并，记录保留但不能再发送。'
+          : '只读回放：这条记录没有绑定会话，不能继续发送。'));
     seen = new Set(); optimistic = [];
     MERGED_BRANCH = false;
     // 切到别的 run：旧的分支编辑态必须退掉，否则主发送键会误投到旧 lane
@@ -1852,7 +1931,7 @@ async function openRun(runId, fromClick, skipReload) {
     }
     renderTurns(turns, {
       header: `已载入 · ${runId}` + (mergedView ? ' · 合并视图' : '')
-        + (readOnly ? ' · 只读' : '')
+        + (readOnly ? ' · 只读' : '') + (activationBlocked ? ' · 未激活' : '')
         + ` · ${NAMES.doubao}「${(bind.doubao && bind.doubao.title) || '—'}」× ${NAMES.workbuddy}「${(bind.workbuddy && bind.workbuddy.title) || '—'}」`,
       empty: d.topic || '新会话：输入第一条消息开始',
     });
@@ -2043,10 +2122,16 @@ function renderPending(agent, sinceTs, progress) {
 
 /* ---------- 侧边栏 ---------- */
 let sessionsLoading = false;
+let syncQueued = false;     // 检测在跑时又收到一次请求：跑完立刻补一轮，别丢
 let STATE_SNAP = null;      // 最近一次 /api/state，用于刷新时比对绑定
 
 /* 当前 run 在这一侧绑定的 session_id；没有 run 就退回 STATE.bound 的 id */
 function expectedSessionFor(target) {
+  // 刚切换过记录：STATE_SNAP 可能还没刷新，以刚激活的那条记录的绑定为准；
+  // 没绑定的那一侧返回空，不能拿上一条记录的 SEL 去对齐。
+  if (alignWindow() && ALIGN_RUN === CUR_RUN) {
+    return String(ALIGN_BIND[target] || '');
+  }
   const s = STATE_SNAP;
   if (!s) return '';
   const activeId = s.active_run || s.run_id || '';
@@ -2057,45 +2142,127 @@ function expectedSessionFor(target) {
   return b.id ? String(b.id) : '';
 }
 
+/* 刚切到某条记录后的对齐窗口：窗口内以服务端主线为准，窗口外尊重用户手动切换 */
+function alignWindow() {
+  return !!(ALIGN_RUN && Date.now() - ALIGN_AT < 180000);
+}
+
+/* 把某一侧切到指定会话；返回 true 仅当服务端确认真的停在目标会话上 */
+async function openTo(target, sid, silent) {
+  try {
+    const rr = await api('/api/open', {target, id: sid});
+    if (rr && rr.ok !== false) return true;
+    if (!silent && rr && rr.error && rr.error !== 'harness_busy') {
+      addSys('切换 ' + NAMES[target] + ' 会话失败：' + rr.error, true);
+    }
+    return false;
+  } catch (e) {
+    if (!silent) addSys('切换 ' + NAMES[target] + ' 会话失败：' + e, true);
+    return false;
+  }
+}
+
 /* V5：刷新兼任连接检测。侧栏只列 Patchbay 对话，harness 原始会话只在「新建」选择器里出现，
-   这里不再渲染任何列表，只做"客户端还在不在 / 当前会话对不对"的检查与就地重绑。 */
+   这里不再渲染任何列表，只做"客户端还在不在 / 当前会话对不对"的检查与就地重绑。
+
+   会话切换规则（2026-12 修正）：
+   - 客户端在空白页 / 没有会话 → 恢复当前记录的绑定；
+   - 刚切换过记录（对齐窗口内）→ 以服务端主线为准把客户端拉齐；
+   - 用户手动切到另一条会话 → 跟随它所属的记录，绝不硬拉回旧记录；
+   - 首次检测只记录、不跟随，避免把上次退出时残留的会话当成一次手动切换。 */
 async function syncLinks(silent) {
-  if (sessionsLoading) return;
+  if (sessionsLoading) { syncQueued = true; return; }
   sessionsLoading = true;
   const rb = document.getElementById('reload');
   if (!silent) { rb.disabled = true; rb.textContent = '检测中'; }
-  await Promise.all(['doubao', 'workbuddy'].map(async t => {
+  const first = SYNC_FIRST && !STATE_SNAP;   // 首次检测只记录，不跟随
+  if (STATE_SNAP) SYNC_FIRST = false;
+  let expected = 0, aligned = 0;    // 对齐窗口的收敛统计
+  for (const t of ['doubao', 'workbuddy']) {
     try {
       const data = await api('/api/sessions?target=' + t);
       if (!data || data.ok === false) {
         if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + ((data && data.error) || '未知'), true);
-        return;
+        // 启动时客户端还在拉起，后台会回“忙”；隔几秒再试，别干等下一分钟的轮询
+        else if (String((data && data.error) || '').indexOf('忙') >= 0) {
+          setTimeout(() => syncLinks(true), 10000);
+        }
+        continue;
       }
-      // 客户端被手动切走后，就地绑回当前 run 的会话；
-      // harness_busy 只提示“有任务在跑”，不当连接失败。
+      const cur = String(data.current || '');
       const expect = expectedSessionFor(t);
-      if (expect && String(data.current || '') !== expect) {
-        const rr = await api('/api/open', {target: t, id: expect});
-        if (rr && rr.ok === false) {
-          if (rr.error === 'harness_busy') {
-            if (!silent) addSys(NAMES[t] + ' 有任务在跑，稍后刷新');
-          } else if (!silent) {
-            addSys('重新绑定 ' + NAMES[t] + ' 失败：' + (rr.error || '未知'), true);
-          }
+      const activeId = (STATE_SNAP && (STATE_SNAP.active_run || STATE_SNAP.run_id)) || '';
+      if (expect) expected += 1;
+      if (expect && cur === expect) {
+        aligned += 1;
+        STALE_SESSIONS[t] = '';
+        continue;
+      }
+
+      if (!cur) {
+        // 客户端停在空白页/首页：恢复当前记录的绑定
+        STALE_SESSIONS[t] = '';
+        if (expect && await openTo(t, expect, silent)) aligned += 1;
+        continue;
+      }
+
+      if (expect && alignWindow() && ALIGN_RUN === CUR_RUN) {
+        // 刚切过来的记录：以服务端主线为准对齐客户端，不走“跟随手动切换”
+        if (await openTo(t, expect, silent)) { aligned += 1; STALE_SESSIONS[t] = ''; }
+        else if (!silent) addSys(NAMES[t] + ' 有任务在跑，稍后自动对齐会话');
+        continue;
+      }
+
+      // 客户端还停在“切换前的那条会话”：继续对齐到新记录，绝不把它当成
+      // 一次新的手动切换跟回旧记录（否则切换会被旧会话悄悄撤销）。
+      if (STALE_SESSIONS[t] && cur === STALE_SESSIONS[t]) {
+        if (expect && await openTo(t, expect, silent)) {
+          aligned += 1;
+          STALE_SESSIONS[t] = '';
+        } else if (!silent) {
+          addSys(NAMES[t] + ' 仍停在切换前的会话，稍后自动对齐');
         }
-      } else if (!expect && data.current && STATE_SNAP
-                 && STATE_SNAP.bound && (STATE_SNAP.bound[t] || {}).ok === false) {
-        const rr = await api('/api/open', {target: t, id: data.current});
-        if (rr && rr.ok === false && rr.error !== 'harness_busy' && !silent) {
-          addSys('重连 ' + NAMES[t] + ' 失败：' + (rr.error || '未知'), true);
+        continue;
+      }
+      STALE_SESSIONS[t] = '';
+
+      // 用户手动切到了别的会话：跟随它所属的 Patchbay 记录，不硬拉回旧记录。
+      // 首次检测只记录、不跟随，避免把上次退出时残留的客户端会话当成一次手动切换。
+      const owner = (data.occupied || {})[t + ':' + cur] || '';
+      if (!first && owner && owner !== activeId) {
+        const act = await api('/api/run/activate', {run_id: owner, allow_switch: true});
+        if (act && act.ok && act.activated) {
+          const title = ((data.items || []).find(x => String(x.id) === cur) || {}).title || cur;
+          ALIGN_RUN = owner;
+          ALIGN_AT = Date.now();
+          if (!silent) addSys(NAMES[t] + ' 切到了「' + title + '」，已跟着切到对应记录');
+          await openRun(owner, false, true);
+          continue;
         }
+        if (!silent) {
+          addSys('这条 ' + NAMES[t] + ' 会话属于「' + owner + '」，但它现在不能切换（'
+            + ((act && act.error) || '可能有任务在跑') + '）；已保留你手动切到的会话', true);
+        }
+        continue;
+      }
+
+      // 没有归属（或首次检测）：尊重当前会话，不自动拉回
+      if (!owner && !silent) {
+        addSys(NAMES[t] + ' 当前在未绑定的会话上；发送前会自动回到本记录的绑定会话');
       }
     } catch (e) {
       if (!silent) addSys('读取 ' + NAMES[t] + ' 会话失败：' + e, true);
     }
-  }));
+  }
+  // 窗口内两侧都对齐才解除；没对齐就 10 秒后再试，避免窗口一直盖住用户的手动切换
+  if (alignWindow() && expected && aligned >= expected) {
+    ALIGN_RUN = '';
+  } else if (alignWindow() && expected && aligned < expected) {
+    setTimeout(() => syncLinks(true), 10000);
+  }
   sessionsLoading = false;
   if (!silent) { rb.disabled = false; rb.textContent = '刷新'; }
+  if (syncQueued) { syncQueued = false; syncLinks(true); }
 }
 
 /* 刷新 = 会话列表 + 两侧连接检测（D4：不再单独占一个绑定入口） */
@@ -3193,6 +3360,9 @@ async function poll() {
         MERGED_VIEW = false;    // 跟到实时主线时不能停在上一条的合并视图
         MERGED_BRANCH = false;
         lastCount = -1;
+        // 重新打开一次：把会话绑定(SEL)和只读状态对齐到这条 run，
+        // 否则下一个新对话会沿用上一条 run 的绑定
+        openRun(liveRun, false, true);
       }
       loadRuns(false);
     }
