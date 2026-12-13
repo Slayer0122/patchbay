@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from patchbay import relay, auto as automode, config, sponsors  # noqa: E402
+from patchbay import relay, auto as automode, config, sponsors, _proc  # noqa: E402
 from patchbay.adapters.base import Turn  # noqa: E402
 from patchbay.store import (  # noqa: E402
     RunMeta, RunStore, bind_lanes, bind_sessions, fork_enabled, load_bind,
@@ -2632,7 +2632,7 @@ def _git(args, cwd, timeout: int = 60):
     """跑一条 git 命令；返回 (returncode, stdout, stderr)。"""
     exe = shutil.which("git") or "git"
     try:
-        p = subprocess.run(
+        p = _proc.run(
             [exe] + list(args), cwd=cwd, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout,
         )

@@ -9,12 +9,11 @@ Launcher 会把参数吃掉）。
 """
 
 import os
-import subprocess
 import threading
 import time
 import urllib.request
 
-from . import config
+from . import config, _proc
 
 PORT = config.DOUBAO_CDP_PORT
 EXE = config.DOUBAO_EXE
@@ -33,7 +32,7 @@ def port_alive(timeout: float = 2.0) -> bool:
 def running() -> bool:
     """豆包桌面端在不在跑（不管有没有调试端口）。"""
     try:    
-        out = subprocess.run(
+        out = _proc.run(
             ["tasklist", "/FI", "IMAGENAME eq Doubao.exe", "/NH"],
             capture_output=True, text=True, timeout=10,
         ).stdout
@@ -55,10 +54,9 @@ def launch() -> bool:
         "if ($r.ReturnValue -ne 0) { Write-Output ('ERR:' + $r.ReturnValue) } else { Write-Output 'OK' }"
     )
     try:
-        out = subprocess.run(
+        out = _proc.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
             capture_output=True, text=True, timeout=40,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
         if "OK" in out:
             return True
@@ -66,10 +64,10 @@ def launch() -> bool:
         pass
     # 兜底：直接拉起，至少脱离控制台
     try:
-        subprocess.Popen(
+        _proc.popen(
             [EXE, f"--remote-debugging-port={PORT}"],
             cwd=WORKDIR,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00000008,
+            creationflags=0x00000008,
         )
         return True
     except Exception:

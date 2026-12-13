@@ -1,17 +1,22 @@
 """豆包用的自动化 Edge：拿 Patchbay 自己的 profile 起，内置（无窗口）或显示窗口两种模式。"""
 
 import os
-import subprocess
+import threading
 import time
 import urllib.request
 
-from . import config
+from . import config, _proc
 
 EDGE = config.EDGE_EXE
 PROFILE = str(config.EDGE_PROFILE)
 URL = config.EDGE_URL
 PORT = config.EDGE_CDP_PORT
 MODE_FILE = str(config.RUNTIME_DIR / "doubao-mode.txt")
+PS = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+_LOCK = threading.Lock()
+_LAUNCH_AT = 0.0
+_LAUNCH_GRACE = 60      # 自己拉起后的冷启动窗口期：只等端口，不重复 kill / 拉起
 
 
 def mode() -> str:
@@ -38,32 +43,26 @@ def port_alive(port: int = PORT, timeout: float = 2.0) -> bool:
 
 
 def kill(profile: str = PROFILE, grace: int = 12) -> None:
-    """先温和关闭（让它把 cookie 落盘），关不掉再强杀。只动这个 profile 的 msedge。"""
-    def pids(extra=None):
-        cmd = (
-            "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
-            f"Where-Object {{ $_.CommandLine -like '*{profile}*' }} | "
-            "ForEach-Object { $_.ProcessId }"
-        )
-        r = subprocess.run(
-            [os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-             "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-            capture_output=True, text=True, timeout=60,
-        )
-        return [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+    """先温和关闭（让它把 cookie 落盘），关不掉再强杀。只动这个 profile 的 msedge。
 
-    live = pids()
-    if not live:
-        return
-    for pid in live:
-        subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True, text=True)
-    deadline = time.time() + grace
-    while time.time() < deadline:
-        if not pids():
-            return
-        time.sleep(1)
-    for pid in pids():
-        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, text=True)
+    整段在一个隐藏的 PowerShell 里跑完，避免反复探测时弹一串命令行窗口。
+    """
+    pat = str(profile).replace("'", "''")
+    procs = ('$ps = Get-CimInstance Win32_Process -Filter "Name=\'msedge.exe\'" | '
+             f"Where-Object {{ $_.CommandLine -like '*{pat}*' }}; ")
+    script = (
+        procs
+        + "if (-not $ps) { exit 0 }; "
+        "$ps | ForEach-Object { try { (Get-Process -Id $_.ProcessId -ErrorAction Stop).CloseMainWindow() | Out-Null } catch {} }; "
+        f"$deadline = (Get-Date).AddSeconds({int(grace)}); "
+        "while ((Get-Date) -lt $deadline) { "
+        + procs
+        + "  if (-not $ps) { exit 0 }; Start-Sleep -Milliseconds 500 }; "
+        + procs
+        + "if ($ps) { $ps | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }"
+    )
+    _proc.run([PS, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+              capture_output=True, text=True, timeout=grace + 30)
 
 
 def launch(port: int = PORT, m: str | None = None) -> None:
@@ -80,27 +79,38 @@ def launch(port: int = PORT, m: str | None = None) -> None:
         args.append("--headless=new")
         args.append("--window-size=1280,900")
     args.append(URL)
-    subprocess.Popen(args, close_fds=True,
-                     creationflags=subprocess.CREATE_NO_WINDOW if m == "headless" else 0)
+    _proc.popen(args, close_fds=True)
 
 
 def ensure(port: int = PORT, wait: int = 30, m: str | None = None) -> bool:
+    global _LAUNCH_AT
     if port_alive(port):
         return True
-    kill()
-    time.sleep(2)
-    launch(port, m)
-    deadline = time.time() + wait
-    while time.time() < deadline:
+    with _LOCK:
+        # 并发调用只让第一个真正拉起，其余只等结果
         if port_alive(port):
             return True
-        time.sleep(1)
-    return False
+        now = time.time()
+        if _LAUNCH_AT and now - _LAUNCH_AT < _LAUNCH_GRACE:
+            deadline = _LAUNCH_AT + _LAUNCH_GRACE
+        else:
+            kill()
+            time.sleep(2)
+            launch(port, m)
+            _LAUNCH_AT = time.time()
+            deadline = _LAUNCH_AT + wait
+        while time.time() < deadline:
+            if port_alive(port):
+                return True
+            time.sleep(1)
+        return False
 
 
 def restart(m: str) -> bool:
     """换模式：杀掉当前这个，按新模式重开。"""
+    global _LAUNCH_AT
     set_mode(m)
     kill()
     time.sleep(2)
+    _LAUNCH_AT = 0.0        # 换模式必须重新拉起，跳过冷启动等待
     return ensure(m=m)
