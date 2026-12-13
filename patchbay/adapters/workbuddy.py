@@ -837,13 +837,29 @@ class WorkBuddyAdapter(Adapter):
             row.scroll_into_view_if_needed(timeout=4000)
         except Exception:
             pass
-        row.click()
-        for _ in range(16):
-            page.wait_for_timeout(300)
-            if self._cur_id(page) == sid:
-                if not page.query_selector(COMPOSER):
-                    raise RuntimeError("切换会话后没有找到输入框")
-                return True
+
+        def wait_switch(tries: int) -> bool:
+            for _ in range(tries):
+                page.wait_for_timeout(300)
+                if self._cur_id(page) == sid:
+                    if not page.query_selector(COMPOSER):
+                        raise RuntimeError("切换会话后没有找到输入框")
+                    return True
+            return False
+
+        # 侧栏左下角的头像/签到浮层会盖住行中心，真实点击会被浮层吃掉。
+        # 先对行内标题做 DOM click（React 的 onClick 就在这一层），
+        # 没生效再退回整行的真实点击。
+        target = row.query_selector("[class*='title']") or row
+        target.evaluate("e => e.click()")
+        if wait_switch(8):
+            return True
+        try:
+            row.click(timeout=5000)
+        except Exception:
+            pass
+        if wait_switch(16):
+            return True
         raise RuntimeError(f"点了会话 {sid} 但没切过去")
 
 
