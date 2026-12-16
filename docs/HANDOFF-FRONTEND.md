@@ -6,17 +6,19 @@
 
 ## 一、现在是什么状态
 
-- 当前处于 `1.1.0-beta` 预览阶段（版本号见 `version.json` / `pyproject.toml`）。
-- 全量单测：`python -m unittest discover -s tests`，**175 项全过**。
-- 真实环境已跑通：内置 harness 单槽（内置 + CDP 混合）与**两槽都选内置**的真实对话
-  （两槽 `openai`，两轮后能复述上一轮的暗号、`usage` 分槽统计正确）。
-- 内置 harness 要跑起来，本机需在 `patchbay.local.json` 配 `builtin`
+- 当前版本为 `1.1.0-beta` 预览阶段（版本号见 `version.json` / `pyproject.toml`）。
+- 本版新增：**内置反代网关（可选，默认关，见第 8 节 / `docs/BUILTIN-GATEWAY.md`）**、
+  **检查更新改为读正式 Release（见第 9 节）**。
+- 测试：`python -m unittest discover -s tests` 全量通过。
+- 内置 harness 已支持单槽及双槽对话，能记住前文（上下文由 ctx 真源重建，`usage` 分槽统计）。
+- 内置 harness 使用前需在 `patchbay.local.json` 配 `builtin`
   （`base_url` / `model` / `api_key_env`，见 `config.example.json` 与规格 §6.1）；
   密钥只从环境变量读取，不落盘、不进仓库。
-- 内置 harness 是「我们的 `openai` driver + ctx 真源 + 外部 OpenAI 兼容网关」，
-  Patchbay 自己**不实现、不托管**模型网关。
-- 未做真实 E2E 的项：真实豆包/WB 桌面客户端的拉起与绑定（A5/A17/A18/A21 等）、真实长任务首包慢状态、
-  真实 too_long 长对话闭环。后端逻辑已有单测覆盖，但没在真客户端上实测。
+- 内置 harness 是「`openai` driver + ctx 真源 + OpenAI 兼容网关」；
+  网关既可以是外部自建的，也可以通过下面第 8 节的**可选内置反代网关**随 Patchbay 一起启停。
+- 仍需在真实环境验收的项：真实豆包/WB 桌面客户端的拉起、绑定与同 driver 并发；真实长任务首包慢状态；
+  真实 `too_long` 长对话闭环与折叠重发；真实账号经内置网关调用模型；立即更新到更高正式版。
+  后端逻辑有单元测试覆盖，上述场景尚待真机端到端验证。
 
 ## 二、前端可能需要有的功能
 
@@ -85,7 +87,30 @@
 - 不要提供「一键按阈值自动删除」；合并中/冻结中的会话、以及最近 N 天内的会话受保护，不应出现在可清理列表里；
 - 清理结果应明确反馈删了什么、释放了多少。
 
-### 8. 其他一致性
+### 8. 内置反代网关（可选，默认关）
+- 设置里提供一个**开关**：关（默认）时没有任何网关进程；打开后网关随 Patchbay 启动/停止（后端已做生命周期）；
+- 开关打开后，可显示网关状态（运行中/已停止/启动失败及原因、端口、地址）、提供「打开网关面板」入口
+  （面板是网关自带的完整 Web 管理界面，账号登录/模型/用量都在里面，不用重新设计）；
+- 网关启用且用户未显式配置别的上游时，内置 harness 自动走本机网关；如需换模型，可在网关面板/模型清单里选；
+- 提醒用户网关面板有默认密码需自行修改；网关的账号登录、签到等都发生在它自己的面板里。
+  （详细接口与字段见 `docs/BUILTIN-GATEWAY.md`；后端状态见 `/api/state.gateway`、`/api/gateway`、`POST /api/gateway/toggle`）
+
+### 9. 检查更新（面向用户的行为变化）
+- 检查更新现在**只认 GitHub 正式 Release**：读 Releases 列表，跳过 draft 和 prerelease，按版本号取最大的正式 tag
+  （例如正式版 `v1.1.0`）；**不再读 main 分支的 `version.json` / `pyproject.toml`**，所以 main 上先挂着的
+  `1.1.0-beta` 这类预览版本不会推给正式用户；
+- 版本比较语义：数字段逐段比较（1.0.10 > 1.0.9）；预发布版（带 beta/rc/alpha 等后缀或标记 prerelease）
+  **不会作为更新提示**；正在用 beta 的用户，同数字的正式版发布后会提示「可升级到正式版」；
+- 显示信息来自 Release 本身：版本号取 tag（去掉 `v`）、更新要点取 Release 正文里的列表项（去掉小节标题、
+  「下载：…」行）、链接取 Release 页面（没有则回退 Releases 列表页）；
+- 界面需要展示的字段没变：`current / latest / update / notes / url`，后端额外给了 `tag / published_at / source: "release"` 可选用；
+- 「立即更新」按钮行为也改了：不再 `git merge origin/main`，而是把**最新正式 Release 的 tag** fetch 下来做 ff-only 合并
+  （`git merge --ff-only <tag>`）；不会更新到 main 上的 beta 代码；本地有未提交改动、当前代码不是该 tag 的直系旧版时
+  会拒绝并提示原因，不会 reset；更新成功后照旧自动重启；
+- 空状态/失败：如果远端目前只有预发布版、没有正式版 Release，接口返回错误并在弹层里显示（不是显示「有新版本」）；
+- 仍为只读/本地操作：`POST /api/update/check` + `/api/update/cancel` + `/api/update/apply`（仅本机管理员）。
+
+### 10. 其他一致性
 - 只使用内置 harness 的会话（没有任何客户端会话绑定）应当和普通会话一样可继续输入、有新消息、能点重试，
   不能显示成「没有绑定会话 → 只读回放」（后端已把这类会话视为有效会话，前端此前展示只读的问题已修）；
 - 大模型/内置槽位的失败提示、折叠入口在页面刷新或切到历史 run 后仍然正确显示（以 `/api/run` 返回的该 run 数据为准）；
@@ -109,18 +134,26 @@
 | `GET /api/runs/stats` | 只读统计：`runs / bytes / keep_days / keep_gb / over / over_reason` |
 | `GET /api/runs/gc/candidates` | 当前不受保护、可清理的 run 列表（含标题/时间/体积） |
 | `POST /api/runs/gc` | `{run_ids: [...]}` 用户点名清理，后端逐条确认受保护与否并写审计 |
+| `GET /api/state` → `gateway` | 内置反代网关状态：`enabled / running / owned / kind / port / url / panel_url / pid / started_at / accounts / accounts_ready / providers / error / log` |
+| `GET /api/gateway` | 上面这个网关状态快照（只读） |
+| `POST /api/gateway/toggle` | `{enabled: true|false}` 开关内置网关（仅本机管理员）；写回 `patchbay.local.json` 的 `gateway.enabled`，下次启动沿用；失败返回 502 + 原因 |
+| `POST /api/update/check` | 只读 GitHub 正式 Release 检查更新：返回 `ok / current / latest / update / notes / url / tag / published_at / source`；不再读 main 分支的 version.json |
+| `POST /api/update/apply` | `{confirm: true}` 把代码快进到最新正式 Release 的 tag（不合并 main 的 beta 代码）并触发重启；仅本机管理员 |
 
 其他约定：
 - 内置 harness 槽位的 `session_id` 恒为空、没有客户端会话；`/api/sessions` 对这类槽位直接返回
   `{ok: true, items: [], current: "", builtin: true}`，不会去碰 CDP 客户端；
 - 后端**不会**自动切换模型、自动折叠、自动截断历史或自动按阈值删文件，这些都由用户在界面上的明确操作触发；
 - 老的、没配置过 `builtin` 的 run 默认 driver 仍是 `cdp:doubao` / `cdp:workbuddy`，
-  `/api/state` 不带 `drivers`，行为与改造前一致。
+  `/api/state` 不带 `drivers`，行为与改造前一致；
+- 检查更新的数据源是 GitHub Releases（不是 main 分支），所以发版时必须建一个**正式** Release
+  （非 draft、非 prerelease，tag 形如 `v1.1.0`）更新才会被看到；只推 main/只提版本号不会提示更新。
 
 ## 四、已知缺口 / 可能需要继续跟进
 
 - 新建会话界面的 driver 选择、内置 harness 配置面板、runs 清理页：**前端尚未实现**；
 - 两槽都选内置 harness 时，两槽用的是同一个全局 `model`，不能给两个槽位配不同模型；
-- 真实 CDP 客户端上的拉起、会话绑定与同 driver 并发（A21）还没做真机验收；
+- 真实 CDP 客户端上的拉起、会话绑定与同 driver 并发还没做真机验收；
 - 真实网关下 `too_long` → 点「压缩前文并继续」→ 自动重发成功的完整闭环还没在真环境演过一遍（逻辑有单测）；
-- 真正的 `too_long` 出口按钮里没有「新开一场」，按规格就是换模型/折叠两个出口。
+- 真正的 `too_long` 出口按钮里没有「新开一场」，按规格就是换模型/折叠两个出口；
+- 内置反代网关尚未在真实账号上验证模型调用（需在网关面板授权/导入账号）；检查更新的「立即更新」也还没在真实有新版 Release 的情况下端到端验证过（逻辑有单测）。

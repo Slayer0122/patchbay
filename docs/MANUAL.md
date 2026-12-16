@@ -156,7 +156,7 @@ v1.0 起不再有「绑定」按钮，连接在启动时自动完成：
 |---|---|
 | 小林 · 模型 ▾ | 通道指示灯 + 切换豆包模型 |
 | 小陈 · 模型 ▾ | 通道指示灯 + 切换 WorkBuddy 模型 |
-| 检查更新 | 读远端 `version.json`，提示最新版本与更新要点 |
+| 检查更新 | 读 GitHub 正式 Release（跳过 beta/草稿），提示最新版本与更新要点 |
 | 赞助 | 赞助名单与支持方式 |
 | 帮助 | 常见问题、GitHub Issues、公开邮箱 |
 | 通道信息 | 当前走桌面版还是回退通道 |
@@ -379,7 +379,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8765/api/next -Method Post -Headers $h -
 | 页面空白 / 打不开 | 服务没起或端口被占 | 看 `.runtime/app.log`；改 `PB_PORT` 后重启 |
 | 托盘图标不见了 | Explorer 重启 | 重新运行 `python app.py`（单实例会唤出已有窗口） |
 | 自动模式不停 / 过早停 | 两边没同时表态 | 看状态栏停止原因与 `runs/<id>/auto.jsonl`；必要时手动停 |
-| 检查更新提示失败 | 网络到 GitHub 不通 / 仓库改名 | 看弹层错误；仓库改名需同步 `pb_web.py` 的 `UPDATE_URLS` 与 README 链接 |
+| 检查更新提示失败 | 网络到 GitHub 不通 / 仓库改名 / 远端还没有正式 Release | 看弹层错误；仓库改名需同步 `pb_web.py` 的 `REPO_SLUG` 与 README 链接 |
 
 ### 11.1 收集排障信息
 
@@ -442,7 +442,7 @@ v1.0 起侧栏只列 Patchbay 对话，一种列表。两边客户端的原始�
 - 无自动化测试与 CI，升级 Python/依赖后建议先 `python pb.py check`；
 - `runs/` 不自动清理；
 - 自动接力的停止判定是启发式，重要决策仍需人看一眼；
-- 「检查更新」依赖 GitHub 可达；仓库改名或默认分支变化时要同步 `UPDATE_URLS`。
+- 「检查更新」依赖 GitHub 可达，且只认**正式 Release**（非 draft、非 prerelease）；仓库改名时同步 `pb_web.py` 的 `REPO_SLUG`。
 - 豆包侧没有只读的存在性校验：选了已失效的豆包会话，要到第一句发送才会报错（见 KNOWN-ISSUES KI-004）。
 
 ---

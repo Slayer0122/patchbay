@@ -35,15 +35,18 @@
 | 位置 | 字段 | 作用 |
 |---|---|---|
 | `pyproject.toml` | `[project].version` | 本机版本；「检查更新」用它和远端比对 |
-| `version.json` | `version` | 远端版本；检查更新优先读它 |
+| `version.json` | `version` | 发版信息/更新要点；应用内「检查更新」改读 GitHub **正式 Release**（非 draft、非 prerelease），不直接读本文件 |
 | `pb_web.py` | `FALLBACK_VERSION` | 读不到 `pyproject.toml` 时的兜底版本 |
 
 规则：
 
 - 三处写成同一个语义化版本号（如 `0.1.6`），不要带 `v` 前缀。
-- **`version.json` 是远端版本的优先来源**：只改 `pyproject` 不改 `version.json`，用户检查更新仍会读到旧版本，不会提示更新。
-- 只改 `version.json` 不改 `pyproject`，用户装完新版后本机版本没变，会反复提示更新。
-- 版本比较按数字段进行（`1.9 < 1.10` 判断正确）；后缀会被忽略，`2.0.0-beta` 与 `2.0.0` 视为相同。预发布版请用数字递增，不要只靠后缀。
+- **检查更新只认正式 Release**：读 `GET /repos/{owner}/{repo}/releases`，跳过 `draft` 与 `prerelease`，按版本号取最大的正式 tag（`v1.2.3` → 版本 `1.2.3`），要点取 Release 正文；**不再读 main 分支的 `version.json` / `pyproject.toml`**。
+  - 只推 main / 只改 `version.json` / 只打 tag 而不建正式 Release：用户「检查更新」不会提示更新。
+  - 预发布版请标成 Release 的 prerelease（或 tag 带 `-beta` 等后缀），这样不会被推送；正式版请建非 draft、非 prerelease 的 Release。
+  - **beta 用户升级**：本机是 `x.y.z-beta`、远端出现同数字正式版 `x.y.z` 时会提示可升级到正式版。
+- 版本比较按数字段进行（`1.0.10 > 1.0.9`）；预发布版本（beta/rc 等）不会作为更新提示给正式用户。
+- 「立即更新」会把**最新正式 Release 的 tag** fetch 下来 `merge --ff-only`，不会合并 main 上的 beta 代码；本地不干净或当前代码不是该 tag 的直系旧版时拒绝并提示。
 - 版本号不要在 README 正文里写死；现有下载链接指向 `releases/latest`，不需要改。
 
 发版前自检（PowerShell 5）：
@@ -82,9 +85,9 @@ if ($v1 -ne $v2 -or $v1 -ne $v3) { Write-Error "版本号不一致，禁止发�
 - 远端没有 `version.json` 或解析失败时，会回退读远端 `pyproject.toml` 的版本号（没有更新要点）。
 - 检查顺序：raw.githubusercontent 的 `version.json` → jsDelivr 的 `version.json` → raw 的 `pyproject.toml` → jsDelivr 的 `pyproject.toml`，每个地址超时 4 秒。
 - `version.json` **必须推到 `main`**；只放在本地或只打 tag 不会生效。
-- 如果仓库名、用户名或默认分支变了，必须同步改 `pb_web.py` 里的 `UPDATE_URLS`（raw 与 jsDelivr 两组地址都要改），以及 `version.json` 的 `url`、README 的 Release 链接、`.github/FUNDING.yml`。
+- 如果仓库名/用户名变了，必须同步改 `pb_web.py` 里的 `REPO_SLUG`（检查更新读 Releases 用），以及 `version.json` 的 `url`、README 的 Release 链接、`.github/FUNDING.yml`。
 
-发版顺序建议：先改好并推送 `version.json` + `pyproject.toml`，再打 tag、建 Release、传 zip。反过来会出现「Release 已发布，但检查更新还看不到」。
+发版顺序建议：先改好并推送版本号，再打 tag、建 **正式 Release**（填好更新要点正文）、传 zip。只有正式 Release 才会被「检查更新」看到；顺序反过来（先建了 Release 但 zip 未上传完）用户会被提前提示更新。
 
 ---
 
@@ -157,7 +160,7 @@ if ($v1 -ne $v2 -or $v1 -ne $v3) { Write-Error "版本号不一致，禁止发�
 - [ ] `version.json` 的 `notes` 是本版真实变化，面向用户，没有内部代号
 - [ ] 依赖三处同步；新配置键已进 `config.example.json`
 - [ ] `python -m py_compile pb_web.py app.py` 通过
-- [ ] 启动后「检查更新」可用：已最新 → 显示版本；需更新 → 当前版本 / 箭头 / 最新版本 / 灰字要点
+- [ ] 启动后「检查更新」可用：已最新 → 显示版本；需更新 → 当前版本 / 箭头 / 最新版本 / 灰字要点（须有一个正式 Release；beta/草稿不应被提示）
 - [ ] 检查中点「关闭」：请求立即中断，服务端收到 `/api/update/cancel`
 - [ ] 分叉 / 合并、双发、删除会话、帮助、赞助、窄窗布局回归一遍
 - [ ] `python pb.py check`（两个客户端在线时）均可用
@@ -166,11 +169,12 @@ if ($v1 -ne $v2 -or $v1 -ne $v3) { Write-Error "版本号不一致，禁止发�
 
 ### 本地模拟「需要更新」弹窗
 
-1. 先把 `version.json` 推到远端（版本与当前一致即可）。
-2. 临时把本机 `pyproject.toml` 的 `version` 改成低于远端的值，例如 `0.0.1`；`FALLBACK_VERSION` 不用改。
-3. 直接点「检查更新」（本机版本是请求时读取的，不需要重启），应显示需更新、箭头、最新版本与灰字要点。
-4. 验证完把 `pyproject.toml` 改回真实版本，再点一次应显示「已是最新版本」。
-5. 确认没有把临时版本号提交。
+1. 确认远端已有一个正式（非 draft、非 prerelease）Release，例如 `v1.0.3`。
+2. 临时把本机 `pyproject.toml` 的 `version` 改成低于它的值，例如 `0.0.1`；`FALLBACK_VERSION` 不用改。
+3. 直接点「检查更新」（本机版本是请求时读取的，不需要重启），应显示需更新、箭头、最新版本与灰字要点（来自该 Release 正文）。
+4. 再验证：把本机版本改成 `1.0.4-beta`，不应提示可升级到 `1.0.3`；远端若只有 prerelease Release 应提示无正式版/检查失败，而不是「有新版本」。
+5. 验证完把 `pyproject.toml` 改回真实版本，再点一次应显示「已是最新版本」。
+6. 确认没有把临时版本号提交。
 
 ---
 
@@ -216,7 +220,8 @@ zip 绝不能包含：
 | `FALLBACK_VERSION` 没跟上 | 读不到 `pyproject.toml` 的发行方式会误判版本 |
 | `version.json` 没推到 `main` | 回退读远端 `pyproject.toml`，没有更新要点 |
 | `notes` 单条超 200 字或超过 12 条 | 被截断，用户看到的要点不完整 |
-| 仓库 / 用户 / 分支改名 | `UPDATE_URLS` 仍指向旧地址，检查更新全部失败 |
+| 仓库 / 用户改名 | `REPO_SLUG` 仍指向旧地址，检查更新全部失败 |
+| 只推 main 或只打 tag，没建正式 Release | 检查更新看不到新版本 |
 | 新增依赖只改 `pyproject.toml` | `setup.cmd` 装不上，或显示依赖就绪但启动报错 |
 | 改了 `config.py` 默认端口，没改启动脚本 | 服务与脚本端口不一致 |
 | `setup.ps1` 启动路径没同步 `PB_FORK` | 通过快捷方式启动时分叉 / 合并不可用 |

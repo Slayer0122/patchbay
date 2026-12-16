@@ -39,7 +39,8 @@ Patchbay 把两个只能坐在 GUI 里的 AI 接进同一条回合流：组长�
 | 分叉合并 | 主线一键分叉成左右两列并行，每列独立输入、可双发；两侧完成后合并并生成匿名总结，分支记录只读保留 |
 | 会话组合 | 新建对话时从两边已有会话各选一条组合成一条 Patchbay 对话；分支子对话收进父对话，不在客户端里新建会话 |
 | 全程落盘 | 每个 run 的 `turns/*.json`、`transcript.md`、`bind.json` 都存在 `runs/` |
-| 应用内更新 | 顶栏「检查更新」读 `version.json`，多源回退，提示最新版本与更新要点 |
+| 应用内更新 | 顶栏「检查更新」读 GitHub **正式 Release**（跳过 beta/草稿），提示最新版本与更新要点；「立即更新」拉取该正式 tag |
+| 内置反代网关（可选，默认关） | 开启后随 Patchbay 启停：把 WorkBuddy / Qoder / Trae 等账号接成 OpenAI 兼容接口并自带 Web 面板；关闭时不拉起 |
 | 桌面壳 | PyWebView 原生窗口 + 托盘 + 单实例；关窗只收托盘，不中断服务 |
 | 自愈 | 端口掉了自动带调试参数拉起豆包 / WorkBuddy，句柄失效自动重连 |
 
@@ -169,6 +170,9 @@ python pb.py run --seed "用三句话说明跳线盘的隐喻" --hops 4
 | `edge_exe` | `PB_EDGE_EXE` | 自动探测 | Edge 可执行文件 |
 | `workbuddy_cdp_port` | `PB_WORKBUDDY_CDP_PORT` | `9223` | WorkBuddy 调试端口 |
 | `workbuddy_exe` | `PB_WORKBUDDY_EXE` | 自动探测 | WorkBuddy 可执行文件 |
+| `gateway.enabled` | `PB_GATEWAY_ENABLED` | `false` | 是否启用内置反代网关（默认关，不拉起） |
+| `gateway.port` | `PB_GATEWAY_PORT` | `8788` | 内置网关本地端口（只绑 127.0.0.1） |
+| `gateway.data_dir` | `PB_GATEWAY_DATA_DIR` | `.runtime/gateway` | 网关账号/用量/日志数据目录 |
 
 额外开关：
 
@@ -255,7 +259,7 @@ patchbay/
 │  ├─ _edge.py            豆包网页版回退通道
 │  └─ adapters/           doubao / doubao_desk / workbuddy / base / extract
 ├─ web/index.html         单页 UI
-├─ version.json           远端版本与更新要点（检查更新读取）
+├─ version.json           版本与更新要点（发版信息，应用内检查更新改读 GitHub Release）
 ├─ docs/                  设计稿、实测记录、说明书、发版清单
 ├─ config.example.json    配置模板
 ├─ patchbay.local.json    本机配置（gitignore）
@@ -292,8 +296,10 @@ patchbay/
 ## 文档
 
 - [docs/MANUAL.md](docs/MANUAL.md) —— 完整说明书：安装、新建对话、分支合并、组长、排障、备份
+- [docs/BUILTIN-GATEWAY.md](docs/BUILTIN-GATEWAY.md) —— 内置反代网关（可选、默认关）的开关、接口与风险说明
 - [docs/RELEASE.md](docs/RELEASE.md) —— 发版清单：版本号、更新提示与附带脚本同步
-- [docs/PROJECT.md](docs/PROJECT.md) —— 立项书与边界
+- [docs/PROJECT.md](docs/PROJECT.md) —— 初版立项书（2026-11-17，历史沿革）
+- [docs/CHARTER-V1.1.md](docs/CHARTER-V1.1.md) —— v1.1 迭代立项书：自 v1.0.3 基线以来全部改动、范围、里程碑、验收与风险
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) —— 架构与待决问题
 - [docs/DEV-V1.md](docs/DEV-V1.md) —— v1 开发记录与实现要点
 - [docs/DIALOGUE-PATTERNS.md](docs/DIALOGUE-PATTERNS.md) —— 对话协议与接力规则
