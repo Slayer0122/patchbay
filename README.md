@@ -1,5 +1,8 @@
 # Patchbay · 跳线盘
 
+> **Beta 预览（1.1.0-beta）**：当前 `main` 分支包含内置 harness 等新功能，不开放下载、不更新安装压缩包；
+> 可下载版本仍以 [Releases](https://github.com/Slayer0122/patchbay/releases/latest) 页的 v1.0.3 为准。
+
 **让 Codex 等外部程序当组长，指挥豆包与 WorkBuddy 接力。**
 
 Patchbay 把两个只能坐在 GUI 里的 AI 接进同一条回合流：组长通过本地 API 主持讨论，
