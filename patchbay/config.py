@@ -139,6 +139,16 @@ BUILTIN_TIMEOUT = _int("timeout", "PB_BUILTIN_TIMEOUT", 900, section="builtin")
 if not _value("timeout", "PB_BUILTIN_TIMEOUT", "", section="builtin"):
     BUILTIN_TIMEOUT = _int("builtin_timeout", "PB_BUILTIN_TIMEOUT", BUILTIN_TIMEOUT)
 
+# ---------- 内置反代网关（可选，默认关闭；SPEC §6.7） ----------
+# patchbay.local.json 的 "gateway" 子对象，或 PB_GATEWAY_* 环境变量：
+#   {"gateway": {"enabled": false, "port": 8788, "data_dir": ".runtime/gateway"}}
+# enabled=false（默认）：启动时不拉起网关，行为与未内置时一致。
+GATEWAY_ENABLED = str(_value("enabled", "PB_GATEWAY_ENABLED", "0", section="gateway")
+                      or "0").strip().lower() in ("1", "true", "yes", "on")
+GATEWAY_PORT = _int("port", "PB_GATEWAY_PORT", 8788, section="gateway")
+GATEWAY_DATA_DIR = _path("data_dir", "PB_GATEWAY_DATA_DIR",
+                         RUNTIME_DIR / "gateway")
+
 # ---------- runs/ 保留策略（SPEC §4.7；只提示与手动清理，不自动删） ----------
 RUNS_KEEP_DAYS = _int("runs_keep_days", "PB_RUNS_KEEP_DAYS", 90)
 RUNS_KEEP_GB = _int("runs_keep_gb", "PB_RUNS_KEEP_GB", 2)

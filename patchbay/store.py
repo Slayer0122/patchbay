@@ -118,10 +118,16 @@ def _builtin_configured(builtin=None) -> bool:
             return bool(str(builtin.get("base_url") or "").strip())
         return bool(builtin)
     try:
-        from . import config
-        return bool(str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip())
+        from . import config, gateway
+        if bool(getattr(config, "BUILTIN_BASE_URL", "") or "").strip():
+            return True
+        return bool(gateway.enabled())
     except Exception:
-        return False
+        try:
+            from . import config
+            return bool(str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip())
+        except Exception:
+            return False
 
 
 def driver_for(lane: str, explicit: str = "", builtin=None) -> str:

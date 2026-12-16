@@ -31,3 +31,17 @@ Patchbay 是独立的非官方项目，与豆包（字节跳动）、WorkBuddy �
 
 Patchbay 通过本地调试接口操作第三方桌面应用，此类自动化行为可能受对应应用
 服务条款的约束。使用前请自行确认并遵守相关条款，风险自负。
+
+内置反代网关内核 / Embedded reverse-proxy gateway core
+-----------------------------------------------------
+Patchbay 可选内置了开源项目 cty1735/wb-proxy（MIT License）的反代网关内核，
+位于 patchbay/gateway_core/。来源、版本与完整许可文本见
+patchbay/gateway_core/THIRD_PARTY_NOTICES.md 与 patchbay/gateway_core/LICENSE。
+该组件默认关闭；启用后由 Patchbay 以子进程方式拉起，提供本地 OpenAI 兼容接口与
+Web 管理面板。它通过第三方服务的订阅/客户端接口进行协议转换，可能受相应服务条款约束，
+与相关厂商无隶属或背书关系，使用风险由使用者自行承担。
+
+Patchbay optionally bundles the open-source cty1735/wb-proxy reverse proxy
+(MIT License) under patchbay/gateway_core/. See THIRD_PARTY_NOTICES.md there
+for source/version/license. Disabled by default; when enabled it runs as a
+child process and is subject to the third-party terms of service.

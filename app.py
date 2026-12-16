@@ -134,6 +134,10 @@ def main():
                 srv.shutdown()
             except Exception:
                 pass
+        try:
+            pb_web.gateway.stop()
+        except Exception:
+            pass
         os._exit(0)
 
     def tray_thread():

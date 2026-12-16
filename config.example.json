@@ -7,5 +7,10 @@
   "doubao_cdp_port": 9224,
   "workbuddy_cdp_port": 9223,
   "edge_cdp_port": 9222,
-  "leader_label": "组长（Codex）"
+  "leader_label": "组长（Codex）",
+  "gateway": {
+    "enabled": false,
+    "port": 8788,
+    "data_dir": ".runtime/gateway"
+  }
 }

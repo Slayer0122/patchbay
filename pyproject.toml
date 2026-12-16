@@ -34,4 +34,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["patchbay", "patchbay.adapters"]
+packages = ["patchbay", "patchbay.adapters", "patchbay.gateway_core"]
+
+[tool.setuptools.package-data]
+gateway_core = ["dashboard.html", "pricing/*.json", "docs/*.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]

@@ -41,15 +41,39 @@ CONTENT_FILTER_WORDS = (
 )
 
 
+def _gateway_on() -> bool:
+    """内置反代网关是否启用（配置层，不触发任何 IO/拉起）。"""
+    try:
+        from .gateway import enabled as _gw_enabled
+        return bool(_gw_enabled())
+    except Exception:
+        return False
+
+
 def settings() -> dict:
-    """当前配置快照（每次读取 config 属性，便于测试/热替换）。"""
+    """当前配置快照（每次读取 config 属性，便于测试/热替换）。
+
+    内置反代网关启用时：base_url 若未显式配置（或仍是空的），自动指向
+    本机内置网关；显式配了别的上游时仍尊重配置。密钥仍只从环境变量读。
+    """
+    base = str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip().rstrip("/")
+    if _gateway_on():
+        # 显式启用了内置反代网关：默认让内置 harness 使用它；如果用户显式配了
+        # 另外的 base_url，仍尊重用户配置（内置网关只是可选的一层）
+        if not base or base == _gateway_base_url():
+            base = _gateway_base_url()
     return {
-        "base_url": str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip().rstrip("/"),
+        "base_url": base,
         "api_key_env": (str(getattr(config, "BUILTIN_KEY_ENV", "") or "PATCHBAY_LLM_KEY").strip()
                         or "PATCHBAY_LLM_KEY"),
         "model": str(getattr(config, "BUILTIN_MODEL", "") or "").strip(),
         "timeout": int(getattr(config, "BUILTIN_TIMEOUT", 0) or 0),
     }
+
+
+def _gateway_base_url() -> str:
+    from . import gateway as _gw
+    return f"http://127.0.0.1:{_gw.port()}/v1"
 
 
 def configured() -> bool:

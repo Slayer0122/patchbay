@@ -27,7 +27,7 @@ sys.path.insert(0, ROOT)
 
 from patchbay import relay, auto as automode, config, sponsors, _proc, upstream, ctx  # noqa: E402
 from patchbay.adapters.base import Turn, error_kind_of, layer_of  # noqa: E402
-from patchbay import decide  # noqa: E402
+from patchbay import decide, gateway  # noqa: E402
 from patchbay.store import (  # noqa: E402
     DRIVER_DEFAULT, DRIVERS, RunMeta, RunStore, bind_lanes, bind_sessions,
     driver_for, fork_enabled, lane_driver, load_bind,
@@ -3988,6 +3988,10 @@ def _schedule_restart(delay: int = 2) -> bool:
     if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
         flags |= subprocess.CREATE_NEW_PROCESS_GROUP
     try:
+        try:
+            gateway.stop()
+        except Exception:
+            pass
         subprocess.Popen(
             ["cmd", "/c", cmd], cwd=ROOT, creationflags=flags,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -4318,7 +4322,15 @@ class Handler(BaseHTTPRequestHandler):
             data["role"] = role
             data["pid"] = os.getpid()
             data["boot_at"] = BOOT_AT
+            try:
+                data["gateway"] = gateway.status()
+            except Exception as e:
+                data["gateway"] = {"enabled": False, "running": False,
+                                   "error": str(e)}
             self._json(data)
+            return
+        if path == "/api/gateway":
+            self._json({"ok": True, **gateway.status()})
             return
         if path == "/api/runs":
             self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
@@ -4543,6 +4555,37 @@ class Handler(BaseHTTPRequestHandler):
                     print(f"[rename] {rid} WB 同步{harness}：{box.get('error') or ''}",
                           flush=True)
             self._json({"ok": True, "title": meta.topic, "harness": harness})
+            return
+        elif path == "/api/gateway/toggle":
+            if role != "boss":
+                self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
+                return
+            want = payload.get("enabled")
+            if want is None:
+                want = not gateway.enabled()
+            want = bool(want)
+            try:
+                gateway.set_enabled(want)
+                if want:
+                    st = gateway.start()
+                    if not st.get("running"):
+                        gateway.set_enabled(False)
+                        gateway.stop()
+                        self._json({"ok": False, "error": st.get("error") or "内置网关启动失败",
+                                    "gateway": st}, 502)
+                        return
+                else:
+                    gateway.stop()
+                # 写回本地配置：下次启动沿用（默认仍是关）
+                try:
+                    gateway.set_enabled_persisted(want)
+                except Exception:
+                    pass
+                # 开关变化后重新探测上游模型列表（只读）
+                threading.Thread(target=_probe_upstream_once, daemon=True).start()
+                self._json({"ok": True, "gateway": gateway.status()})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, 500)
             return
         elif path == "/api/retry":
             code, body = _retry_action(payload)
@@ -5016,6 +5059,17 @@ def _recover_watchdog():
             pass
 
 
+def _probe_upstream_once():
+    """只读探一次上游模型列表并写入 STATE["upstream"]（失败静默）。"""
+    try:
+        ids = upstream.probe(timeout=1.0)
+    except Exception:
+        ids = None
+    if ids is not None:
+        with LOCK:
+            STATE["upstream"] = {"ok": True, "models": ids}
+
+
 def start_server(port=None):
     """起服务并把 serve_forever 丢到后台线程，返回 srv。桌面壳用这个。"""
     global WORKER, CORE
@@ -5038,17 +5092,17 @@ def start_server(port=None):
         WORKER = Worker()
         WORKER.start()
     ensure_leader_token()
+    # 内置反代网关：仅当显式启用时随 Patchbay 拉起（默认关，关时什么都不做）
+    if gateway.enabled():
+        try:
+            st = gateway.start()
+            if not st.get("running"):
+                print("内置网关未就绪：" + (st.get("error") or "未知原因"), flush=True)
+        except Exception as e:
+            print(f"内置网关启动失败：{e}", flush=True)
     # §6.4 启动探测：只读 GET /models，放后台线程，失败静默、不阻塞启动
     if upstream.configured():
-        def _upstream_probe():
-            try:
-                ids = upstream.probe(timeout=1.0)
-            except Exception:
-                ids = None
-            if ids is not None:
-                with LOCK:
-                    STATE["upstream"] = {"ok": True, "models": ids}
-        threading.Thread(target=_upstream_probe, daemon=True,
+        threading.Thread(target=_probe_upstream_once, daemon=True,
                          name="pb-upstream-probe").start()
     if not WATCHDOG["started"]:
         WATCHDOG["started"] = True
@@ -5070,6 +5124,11 @@ def main():
             time.sleep(1)
     except KeyboardInterrupt:
         pass
+    finally:
+        try:
+            gateway.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
