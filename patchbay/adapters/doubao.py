@@ -12,7 +12,7 @@ import json
 import re
 import time
 
-from ..adapters.base import Adapter, Turn, error_kind_of
+from ..adapters.base import Adapter, Turn, error_kind_of, layer_of
 from .. import config
 from . import extract
 
@@ -456,11 +456,13 @@ class DoubaoAdapter(Adapter):
         return False
 
     def _interrupted(self, t0, t0_ts, prompt, reason="用户停止") -> Turn:
+        # 用户主动停：layer=user、kind=cancelled，不计入熔断（规格 §5.2）
         return Turn(
             id="", agent=self.name, prompt=prompt, output="", status="interrupted",
             started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=int((time.time() - t0_ts) * 1000),
             raw_ref="", extra={"reason": reason},
+            error_kind="cancelled", layer="user",
         )
 
     # ---------- 发送 ----------
@@ -638,7 +640,9 @@ class DoubaoAdapter(Adapter):
         try:
             page = self._connect()
         except Exception as e:
-            return self._fail(t0, t0_ts, prompt, "error", str(e))
+            # 连不上客户端/页面：transport（规格 §5.2）
+            return self._fail(t0, t0_ts, prompt, "error", str(e),
+                              error_kind="client_unavailable", layer="transport")
 
         if should_stop and should_stop():
             return self._interrupted(t0, t0_ts, prompt)
@@ -649,12 +653,15 @@ class DoubaoAdapter(Adapter):
                 return self._fail(
                     t0, t0_ts, prompt, "error",
                     f"wrong_session: 页面会话 {cur or '未知'} != 绑定 {self._session_id}",
+                    error_kind="client_unavailable", layer="transport",
                 )
 
         try:
             extract.ensure(page)
         except Exception as e:
-            return self._fail(t0, t0_ts, prompt, "error", f"extract_unavailable: {e}")
+            # 抽取器注入失败：我们没读到，属 capture（规格 §5.2）
+            return self._fail(t0, t0_ts, prompt, "error", f"extract_unavailable: {e}",
+                              error_kind="extract_failed", layer="capture")
 
         key = _plain(prompt)[:16]
         try:
@@ -706,12 +713,14 @@ class DoubaoAdapter(Adapter):
         except Exception as e:
             # 发送没登记成功时输入框还留着原文，清掉重发一次不会造成重复消息
             if "send_not_registered" not in str(e):
-                return self._fail(t0, t0_ts, prompt, "error", str(e))
+                return self._fail(t0, t0_ts, prompt, "error", str(e),
+                                  error_kind="client_unavailable", layer="transport")
             time.sleep(0.8)
             try:
                 send_via = self._send(page, prompt)
             except Exception as e2:
-                return self._fail(t0, t0_ts, prompt, "error", str(e2))
+                return self._fail(t0, t0_ts, prompt, "error", str(e2),
+                                  error_kind="client_unavailable", layer="transport")
         sent_ts = time.time()
 
         # 发送回显：优先看新出现的 send_message；虚拟列表导致计数不增时，
@@ -745,14 +754,18 @@ class DoubaoAdapter(Adapter):
                     break
         if not echoed:
             if page.query_selector("button:has-text('登录')"):
-                return self._fail(t0, t0_ts, prompt, "auth", "登录态失效")
+                return self._fail(t0, t0_ts, prompt, "auth", "登录态失效",
+                                  error_kind="auth", layer="upstream")
             try:
                 leftover = _norm(page.inner_text(COMPOSER))
             except Exception:
                 leftover = ""
+            # 消息没进会话列表：我们没把话送出去，归 capture（§5.2 判据表未单列此项）
             if leftover and key and key in _plain(leftover):
-                return self._fail(t0, t0_ts, prompt, "error", "send_not_registered")
-            return self._fail(t0, t0_ts, prompt, "error", "send_not_registered")
+                return self._fail(t0, t0_ts, prompt, "error", "send_not_registered",
+                                  error_kind="extract_failed", layer="capture")
+            return self._fail(t0, t0_ts, prompt, "error", "send_not_registered",
+                              error_kind="extract_failed", layer="capture")
         echoed_ts = time.time()
 
         output = ""
@@ -776,7 +789,8 @@ class DoubaoAdapter(Adapter):
                 st = page.evaluate(self.LOCATE_REPLY_JS,
                                    {"key": key, "beforeIds": before_ids})
             except Exception as e:
-                return self._fail(t0, t0_ts, prompt, "error", f"locate_failed: {e}")
+                return self._fail(t0, t0_ts, prompt, "error", f"locate_failed: {e}",
+                                  error_kind="extract_failed", layer="capture")
             last_st = st
             if on_progress:
                 try:
@@ -853,7 +867,8 @@ class DoubaoAdapter(Adapter):
                 output = out2
                 reply_ids = []
         if not output:
-            turn = self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增文本")
+            turn = self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增文本",
+                              error_kind="timeout", layer="capture")
             turn.extra["capture_diag"] = {
                 "found": bool(last_st.get("found")),
                 "anchored": last_st.get("anchored") or "",
@@ -872,6 +887,7 @@ class DoubaoAdapter(Adapter):
                 return self._fail(
                     t0, t0_ts, prompt, "error",
                     f"wrong_session: 回答期间会话变成 {cur or '未知'}",
+                    error_kind="client_unavailable", layer="transport",
                 )
         self._save_cookies(page)   # 会话 cookie 会轮换，每轮成功就刷一次
         base = gen_done_ts or done_ts
@@ -1018,13 +1034,15 @@ class DoubaoAdapter(Adapter):
             out.pop()
         return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
-    def _fail(self, t0, t0_ts, prompt, status, reason) -> Turn:
+    def _fail(self, t0, t0_ts, prompt, status, reason,
+              error_kind: str = "", layer: str = "") -> Turn:
         return Turn(
             id="", agent=self.name, prompt=prompt, output="", status=status,
             started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=int((time.time() - t0_ts) * 1000),
             raw_ref="", extra={"reason": reason},
-            error_kind=error_kind_of(status, reason),
+            error_kind=error_kind or error_kind_of(status, reason),
+            layer=layer or layer_of(status, reason),
         )
 
     # ---------- 模型 ----------

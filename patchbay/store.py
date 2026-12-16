@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import queue
 import re
@@ -14,6 +15,9 @@ _RUN_ID_LOCK = threading.Lock()
 _RUN_ID_STAMP = ""
 _RUN_ID_SEQ = 0
 LANES = ("doubao", "workbuddy")
+# 一个槽能选的 driver（SPEC §3.5）。cdp:* 驱客户端会话，openai 走内置模型 HTTP。
+DRIVERS = ("cdp:doubao", "cdp:workbuddy", "openai")
+DRIVER_DEFAULT = {"doubao": "cdp:doubao", "workbuddy": "cdp:workbuddy"}
 _WRITE_LOCK = threading.Lock()
 _PATCH_LOCK = threading.Lock()
 _PATCH_PENDING = {}
@@ -107,8 +111,49 @@ class RunMeta:
         )
 
 
+def _builtin_configured(builtin=None) -> bool:
+    """builtin 是否已配：显式传值优先，否则看当前配置的 base_url 是否非空。"""
+    if builtin is not None:
+        if isinstance(builtin, dict):
+            return bool(str(builtin.get("base_url") or "").strip())
+        return bool(builtin)
+    try:
+        from . import config
+        return bool(str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip())
+    except Exception:
+        return False
+
+
+def driver_for(lane: str, explicit: str = "", builtin=None) -> str:
+    """一个槽的 driver：显式合法值优先；否则按位置默认。
+
+    唯一一处配置影响默认 driver 的地方（SPEC §6.6）：右槽（workbuddy）在
+    builtin.base_url 已配且档案没写 driver 时默认 openai。老档案不迁移、不改写。
+    """
+    lane = str(lane or "").strip()
+    explicit = str(explicit or "").strip()
+    if explicit:
+        if explicit in DRIVERS:
+            return explicit
+        logging.warning("未知 driver %r（槽 %s），按位置默认", explicit, lane)
+    if lane == "workbuddy" and _builtin_configured(builtin):
+        return "openai"
+    return DRIVER_DEFAULT.get(lane, "cdp:doubao")
+
+
+def lane_driver(name: str, info: dict, builtin=None) -> str:
+    """从 bind 结构（新式 lanes[] 或旧式 bind/dict）里读某个槽的 driver。"""
+    for item in bind_lanes(info):
+        if item.get("lane") == name:
+            return driver_for(name, item.get("driver") or "", builtin=builtin)
+    return driver_for(name, "", builtin=builtin)
+
+
 def bind_lanes(info: dict) -> list:
-    """把新式 lanes[] 或旧式 bind.{doubao,workbuddy} 统一成 lanes 列表。"""
+    """把新式 lanes[] 或旧式 bind.{doubao,workbuddy} 统一成 lanes 列表。
+
+    每项都带 driver：显式值合法就保留；缺失/非法按位置默认推断（不改写原文件）。
+    """
     if not isinstance(info, dict):
         return []
     raw = info.get("lanes")
@@ -122,6 +167,7 @@ def bind_lanes(info: dict) -> list:
                 continue
             lanes.append({
                 "lane": lane,
+                "driver": driver_for(lane, item.get("driver") or ""),
                 "session_id": str(item.get("session_id") or item.get("id") or ""),
                 "title": str(item.get("title") or ""),
             })
@@ -136,6 +182,7 @@ def bind_lanes(info: dict) -> list:
             item = {}
         lanes.append({
             "lane": lane,
+            "driver": driver_for(lane, item.get("driver") or ""),
             "session_id": str(item.get("session_id") or item.get("id") or ""),
             "title": str(item.get("title") or ""),
         })
@@ -143,10 +190,14 @@ def bind_lanes(info: dict) -> list:
 
 
 def bind_sessions(info: dict) -> dict:
-    """按 lane 折回旧式 {doubao: {id,title}, workbuddy: {id,title}} 供既有读取方使用。"""
+    """按 lane 折回旧式 {doubao: {id,title,driver}, workbuddy: {...}} 供既有读取方使用。"""
     out = {}
     for item in bind_lanes(info):
-        out[item["lane"]] = {"id": item["session_id"], "title": item["title"]}
+        out[item["lane"]] = {
+            "id": item["session_id"],
+            "title": item["title"],
+            "driver": item["driver"],
+        }
     return out
 
 
@@ -211,6 +262,42 @@ def _clean_title(raw: str, limit: int = 20) -> str:
     return (s[:limit] + "…") if len(s) > limit else s
 
 
+def _mark_incomplete(turn):
+    """§5.5：失败轮在 extra.incomplete 留元数据，成功轮清掉它。"""
+    if turn is None:
+        return
+    extra = getattr(turn, "extra", None)
+    if not isinstance(extra, dict):
+        extra = turn.extra = {}
+    status = str(getattr(turn, "status", "") or "")
+    if status == "ok":
+        extra.pop("incomplete", None)
+        return
+    layer = str(getattr(turn, "layer", "") or "").strip()
+    kind = str(getattr(turn, "error_kind", "") or "").strip()
+    reason = str(extra.get("reason") or "")
+    if not layer or not kind:
+        try:
+            from .adapters.base import error_kind_of, layer_of
+            if not layer:
+                layer = layer_of(status, reason)
+            if not kind:
+                kind = error_kind_of(status, reason)
+            if not getattr(turn, "layer", ""):
+                turn.layer = layer
+            if not getattr(turn, "error_kind", ""):
+                turn.error_kind = kind
+        except Exception:
+            pass
+    if not isinstance(extra.get("incomplete"), dict):
+        extra["incomplete"] = {
+            "layer": layer,
+            "error_kind": kind,
+            "duration_ms": int(getattr(turn, "duration_ms", 0) or 0),
+            "prompt": str(getattr(turn, "prompt", "") or ""),
+        }
+
+
 class RunStore:
     def __init__(self, root: str, run_id: str | None = None):
         self.root = root
@@ -234,7 +321,8 @@ class RunStore:
             else:
                 # 读旧 run：缺 meta.json 就取默认值，不落盘改写
                 self.meta = RunMeta.load(self.dir, self.run_id)
-        self.n = self._last_seq() if self.fork else 0
+        # 重开旧 run（补抓/重发/恢复）时也要接着已有序号写，不能从 0 覆盖老回合
+        self.n = self._last_seq()
 
     def _last_seq(self) -> int:
         d = os.path.join(self.dir, "turns")
@@ -275,6 +363,7 @@ class RunStore:
                 f.write(chunk)
 
     def save(self, turn) -> str:
+        _mark_incomplete(turn)
         if self.fork:
             w = _writer_for(self.dir)
             if threading.current_thread() is w.thread:
@@ -299,6 +388,7 @@ class RunStore:
                 "usage": turn.usage,
                 "finish_reason": turn.finish_reason,
                 "error_kind": turn.error_kind,
+                "layer": turn.layer,
             }
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -307,6 +397,7 @@ class RunStore:
 
     def _save_turn(self, turn) -> str:
         """写线程内执行：普通回合落盘 + 追加 lane 流水。"""
+        _mark_incomplete(turn)
         lane = self._lane(turn)
         data = self._write_turn_local({
             "kind": "turn", "lane": lane, "agent": turn.agent,
@@ -316,7 +407,7 @@ class RunStore:
             "ts": turn.ended_at or _now_iso(),
             "raw_ref": turn.raw_ref, "extra": turn.extra,
             "usage": turn.usage, "finish_reason": turn.finish_reason,
-            "error_kind": turn.error_kind,
+            "error_kind": turn.error_kind, "layer": turn.layer,
         })
         tid = f"{data['seq']:04d}-{lane}"
         turn.id = tid
@@ -326,8 +417,16 @@ class RunStore:
     def bind(self, info: dict):
         """记下这段 run 绑的是两边哪个会话（重启后靠它把历史和 harness 对上）。"""
         if not self.fork:
+            # 老式（非 fork）run 也落规整结构：每槽带 driver，缺就按位置默认
+            data = {
+                "topic": str(info.get("topic") or ""),
+                "at": str(info.get("at") or _now_iso()),
+                "ts": info.get("ts") if isinstance(info.get("ts"), (int, float)) else int(time.time()),
+                "lanes": bind_lanes(info),
+                "broadcast_shared": list(info.get("broadcast_shared") or []),
+            }
             with open(os.path.join(self.dir, "bind.json"), "w", encoding="utf-8") as f:
-                json.dump(info, f, ensure_ascii=False, indent=2)
+                json.dump(data, f, ensure_ascii=False, indent=2)
             return
         data = {
             "topic": str(info.get("topic") or ""),
@@ -420,6 +519,10 @@ class RunStore:
                     raise SnapshotFrozen(f"{tid} 已冻结，拒绝补抓")
             t["output"] = output
             t["status"] = status
+            if isinstance(extra, dict) and status == "ok":
+                # 补抓/恢复成功：incomplete 元数据随成功一起消失（§5.6 4a）
+                extra = dict(extra)
+                extra.pop("incomplete", None)
             t["extra"] = extra
             if self.fork:
                 t["sha256"] = _sha256(output)
@@ -495,6 +598,7 @@ class RunStore:
             "usage": record.get("usage"),
             "finish_reason": record.get("finish_reason") or "",
             "error_kind": record.get("error_kind") or "",
+            "layer": record.get("layer") or "",
         }
         if kind == "merge" and record.get("chosen"):  # 旧数据兼容，V2 不再写
             payload["chosen"] = record["chosen"]
@@ -764,6 +868,8 @@ class RunStore:
                 "prompt": t.get("prompt", ""),
                 "direct": bool((t.get("extra") or {}).get("direct")),
                 "broadcast_id": t.get("broadcast_id") or "",
+                "error_kind": t.get("error_kind") or "",
+                "layer": t.get("layer") or "",
             })
         return items
 
@@ -788,6 +894,10 @@ class RunStore:
             "kind": t.get("kind") or "turn",
             "direct": bool((t.get("extra") or {}).get("direct")),
             "broadcast_id": t.get("broadcast_id") or "",
+            "error_kind": t.get("error_kind") or "",
+            "layer": t.get("layer") or "",
+            "usage": (t.get("usage") if isinstance(t.get("usage"), dict)
+                      else ("unknown" if t.get("agent") in LANES else None)),
         }
 
     @staticmethod

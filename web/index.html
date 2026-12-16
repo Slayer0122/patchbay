@@ -411,6 +411,21 @@
   footer.readonly #readonly-note { display:block; }
   footer.readonly #inter { opacity:.5; }
 
+  /* 失败提示条（§5.3 plan() 的 message + buttons） */
+  #failbar { display:none; width:100%; align-items:center; gap:8px; flex-wrap:wrap;
+    font-size:12px; color:#e6c07b; border:1px solid #5a3a24; background:#221a12;
+    border-radius:8px; padding:7px 10px; }
+  #failbar.open { display:flex; }
+  #failbar .fb-msg { flex:1 1 220px; }
+  #failbar .fb-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  #failbar .fb-actions button { height:28px; padding:0 10px; border-radius:7px; font-size:12px; }
+  #foldbar { display:none; width:100%; align-items:center; gap:8px; flex-wrap:wrap;
+    font-size:12px; color:#a9b6c6; border:1px solid #2f3b4a; background:#141a21;
+    border-radius:8px; padding:6px 10px; }
+  #foldbar.open { display:flex; }
+  #foldbar .fb-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  #foldbar button { height:26px; padding:0 10px; border-radius:7px; font-size:12px; }
+
   /* 侧栏重命名 */
   .item .dots { flex:0 0 auto; width:16px; height:16px; padding:0; border:0;
     background:transparent; color:#6f7276; font-size:13px; line-height:14px;
@@ -612,6 +627,14 @@
         <button class="primary" id="bcast-send" title="发送（Enter）" aria-label="发送">↑</button>
         <button id="bcast-close">收起</button>
       </div>
+    </div>
+    <div id="failbar" aria-live="polite">
+      <span class="fb-msg" id="failbar-msg"></span>
+      <span class="fb-actions" id="failbar-btns"></span>
+    </div>
+    <div id="foldbar">
+      <span>已折叠前文：</span>
+      <span class="fb-actions" id="foldbar-btns"></span>
     </div>
     <div id="readonly-note">只读回放：这条记录没有绑定会话，不能继续发送。</div>
     <textarea id="inter" rows="1" placeholder="给两位模型发消息；Enter 发送"></textarea>
@@ -1429,7 +1452,16 @@ function bindIds(r) {
 
 function hasAnyBind(r) {
   const b = bindIds(r);
-  return !!(b.doubao || b.workbuddy);
+  if (b.doubao || b.workbuddy) return true;
+  // 只用内置 harness 的槽位没有客户端 session_id，但 driver 是 openai，
+  // 这类记录同样能继续发送（见 openRun 的 readOnly 判定）
+  const bb = (r && r.bind) || {};
+  return ['doubao', 'workbuddy'].some(k => bb[k] && bb[k].driver === 'openai');
+}
+
+function laneIsBuiltin(r, lane) {
+  const b = (r && r.bind) || {};
+  return !!(b[lane] && b[lane].driver === 'openai');
 }
 
 function runTitle(r) {
@@ -1801,11 +1833,162 @@ function setReadOnly(on, note) {
   document.getElementById('auto').disabled = READ_ONLY;
 }
 
+/* ---------- 失败提示条：渲染 plan() 结果，按钮调 /api/retry ---------- */
+let FAIL_SIG = '';
+let CUR_FAIL_HINT = null;
+let FOLD_SIG = '';
+
+function renderFailHint(hint, runId) {
+  const bar = document.getElementById('failbar');
+  const msg = document.getElementById('failbar-msg');
+  const box = document.getElementById('failbar-btns');
+  if (!bar || !msg || !box) return;
+  if (!hint || hint.visible === false) {
+    bar.classList.remove('open');
+    msg.textContent = '';
+    box.innerHTML = '';
+    FAIL_SIG = '';
+    CUR_FAIL_HINT = null;
+    return;
+  }
+  CUR_FAIL_HINT = Object.assign({}, hint, {run_id: runId || ''});
+  const btns = Array.isArray(hint.buttons) ? hint.buttons : [];
+  const sig = [runId || '', hint.turn_id || '', hint.action || '',
+    hint.message || '', btns.map(b => b.id || '').join(',')].join('|');
+  if (sig !== FAIL_SIG) {
+    FAIL_SIG = sig;
+    const who = NAMES[hint.agent] || hint.agent || '';
+    const detail = hint.reason ? '（' + hint.reason + '）' : '';
+    msg.textContent = (who ? who + '：' : '') + (hint.message || '上一轮失败') + detail;
+    box.innerHTML = '';
+    for (const b of btns) {
+      const btn = el('button', '', b.label || b.id || '');
+      btn.onclick = () => onFailButton(b.id || '', runId || '', hint.turn_id || '', hint);
+      box.appendChild(btn);
+    }
+  }
+  bar.classList.add('open');
+}
+
+function clearFailHint() {
+  renderFailHint(null, '');
+}
+
+function renderFolds(folds, runId) {
+  const bar = document.getElementById('foldbar');
+  const box = document.getElementById('foldbar-btns');
+  if (!bar || !box) return;
+  const list = Array.isArray(folds) ? folds : [];
+  const sig = (runId || '') + '|' + list.map(f => f.block || '').join(',');
+  if (sig === FOLD_SIG) return;
+  FOLD_SIG = sig;
+  box.innerHTML = '';
+  if (!list.length) { bar.classList.remove('open'); return; }
+  for (const f of list) {
+    const btn = el('button', '', '展开前文 · ' + f.block);
+    btn.title = f.range && f.range.length === 2
+      ? ('折叠 ' + f.range[0] + '–' + f.range[1]) : '';
+    btn.onclick = () => onUnfold(f.block, runId);
+    box.appendChild(btn);
+  }
+  bar.classList.add('open');
+}
+
+function onUnfold(block, runId) {
+  api('/api/unfold', {run_id: runId, block}).then(async r => {
+    if (!r || r.ok === false) {
+      addSys('展开失败：' + ((r && r.error) || '未知'), true);
+      return;
+    }
+    addSys('已展开前文 ' + block);
+    FOLD_SIG = '';
+    try {
+      const d = await api('/api/run?id=' + encodeURIComponent(runId));
+      if (runId === CUR_RUN) {
+        renderFolds(d.folds || [], runId);
+        renderFailHint(d.fail_hint || null, runId);
+      }
+    } catch (e) { /* 下一次轮询会补上 */ }
+  }).catch(e => addSys('展开失败：' + e, true));
+}
+
+function showModelChooser(models, current, runId, turnId, hint) {
+  const msg = document.getElementById('failbar-msg');
+  const box = document.getElementById('failbar-btns');
+  if (!msg || !box) return;
+  if (!models || !models.length) {
+    addSys('这条 upstream 没有返回可用模型', true);
+    return;
+  }
+  FAIL_SIG = '';
+  msg.textContent = '选择要重发本轮使用的模型（当前：' + (current || '—') + '）';
+  box.innerHTML = '';
+  for (const m of models) {
+    const btn = el('button', '', m === current ? ('当前 · ' + m) : m);
+    btn.onclick = () => chooseModel(m, runId, turnId);
+    box.appendChild(btn);
+  }
+  const cancel = el('button', '', '取消');
+  cancel.onclick = () => { FAIL_SIG = ''; renderFailHint(hint, runId); };
+  box.appendChild(cancel);
+}
+
+function chooseModel(model, runId, turnId) {
+  api('/api/retry', {run_id: runId, turn_id: turnId,
+                     button: 'switch_model', model}).then(r => {
+    if (!r || r.ok === false) {
+      addSys('切换模型失败：' + ((r && r.error) || '未知'), true);
+      return;
+    }
+    addSys(r.status || ('已切换到 ' + model + '，正在重发本轮…'));
+  }).catch(e => addSys('切换模型失败：' + e, true));
+}
+
+function onFailButton(button, runId, turnId, hint) {
+  if (!runId || !turnId) { addSys('这条失败缺少回合信息，刷新页面后重试', true); return; }
+  api('/api/retry', {run_id: runId, turn_id: turnId, button}).then(r => {
+    if (!r) return;
+    if (r.ok === false) { addSys('操作没成功：' + (r.error || ''), true); return; }
+    if (r.action === 'edit_prompt') {
+      const inter = document.getElementById('inter');
+      inter.value = r.prompt || '';
+      autoGrow();
+      inter.focus();
+      addSys('已把这一轮的原文填回输入框，改完再发送');
+      return;
+    }
+    if (r.action === 'refresh') { location.reload(); return; }
+    if (r.action === 'recover') {
+      addSys('正在重新读取页面…（最多 8 秒）');
+      clearFailHint();
+      return;
+    }
+    if (r.action === 'fold_now') {
+      addSys(r.status || '正在压缩前文…');
+      return;
+    }
+    if (r.action === 'resend') {
+      addSys(r.status || '正在重新发送本轮…');
+      return;
+    }
+    if (r.action === 'switch_model') {
+      if (r.queued) {
+        addSys(r.status || ('正在用 ' + (r.model || '新模型') + ' 重发本轮…'));
+        return;
+      }
+      showModelChooser(r.models || [], r.current || '', runId, turnId, hint);
+      return;
+    }
+    clearFailHint();
+  }).catch(e => addSys('操作失败：' + e, true));
+}
+
 async function openRun(runId, fromClick, skipReload) {
   try {
     // 点侧栏打开时先刷新 runs 缓存，避免拿旧的 state 判断“是否已合并”
     if (fromClick && !skipReload) await loadRuns(false);
     const d = await api('/api/run?id=' + encodeURIComponent(runId));
+    renderFolds(d.folds || [], runId);
     const bind = (d.bind || {});
     const ids = bindIds({bind});
     // 切换前两侧客户端应该停在哪：用于识别“还停在旧会话”的残留，
@@ -1822,7 +2005,9 @@ async function openRun(runId, fromClick, skipReload) {
     let activated = false;
     let activationBlocked = '';   // 非空 = 没切成当前主线，界面必须只读，避免发错会话
     let runState = cached.state || '';
-    if ((cached.kind || 'discuss') !== 'direct' && (ids.doubao || ids.workbuddy)) {
+    if ((cached.kind || 'discuss') !== 'direct'
+        && (ids.doubao || ids.workbuddy
+            || laneIsBuiltin(d, 'doubao') || laneIsBuiltin(d, 'workbuddy'))) {
       try {
         const act = await api('/api/run/activate', {
           run_id: runId,
@@ -1866,6 +2051,7 @@ async function openRun(runId, fromClick, skipReload) {
       }
     }
     NEW_PENDING = false;
+    clearFailHint();
     CUR_RUN = runId;
     CUR_RUN_LANE = (d.kind === 'direct' && !(d.fork_seq > 0)
                     && (d.origin_lane === 'doubao' || d.origin_lane === 'workbuddy'))
@@ -1882,8 +2068,11 @@ async function openRun(runId, fromClick, skipReload) {
       STALE_SESSIONS[t] = (activated && prevIds[t] && prevIds[t] !== next)
         ? prevIds[t] : '';
     }
-    const readOnly = !!activationBlocked || cached.state === 'merged'
-      || !(ids.doubao || ids.workbuddy);
+    // builtin(openai) 槽位没有客户端会话，不是「没绑定」；只有两槽都没有
+    // cdp 会话且都不是 openai 的旧记录才按只读回放。
+    const hasEngine = !!(ids.doubao || ids.workbuddy
+      || laneIsBuiltin(d, 'doubao') || laneIsBuiltin(d, 'workbuddy'));
+    const readOnly = !!activationBlocked || cached.state === 'merged' || !hasEngine;
     EMPTY_HINT = d.topic || '新会话：输入第一条消息开始';
     setReadOnly(readOnly, activationBlocked
       ? ('只读：' + activationBlocked + '。等后台空下来再点一次这条记录即可切换。')
@@ -1937,6 +2126,7 @@ async function openRun(runId, fromClick, skipReload) {
     });
     document.getElementById('runid').textContent = 'run ' + runId + (FOLLOW_LIVE ? '' : ' · 历史');
     document.getElementById('golive').hidden = FOLLOW_LIVE;
+    renderFailHint(d.fail_hint, runId);
   } catch (e) {
     addSys('读这段记录失败：' + e, true);
   }
@@ -2142,6 +2332,16 @@ function expectedSessionFor(target) {
   return b.id ? String(b.id) : '';
 }
 
+function laneDriverNow(t) {
+  const s = STATE_SNAP;
+  if (!s) return '';
+  if (s.drivers && s.drivers[t]) return String(s.drivers[t]);
+  const rid = s.active_run || s.run_id || '';
+  const run = (s.runs || []).find(r => r.run_id === rid);
+  const lane = run && (run.lanes || []).find(l => l.lane === t);
+  return (lane && lane.driver) ? String(lane.driver) : '';
+}
+
 /* 刚切到某条记录后的对齐窗口：窗口内以服务端主线为准，窗口外尊重用户手动切换 */
 function alignWindow() {
   return !!(ALIGN_RUN && Date.now() - ALIGN_AT < 180000);
@@ -2179,6 +2379,8 @@ async function syncLinks(silent) {
   if (STATE_SNAP) SYNC_FIRST = false;
   let expected = 0, aligned = 0;    // 对齐窗口的收敛统计
   for (const t of ['doubao', 'workbuddy']) {
+    // §3.4/§6.6：openai 槽位没有客户端会话，不询问也不拉起 CDP 客户端
+    if (laneDriverNow(t) === 'openai') continue;
     try {
       const data = await api('/api/sessions?target=' + t);
       if (!data || data.ok === false) {
@@ -3316,11 +3518,22 @@ async function poll() {
       document.getElementById('runid').textContent = s.run_id ? 'run ' + s.run_id : '';
     }
     document.getElementById('golive').hidden = FOLLOW_LIVE || !s.run_id;
+    const upModels = (s.upstream && Array.isArray(s.upstream.models))
+      ? s.upstream.models : [];
     document.getElementById('chinfo').textContent =
-      s.doubao_channel ? NAMES.doubao + '通道：' + s.doubao_channel : '';
+      (s.doubao_channel ? NAMES.doubao + '通道：' + s.doubao_channel : '')
+      + (upModels.length
+         ? (s.doubao_channel ? ' · ' : '') + '上游可用：'
+           + upModels.slice(0, 4).join('、') + (upModels.length > 4 ? '…' : '')
+         : '');
     for (const k of ['doubao', 'workbuddy']) {
-      const b = s.bound[k];
       const dot = document.getElementById('dot-' + k);
+      if (laneDriverNow(k) === 'openai') {
+        dot.className = 'dot ok';
+        dot.title = '内置 harness（无客户端会话）';
+        continue;
+      }
+      const b = s.bound[k];
       dot.className = 'dot' + (b ? (b.ok ? ' ok' : ' bad') : '');
       dot.title = b ? (b.ok ? '已连接' : '不可用：' + (b.why || ''))
                     : '未检测，点「刷新」可检查';
@@ -3409,6 +3622,25 @@ async function poll() {
         const rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
         renderPending(rec && rec.busy ? rec.busy_agent : null,
                       rec ? rec.busy_since : null, rec ? rec.progress : null);
+      }
+    }
+    // 失败提示条：当前主线看 s.fail_hint；私聊/分叉子 run 看 s.runs[] 里对应项。
+    // 服务器没给数据（例如翻看不在内存里的历史记录）时不覆盖 openRun 已渲染的提示。
+    if (CUR_RUN) {
+      let known = false, fh = null;
+      if (s.run_id === CUR_RUN) {
+        known = true;
+        fh = s.fail_hint || null;
+      } else {
+        const rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
+        if (rec) { known = true; fh = rec.fail_hint || null; }
+      }
+      if (known) {
+        if (fh) renderFailHint(fh, CUR_RUN);
+        else if (FAIL_SIG) renderFailHint(null, '');
+      }
+      if (s.run_id === CUR_RUN && Array.isArray(s.folds)) {
+        renderFolds(s.folds, CUR_RUN);
       }
     }
   } catch (e) { /* 服务没起就静默 */ }
@@ -3511,6 +3743,8 @@ async function startNewChat() {
   FOLLOW_LIVE = true;
   MERGED_VIEW = false;
   MERGED_BRANCH = false;
+  clearFailHint();
+  renderFolds([], '');
   document.getElementById('golive').hidden = true;
   document.getElementById('runid').textContent = '';
   chat.innerHTML = '';
@@ -3529,6 +3763,7 @@ document.getElementById('send').onclick = () => {
   document.getElementById('golive').hidden = true;
   document.getElementById('inter').value = '';
   autoGrow();
+  clearFailHint();
   if (FORK.active) {
     sendFork(v, [FORK.focus]);
     return;
@@ -3552,6 +3787,7 @@ document.getElementById('next').onclick = () => {
   document.getElementById('golive').hidden = true;
   document.getElementById('inter').value = '';
   autoGrow();
+  clearFailHint();
   if (FORK.active) {
     if (v) sendFork(v, [FORK.focus]);
     return;

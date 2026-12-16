@@ -20,7 +20,7 @@
 import re
 import time
 
-from ..adapters.base import Adapter, Turn, error_kind_of
+from ..adapters.base import Adapter, Turn, error_kind_of, layer_of
 from .. import config
 from . import extract
 
@@ -88,13 +88,15 @@ class WorkBuddyAdapter(Adapter):
         try:
             return self._open_page()
         except Exception as first:
-            # 端口没了 —— Patchbay 自己把 WorkBuddy 拉起来（带调试端口，并最小化到任务栏）
+            # 端口没了 —— Patchbay 自己把 WorkBuddy 拉起来（带调试端口，并最小化到任务栏）。
+            # 但默认不杀正在运行的 WB：用户开着客户端却没带调试端口时，杀掉等于关他的窗口。
             try:
-                from .._wb import ensure
+                from .._wb import ensure, last_reason
             except Exception:
                 raise
             if not ensure():
-                raise RuntimeError(f"连不上 WorkBuddy（9223 没起来）：{first}")
+                why = last_reason() or "9223 没起来"
+                raise RuntimeError(f"连不上 WorkBuddy：{why}（{first}）")
             self._page = None
             return self._open_page()
 
@@ -313,11 +315,13 @@ class WorkBuddyAdapter(Adapter):
         return False
 
     def _interrupted(self, t0, t0_ts, prompt, reason="用户停止") -> Turn:
+        # 用户主动停：layer=user、kind=cancelled，不计入熔断（规格 §5.2）
         return Turn(
             id="", agent=self.name, prompt=prompt, output="", status="interrupted",
             started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=int((time.time() - t0_ts) * 1000),
             raw_ref="", extra={"reason": reason},
+            error_kind="cancelled", layer="user",
         )
 
     # WorkBuddy 自己保存的会话数据：虚拟列表卸载、折叠块、渲染改动都不影响。
@@ -412,7 +416,9 @@ class WorkBuddyAdapter(Adapter):
         try:
             page = self._connect()
         except Exception as e:
-            return self._fail(t0, t0_ts, prompt, "error", str(e))
+            # 连不上客户端/页面：transport（规格 §5.2）
+            return self._fail(t0, t0_ts, prompt, "error", str(e),
+                              error_kind="client_unavailable", layer="transport")
 
         if should_stop and should_stop():
             return self._interrupted(t0, t0_ts, prompt)
@@ -420,7 +426,9 @@ class WorkBuddyAdapter(Adapter):
         try:
             extract.ensure(page)
         except Exception as e:
-            return self._fail(t0, t0_ts, prompt, "error", f"extract_unavailable: {e}")
+            # 抽取器注入失败：我们没读到，属 capture（规格 §5.2）
+            return self._fail(t0, t0_ts, prompt, "error", f"extract_unavailable: {e}",
+                              error_kind="extract_failed", layer="capture")
 
         try:
             frame_before = page.evaluate(self.FRAME_STATE_JS)
@@ -434,7 +442,8 @@ class WorkBuddyAdapter(Adapter):
         try:
             self._send(page, prompt)
         except Exception as e:
-            return self._fail(t0, t0_ts, prompt, "error", str(e))
+            return self._fail(t0, t0_ts, prompt, "error", str(e),
+                              error_kind="client_unavailable", layer="transport")
         sent_ts = time.time()
 
         # 只认发送后新长出来的用户帧；没有用户帧结构时才退回整页文本
@@ -462,7 +471,9 @@ class WorkBuddyAdapter(Adapter):
                 echoed = True
                 break
         if not echoed:
-            return self._fail(t0, t0_ts, prompt, "error", "send_not_registered")
+            # 消息没进会话：我们没把话送出去，归 capture
+            return self._fail(t0, t0_ts, prompt, "error", "send_not_registered",
+                              error_kind="extract_failed", layer="capture")
         echoed_ts = time.time()
 
         deadline = time.time() + timeout
@@ -549,7 +560,8 @@ class WorkBuddyAdapter(Adapter):
                     api_req = hit.get("id") or ""
                     finish_ts = done_ts = time.time()
         if not reply:
-            return self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增回复")
+            return self._fail(t0, t0_ts, prompt, "timeout", "没有抓到新增回复",
+                              error_kind="timeout", layer="capture")
         base = finish_ts or done_ts
         return Turn(
             id="", agent=self.name, prompt=prompt, output=reply, status="ok",
@@ -863,13 +875,15 @@ class WorkBuddyAdapter(Adapter):
         raise RuntimeError(f"点了会话 {sid} 但没切过去")
 
 
-    def _fail(self, t0, t0_ts, prompt, status, reason) -> Turn:
+    def _fail(self, t0, t0_ts, prompt, status, reason,
+              error_kind: str = "", layer: str = "") -> Turn:
         return Turn(
             id="", agent=self.name, prompt=prompt, output="", status=status,
             started_at=t0, ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
             duration_ms=int((time.time() - t0_ts) * 1000),
             raw_ref="", extra={"reason": reason},
-            error_kind=error_kind_of(status, reason),
+            error_kind=error_kind or error_kind_of(status, reason),
+            layer=layer or layer_of(status, reason),
         )
 
     def close(self):

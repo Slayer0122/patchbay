@@ -7,6 +7,7 @@
 
 import base64
 import json
+import logging
 import os
 import queue
 import re
@@ -24,16 +25,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from patchbay import relay, auto as automode, config, sponsors, _proc  # noqa: E402
-from patchbay.adapters.base import Turn  # noqa: E402
+from patchbay import relay, auto as automode, config, sponsors, _proc, upstream, ctx  # noqa: E402
+from patchbay.adapters.base import Turn, error_kind_of, layer_of  # noqa: E402
+from patchbay import decide  # noqa: E402
 from patchbay.store import (  # noqa: E402
-    RunMeta, RunStore, bind_lanes, bind_sessions, fork_enabled, load_bind,
+    DRIVER_DEFAULT, DRIVERS, RunMeta, RunStore, bind_lanes, bind_sessions,
+    driver_for, fork_enabled, lane_driver, load_bind,
     occupation_map, verify_snapshot, _writer_for,
 )
 
 PORT = config.UI_PORT
 WEB = str(config.WEB_DIR)
 LOCK = threading.Lock()
+
+# 步 7：同一 driver 的两槽（或不同 run 的同一 driver）共享同一个客户端页面/上游，
+# 整条 _ask_now 执行路径按 driver 串行；不同 driver 互不阻塞。
+DRIVER_LOCKS = {}
+DRIVER_LOCKS_GUARD = threading.Lock()
+
+
+def _driver_lock(drv):
+    key = str(drv or "").strip()
+    if not key:
+        return None
+    with DRIVER_LOCKS_GUARD:
+        lk = DRIVER_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            DRIVER_LOCKS[key] = lk
+        return lk
 WORKER = None   # 服务端只用一个 Worker，/api/sessions 也要借它的适配器
 
 STATE = {
@@ -57,6 +77,10 @@ STATE = {
     "auto_max": automode.AUTO_MAX,
     "auto_sign": 0,
     "auto_stop": None,
+    # 连续非 ok 轮计数（规格 §5.3 熔断）：lane -> {layer, kind, n}
+    "auto_fail": {},
+    # 最近一次 plan() 结果，前端按它渲染失败提示与按钮
+    "fail_hint": None,
 }
 
 # 模型选项缓存：打开一次 harness 菜单要几秒，10 分钟内直接复用
@@ -131,12 +155,12 @@ RUN_IDLE = threading.Condition(LOCK)
 CORE = None                                       # fork 拓扑下共享的业务对象（不占线程）
 LANE_KINDS = {
     "bind", "open", "sessions", "models", "model", "doubao_mode",
-    "recover", "ask", "fork_lane", "session_check", "rename",
+    "recover", "resend", "fold", "ask", "fork_lane", "session_check", "rename",
 }
 RUN_FIELDS = (
     "status", "turns", "speaker", "last_output", "busy", "busy_agent",
     "busy_since", "progress", "stopping", "pending", "auto", "auto_rounds",
-    "auto_max", "auto_sign", "auto_stop",
+    "auto_max", "auto_sign", "auto_stop", "auto_fail", "fail_hint",
 )
 
 
@@ -161,6 +185,8 @@ def _new_run_record(run_id: str, kind: str = "discuss", state: str = "running") 
         "auto_max": automode.AUTO_MAX,
         "auto_sign": 0,
         "auto_stop": None,
+        "auto_fail": {},
+        "fail_hint": None,
         "lanes": {name: {"busy": False, "pending": 0}
                   for name in ("doubao", "workbuddy")},
     }
@@ -211,6 +237,289 @@ def _sync_active():
         for name, lane in rec["lanes"].items():
             lane["busy"] = bool(rec["busy"] and agent == name)
             lane["pending"] = int(PENDING_LANES.get((rid, name), 0))
+
+
+def _full_turn_prompt(store, src: dict) -> str:
+    """接力/重试取原文：读 turns/<id>.json 的 prompt，不读 STATE 里的 600 字截断版。"""
+    tid = str((src or {}).get("id") or "").strip()
+    if store is not None and tid:
+        try:
+            with open(store.turn_path(tid), encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and "prompt" in raw:
+                return str(raw.get("prompt") or "")
+        except Exception:
+            pass
+    return str((src or {}).get("prompt") or "")
+
+
+def _ctx_header(store, name: str, drv: str):
+    """确保内置 driver 的 ctx 文件有 run/sys 头；返回 (records, epoch)。"""
+    if store is None or drv != "openai":
+        return [], 1
+    slot = ctx.slot_of(name)
+    records, _warnings = ctx.load_run(store.dir, slot)
+    sys_text = relay.role_guard(name) + "\n\n" + relay.auto_guard()
+    add = []
+    if not records:
+        bind = load_bind(store.dir)
+        layers = [{"lane": x.get("lane"), "driver": x.get("driver")}
+                  for x in bind.get("lanes", [])]
+        s = upstream.settings()
+        add.append(ctx.make_run(
+            run_id=store.run_id, lane=name, layers=layers,
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            model=s.get("model") or "", key_env=s.get("api_key_env") or "",
+            upstream=s.get("base_url") or "openai"))
+    if not any(r.get("t") == "sys" for r in records):
+        add.append(ctx.make_sys(
+            epoch=ctx.next_epoch(records), text=sys_text,
+            at=time.strftime("%Y-%m-%dT%H:%M:%S")))
+    if add:
+        try:
+            ctx.append_ctx(store.dir, slot, add)
+            records = list(records) + add
+        except Exception:
+            pass
+    epoch = 1
+    for r in records:
+        if r.get("t") == "sys":
+            try:
+                epoch = int(r.get("epoch") or 1)
+            except (TypeError, ValueError):
+                epoch = 1
+    return records, epoch
+
+
+def _ctx_origin_for(store, name: str) -> str:
+    """本轮输入是谁说的：上一条已落盘回合是 host → host，对端 → peer，自己 → self。"""
+    if store is None:
+        return "host"
+    try:
+        turns = RunStore.load_turns(store.root, store.run_id)
+    except Exception:
+        turns = []
+    if not turns:
+        return "host"
+    last = str(turns[-1].get("agent") or "")
+    if last == name:
+        return "self"
+    if last in LANE_NAMES:
+        return "peer"
+    return "host"
+
+
+def _ctx_append_turn(store, name: str, turn, text: str, origin: str,
+                     drv: str, quiet: bool, records, epoch: int,
+                     include_user: bool = True):
+    """与 turn 同一次落盘写 ctx：用户原文一条；成功轮再写 assistant（失败轮无）。"""
+    if quiet or store is None or drv != "openai":
+        return
+    slot = ctx.slot_of(name)
+    base = list(records or [])
+    rid = str(getattr(turn, "id", "") or "")
+    recs = []
+    if include_user:
+        # user 行不挂失败轮的 turn_id：A28 要求失败轮 id 在 ctx 中无对应 msg；
+        # §4.3 样例里 host/插话消息的 turn_id 也是空。
+        recs.append(ctx.make_msg(
+            id=ctx.next_msg_id(base), epoch=epoch, content=str(text or ""),
+            role="user", origin=origin if origin in ctx.ORIGINS else "host",
+            turn_id="", at=getattr(turn, "started_at", "") or ""))
+    if turn.status == "ok" and (turn.output or "").strip():
+        recs.append(ctx.make_msg(
+            id=ctx.next_msg_id(base + recs), epoch=epoch,
+            content=turn.output, role="assistant", origin="self",
+            turn_id=rid, at=getattr(turn, "ended_at", "") or "",
+            status="ok", finish_reason=getattr(turn, "finish_reason", "") or "",
+            usage=getattr(turn, "usage", None)))
+    try:
+        ctx.append_ctx(store.dir, slot, recs)
+    except Exception:
+        pass
+
+
+def _retry_delay(layer: str, kind: str, attempt: int) -> float:
+    """重试退避秒数（SPEC §5.3）：rate_limit 1/2/4s，其余重试 1s。"""
+    if str(kind or "") == "rate_limit":
+        return (1.0, 2.0, 4.0)[max(0, min(int(attempt or 0), 2))]
+    return 1.0
+
+
+FOLD_PROMPT_TEMPLATE = (
+    "下面是同一场对话的前半部分。请用不超过 800 字，按「谁说了什么、结论是什么、\n"
+    "还有哪些没定」三块重写。保留所有已定死的决定和数字，不要补充任何新内容。\n"
+    "只输出摘要正文，不要加标题或前缀。\n\n"
+)
+
+
+def _fold_plan(records, trigger_chars=0):
+    """按 §4.6 R3 选出这一段要折的消息（纯读记录，不改文件）。
+
+    返回 {"start","end","records","view","diag","epoch"}；没有可折段返回 None。
+    规则：当前 epoch；最早连续一段活动 msg；不跨 sys/已有 fold；
+    保护最近 4 轮（每个 assistant 轮连同它前面的 user），以及末尾未获回答的消息。
+    """
+    view, diag = ctx.build_view(records)
+    ids = list(diag.get("ids") or [])
+    msg_by_id = {}
+    for r in records or []:
+        if isinstance(r, dict) and r.get("t") == "msg":
+            msg_by_id[str(r.get("id") or "")] = r
+    epoch = int(diag.get("epoch") or 1)
+    # 找 assistant 轮（view 里 role=assistant 的 msg）
+    assistant_pos = []
+    for i, m in enumerate(view):
+        mid = str(ids[i] if i < len(ids) else "")
+        if (m.get("role") == "assistant" and mid in msg_by_id):
+            assistant_pos.append(i)
+    if len(assistant_pos) < 5:
+        # 至多 4 轮时全部属于「最近 4 轮」，不能折
+        return None
+    cutoff = assistant_pos[-4]
+    if cutoff > 0 and view[cutoff - 1].get("role") == "user":
+        cutoff -= 1
+    # 找 [0, cutoff) 里最早连续一段 activity msg
+    cand = []
+    started = False
+    for i in range(cutoff):
+        mid = str(ids[i] if i < len(ids) else "")
+        is_msg = mid in msg_by_id
+        if is_msg:
+            if not started:
+                started = True
+                cand = [i]
+            elif i == cand[-1] + 1:
+                cand.append(i)
+            else:
+                break
+        elif started:
+            break
+        # 未 started 时：跳过 sys / 已有的 fold 摘要（重复折叠时折下一段最早的原文）
+    if not cand:
+        return None
+    total = sum(len(str(m.get("content") or "")) for m in view)
+    try:
+        trigger = int(trigger_chars or 0)
+    except (TypeError, ValueError):
+        trigger = 0
+    if trigger <= 0:
+        trigger = total
+    target = trigger * 0.5
+    remaining = total
+    chosen = []
+    for i in cand:
+        chosen.append(i)
+        remaining -= len(str(view[i].get("content") or ""))
+        if remaining <= target:
+            break
+    if not chosen:
+        return None
+    start_id = str(ids[chosen[0]])
+    end_id = str(ids[chosen[-1]])
+    sel = [msg_by_id[str(ids[i])] for i in chosen]
+    return {"start": start_id, "end": end_id, "records": sel,
+            "view": view, "diag": diag, "epoch": epoch,
+            "remaining_chars": remaining, "total_chars": total,
+            "trigger_chars": trigger}
+
+
+def _fold_prompt(sel_records):
+    body = ctx.view_text([
+        {"role": r.get("role", "user"), "content": r.get("content", "")}
+        for r in (sel_records or [])
+    ])
+    return FOLD_PROMPT_TEMPLATE + body
+
+
+def _unfold_action(payload, root=None):
+    """POST /api/unfold（或 /api/fold/unfold）：写一条 unfold 记录，不改原文。"""
+    root = root or ROOT
+    if not isinstance(payload, dict):
+        payload = {}
+    rid = str(payload.get("run_id") or "").strip()
+    if not rid or rid in (".", "..") or not _TURN_ID_RE.fullmatch(rid):
+        return 400, {"ok": False, "error": "参数不对"}
+    runs_root = os.path.realpath(os.path.join(root, "runs"))
+    rdir = os.path.realpath(os.path.join(runs_root, rid))
+    if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+        return 404, {"ok": False, "error": "run 不存在"}
+    bind = load_bind(rdir)
+    lanes = {x.get("lane"): x for x in (bind.get("lanes") or [])}
+    lane = str(payload.get("lane") or "").strip()
+    if lane and lane not in LANE_NAMES:
+        return 400, {"ok": False, "error": "参数不对"}
+    if not lane:
+        open_lanes = [n for n in LANE_NAMES
+                      if (lanes.get(n) or {}).get("driver") == "openai"]
+        if len(open_lanes) == 1:
+            lane = open_lanes[0]
+        elif len(open_lanes) > 1:
+            return 400, {"ok": False, "error": "请指定 lane"}
+        else:
+            # 老档案 driver 可能缺省为 cdp；只有文件存在时退一步按文件找
+            for n in LANE_NAMES:
+                if os.path.exists(ctx.ctx_path(rdir, ctx.slot_of(n), legacy=True)):
+                    lane = n
+                    break
+        if not lane:
+            return 409, {"ok": False, "error": "这个 run 没有内置 driver 的 ctx"}
+    slot = ctx.slot_of(lane)
+    records, _warnings = ctx.load_run(rdir, slot)
+    folds = [r for r in records if isinstance(r, dict) and r.get("t") == "fold"]
+    active = {}
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        if r.get("t") == "fold":
+            sup = r.get("supersedes")
+            if sup:
+                active.pop(str(sup), None)
+            active[str(r.get("block") or "")] = r
+        elif r.get("t") == "unfold":
+            active.pop(str(r.get("block") or ""), None)
+    block = str(payload.get("block") or "").strip()
+    if not block:
+        if not active:
+            return 404, {"ok": False, "error": "没有可展开的折叠"}
+        block = str(list(active.keys())[-1])
+    elif not any(str(r.get("block")) == block for r in folds):
+        return 404, {"ok": False, "error": "折叠块不存在"}
+    elif block not in active:
+        return 409, {"ok": False, "error": "这个折叠块已经展开过了"}
+    rec = ctx.make_unfold(block=block,
+                          reason=str(payload.get("reason") or "用户展开前文"))
+    try:
+        ctx.append_ctx(rdir, slot, [rec])
+    except Exception as exc:
+        return 500, {"ok": False, "error": str(exc)}
+    with LOCK:
+        if STATE.get("run_id") == rid:
+            STATE["status"] = "已展开前文"
+        rec_run = RUNS.get(rid)
+        if rec_run is not None:
+            rec_run["status"] = "已展开前文"
+    try:
+        new_records, _ = ctx.load_run(rdir, slot)
+        view, diag = ctx.build_view(new_records)
+        sha = ctx.view_sha256(view)
+    except Exception:
+        sha = ""
+    return 200, {"ok": True, "action": "unfold", "run_id": rid,
+                 "lane": lane, "block": block, "view_sha256": sha}
+
+
+def _sleep_stoppable(seconds: float, stop) -> bool:
+    """可被停止信号打断的等待；返回 True=等完，False=被停止。"""
+    end = time.time() + max(0.0, float(seconds or 0))
+    while time.time() < end:
+        try:
+            if stop and stop():
+                return False
+        except Exception:
+            pass
+        time.sleep(min(0.1, max(0.0, end - time.time())))
+    return not (stop and stop())
 
 
 def _pending_key(payload: dict) -> str:
@@ -313,7 +622,7 @@ def _q_size(name: str | None = None) -> int:
 
 
 def _lane_queue_has_ask_locked(lane: str) -> bool:
-    busy_kinds = ("ask", "fork_lane", "recover")
+    busy_kinds = ("ask", "fork_lane", "recover", "resend", "fold")
     return any(k in busy_kinds for k, _ in (QUEUES.get(lane) or []))
 
 
@@ -505,6 +814,7 @@ def _run_lane_cmd(lane: str, kind: str, payload):
             persist=bool(payload.get("persist", True)),
             active_counted=bool(payload.get("active")),
             bridge=bool(forward),
+            resend=bool(payload.get("resend")),
         )
         if payload.get("box") is not None:
             payload["box"]["turn"] = turn
@@ -520,7 +830,14 @@ def _run_lane_cmd(lane: str, kind: str, payload):
         # V1：创建前只读校验——ready + WB conversations.get(id)，不切会话
         box = payload["box"]
         try:
-            ad = CORE._ad(lane)
+            drv = payload.get("driver") or CORE._driver_for_lane(lane)
+            ad = CORE._ad(lane, drv)
+            # 内置 driver 没有客户端会话要校验，直接放行（建会话时也不给它 session_id）
+            if not getattr(ad, "has_sessions", True):
+                box["ok"] = True
+                box["why"] = "内置 driver，无客户端会话"
+                box["exists"] = True
+                return
             ok, why = ad.ready()
             box["ok"] = bool(ok)
             box["why"] = str(why or "")
@@ -537,7 +854,8 @@ def _run_lane_cmd(lane: str, kind: str, payload):
     if kind == "rename":
         box = payload["box"]
         try:
-            fn = getattr(CORE._ad(lane), "rename_session", None)
+            fn = getattr(CORE._ad(lane, CORE._driver_for_lane(lane)),
+                         "rename_session", None)
             box["ok"] = bool(fn(payload.get("sid") or "", payload.get("title") or "")) if fn else False
         except Exception as e:
             box["ok"] = False
@@ -557,6 +875,10 @@ def _run_lane_cmd(lane: str, kind: str, payload):
         CORE.on_doubao_mode(payload)
     elif kind == "recover":
         CORE.on_recover(payload)
+    elif kind == "resend":
+        CORE.on_resend(payload)
+    elif kind == "fold":
+        CORE.on_fold(payload)
     else:
         CORE.set_status(f"未知 lane 指令：{kind}")
 
@@ -565,7 +887,7 @@ def _lane_loop(lane: str):
     while True:
         kind, payload = _q_take(lane)
         take_ts = time.time()
-        busy = kind in ("ask", "fork_lane", "recover")
+        busy = kind in ("ask", "fork_lane", "recover", "resend", "fold")
         if busy:
             with LOCK:
                 LANE_OCCUPY[lane] = LANE_OCCUPY.get(lane, 0) + 1
@@ -667,11 +989,11 @@ def _public_runs() -> list:
                   {name: (bool(lane.get("busy")), int(lane.get("pending", 0)))
                    for name, lane in rec["lanes"].items()},
                   rec.get("busy_agent"), rec.get("busy_since"),
-                  rec.get("progress"))
+                  rec.get("progress"), rec.get("fail_hint"))
                  for rid, rec in RUNS.items()]
     rows = []
     for (rid, kind, state, busy, parent_id, lane_state,
-         busy_agent, busy_since, progress) in snaps:
+         busy_agent, busy_since, progress, fail_hint) in snaps:
         if not active:
             continue
         if rid != active and (kind != "direct" or parent_id != active
@@ -688,15 +1010,306 @@ def _public_runs() -> list:
             "busy_agent": busy_agent,
             "busy_since": busy_since,
             "progress": progress,
+            "fail_hint": fail_hint,
             "lanes": [{
                 "lane": name,
                 "busy": lane_state.get(name, (False, 0))[0],
                 "pending": lane_state.get(name, (False, 0))[1],
                 "session_id": (info.get(name) or {}).get("session_id", ""),
                 "title": (info.get(name) or {}).get("title", ""),
+                "driver": (info.get(name) or {}).get("driver", ""),
             } for name in names],
         })
     return rows
+
+
+def _usage_summary(turns) -> dict:
+    """§5.4：有 token usage 的轮数 / 总轮数分开统计；缺 usage 的轮记 unknown，绝不当 0。"""
+    zero = lambda: {"total": 0, "with_usage": 0, "unknown": 0,
+                    "prompt_tokens": 0, "completion_tokens": 0,
+                    "total_tokens": 0, "prompt_chars": 0}
+    out = zero()
+    out["lanes"] = {n: zero() for n in LANE_NAMES}
+    for t in turns or []:
+        if not isinstance(t, dict):
+            continue
+        ag = t.get("agent")
+        if ag not in LANE_NAMES:
+            continue
+        for bucket in (out, out["lanes"][ag]):
+            bucket["total"] += 1
+        u = t.get("usage")
+        has_tokens = False
+        if isinstance(u, dict):
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                v = u.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    has_tokens = True
+                    for bucket in (out, out["lanes"][ag]):
+                        bucket[k] += int(v)
+            pc = u.get("prompt_chars")
+            if isinstance(pc, (int, float)) and not isinstance(pc, bool):
+                for bucket in (out, out["lanes"][ag]):
+                    bucket["prompt_chars"] += int(pc)
+        for bucket in (out, out["lanes"][ag]):
+            if has_tokens:
+                bucket["with_usage"] += 1
+            else:
+                bucket["unknown"] += 1
+    return out
+
+
+def _run_fold_info(rid: str):
+    """返回 (has_openai_lane, active_folds)；只读 ctx。"""
+    rdir = os.path.join(ROOT, "runs", rid)
+    try:
+        bind = load_bind(rdir)
+    except Exception:
+        return False, []
+    has_openai = False
+    folds = []
+    for item in bind.get("lanes") or []:
+        if item.get("driver") != "openai":
+            continue
+        has_openai = True
+        lane = item.get("lane")
+        if lane not in LANE_NAMES:
+            continue
+        try:
+            records, _ = ctx.load_run(rdir, ctx.slot_of(lane))
+        except Exception:
+            records = []
+        active = {}
+        for r in records:
+            if not isinstance(r, dict):
+                continue
+            if r.get("t") == "fold":
+                sup = r.get("supersedes")
+                if sup:
+                    active.pop(str(sup), None)
+                active[str(r.get("block") or "")] = r
+            elif r.get("t") == "unfold":
+                active.pop(str(r.get("block") or ""), None)
+        for block, r in active.items():
+            if not block:
+                continue
+            folds.append({
+                "block": block, "lane": lane,
+                "range": r.get("range") or [],
+                "at": r.get("at") or "",
+                "summary": str(r.get("summary") or "")[:240],
+            })
+    return has_openai, folds
+
+
+def _dir_bytes(path: str) -> int:
+    total = 0
+    try:
+        for base, dirs, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(base, fn))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _parse_iso_seconds(value) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return float(dt.timestamp())
+    except Exception:
+        return 0.0
+
+
+def _run_gc_row(rdir: str, rid: str, protect_days: int = None) -> dict:
+    if protect_days is None:
+        try:
+            protect_days = int(config.RUNS_PROTECT_DAYS)
+        except Exception:
+            protect_days = 7
+    meta = RunMeta.load(rdir, rid)
+    try:
+        bind = load_bind(rdir)
+    except Exception:
+        bind = {"topic": "", "ts": 0}
+    ts = 0.0
+    for v in (meta.updated_at, meta.created_at, bind.get("at")):
+        ts = max(ts, _parse_iso_seconds(v))
+    try:
+        if isinstance(bind.get("ts"), (int, float)):
+            ts = max(ts, float(bind["ts"]))
+    except Exception:
+        pass
+    if ts <= 0:
+        try:
+            ts = os.path.getmtime(rdir)
+        except OSError:
+            ts = time.time()
+    age_days = max(0.0, (time.time() - ts) / 86400.0)
+    state = str(meta.state or "running")
+    protected = bool(state in ("merged", "frozen", "disputed")
+                     or age_days < float(protect_days))
+    try:
+        title = RunStore._title_for(
+            {"topic": meta.topic or bind.get("topic") or ""}, rdir, rid)
+    except Exception:
+        title = meta.topic or bind.get("topic") or rid
+    return {
+        "run_id": rid, "title": title, "at": bind.get("at") or "",
+        "ts": ts, "state": state, "bytes": _dir_bytes(rdir),
+        "age_days": round(age_days, 2), "protected": protected,
+    }
+
+
+def _cfg_int(name: str, default: int) -> int:
+    v = getattr(config, name, default)
+    if v in (None, ""):
+        return int(default)
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _runs_stats(root: str = None) -> dict:
+    root = root or ROOT
+    runs_dir = os.path.join(root, "runs")
+    keep_days = _cfg_int("RUNS_KEEP_DAYS", 90)
+    keep_gb = _cfg_int("RUNS_KEEP_GB", 2)
+    protect_days = _cfg_int("RUNS_PROTECT_DAYS", 7)
+    rows = []
+    try:
+        if os.path.isdir(runs_dir):
+            for name in sorted(os.listdir(runs_dir)):
+                d = os.path.join(runs_dir, name)
+                if os.path.isdir(d) and not name.startswith("_"):
+                    rows.append(_run_gc_row(d, name, protect_days))
+    except Exception:
+        rows = []
+    total_bytes = sum(r["bytes"] for r in rows)
+    clean = [r for r in rows if not r["protected"]]
+    clean_bytes = sum(r["bytes"] for r in clean)
+    over_size = clean_bytes > keep_gb * (1024 ** 3)
+    over_age = any(r["age_days"] > keep_days for r in clean)
+    over_reason = "size" if over_size else ("age" if over_age else "")
+    return {
+        "ok": True, "runs": len(rows), "bytes": total_bytes,
+        "keep_days": keep_days, "keep_gb": keep_gb,
+        "over": bool(over_size or over_age), "over_reason": over_reason,
+        "protect_days": protect_days,
+        "clean_runs": len(clean), "clean_bytes": clean_bytes,
+    }
+
+
+def _runs_candidates(root: str = None) -> dict:
+    root = root or ROOT
+    runs_dir = os.path.join(root, "runs")
+    protect_days = _cfg_int("RUNS_PROTECT_DAYS", 7)
+    items = []
+    try:
+        if os.path.isdir(runs_dir):
+            for name in sorted(os.listdir(runs_dir), reverse=True):
+                d = os.path.join(runs_dir, name)
+                if not os.path.isdir(d) or name.startswith("_"):
+                    continue
+                row = _run_gc_row(d, name, protect_days)
+                if not row["protected"]:
+                    items.append({k: row[k] for k in (
+                        "run_id", "title", "at", "bytes", "state", "age_days")})
+    except Exception:
+        items = []
+    return {"ok": True, "runs": items,
+            "keep_days": _cfg_int("RUNS_KEEP_DAYS", 90),
+            "keep_gb": _cfg_int("RUNS_KEEP_GB", 2),
+            "protect_days": protect_days}
+
+
+def _runs_gc(payload, role: str = "boss", root: str = None):
+    """POST /api/runs/gc：只删用户点名的 run_id 列表，写审计 runs/_gc.log。"""
+    root = root or ROOT
+    if not isinstance(payload, dict):
+        payload = {}
+    ids = payload.get("run_ids")
+    if ids is None:
+        ids = payload.get("ids")
+    if not isinstance(ids, list) or not ids:
+        return 400, {"ok": False, "error": "必须提供要清理的 run_ids 列表"}
+    runs_root = os.path.realpath(os.path.join(root, "runs"))
+    rows = []
+    seen = set()
+    for raw in ids:
+        rid = str(raw or "").strip()
+        if (not rid or rid in (".", "..") or not _TURN_ID_RE.fullmatch(rid)
+                or rid in seen):
+            return 400, {"ok": False, "error": "参数不对"}
+        seen.add(rid)
+        rdir = os.path.realpath(os.path.join(runs_root, rid))
+        if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+            return 404, {"ok": False, "error": f"run 不存在：{rid}"}
+        row = _run_gc_row(rdir, rid)
+        if row["protected"]:
+            return 409, {"ok": False, "error": f"run 受保护，不可清理：{rid}"}
+        why = _delete_block_reason(rid)
+        if why:
+            return 409, {"ok": False, "error": why}
+        rows.append(row)
+    deleted = []
+    with DELETE_LOCK:
+        for row in rows:
+            rid = row["run_id"]
+            try:
+                removed = _delete_run_tree(rid)
+            except Exception as exc:
+                return 500, {"ok": False, "error": str(exc),
+                             "deleted": deleted}
+            entry = {"who": role or "boss",
+                     "when": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                     "run_id": rid, "bytes": row["bytes"],
+                     "removed": removed}
+            try:
+                os.makedirs(runs_root, exist_ok=True)
+                with open(os.path.join(runs_root, "_gc.log"), "a",
+                          encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
+            deleted.append({"run_id": rid, "bytes": row["bytes"],
+                            "removed": removed})
+    return 200, {"ok": True, "deleted": deleted,
+                 "freed_bytes": sum(x["bytes"] for x in deleted)}
+
+
+def _sync_drivers(data: dict, run_id: str = ""):
+    """§3.4/§3.5：/api/state 只在「某槽 driver 与位置默认不同」时带 drivers。
+
+    两槽都是位置默认值时整个键不出现——没做过任何配置的表现才与 v1.0.3 一致（A1）。
+    """
+    lanes = {}
+    if run_id:
+        try:
+            bind = load_bind(os.path.join(ROOT, "runs", run_id))
+            for item in bind["lanes"]:
+                lanes[item["lane"]] = item["driver"]
+        except Exception:
+            lanes = {}
+    if not lanes:
+        lanes = dict(DRIVER_DEFAULT)
+    diff = {lane: drv for lane, drv in lanes.items()
+            if drv != DRIVER_DEFAULT.get(lane, "")}
+    if diff:
+        # 只要有任一槽不是位置默认，就带完整两槽（A19 断言两槽都在）
+        data["drivers"] = {lane: lanes.get(lane) or DRIVER_DEFAULT.get(lane, "")
+                           for lane in ("doubao", "workbuddy")}
+    else:
+        data.pop("drivers", None)
+    return data
 
 
 def _session_busy_locked(sid: str, lane: str | None = None) -> str:
@@ -881,6 +1494,7 @@ def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
             "busy_since": None, "progress": None, "stopping": False,
             "pending": 0, "auto": False, "auto_rounds": 0,
             "auto_sign": 0, "auto_stop": None,
+            "auto_fail": {}, "fail_hint": None,
             "status": f"已恢复，run={run_id}",
         })
     if CORE is not None:
@@ -1021,6 +1635,7 @@ def _delete_run_tree(run_id: str) -> list:
                 "busy_since": None, "progress": None, "stopping": False,
                 "pending": 0, "auto": False, "auto_rounds": 0,
                 "auto_sign": 0, "auto_stop": None,
+                "auto_fail": {}, "fail_hint": None,
             })
     # 控制台还握着被删 run 的 store 时一并松开，下一条消息会新开会话
     if (CORE is not None and getattr(CORE, "store", None) is not None
@@ -1038,7 +1653,8 @@ LEADER_TOKEN_FILE = str(config.LEADER_TOKEN_FILE)
 # 老板专属操作：组长可以主持（绑定/续会/点名/读记录），但不能替老板拍板或改环境。
 LEADER_BLOCKED = {
     "/api/new", "/api/stop", "/api/auto", "/api/model",
-    "/api/doubao_mode", "/api/approve", "/api/delete", "/api/update/apply",
+    "/api/doubao_mode", "/api/approve", "/api/delete", "/api/runs/gc",
+    "/api/update/apply",
 }
 
 
@@ -1128,8 +1744,9 @@ class Worker(threading.Thread):
         self._desk_next_try = 0.0  # 桌面端拉起失败后的下次重试时间
         self._desk_note = ""
 
-    def _ad(self, name):
-        if name == "doubao":
+    def _ad(self, name, driver=""):
+        driver = driver or driver_for(name)
+        if name == "doubao" and driver == "cdp:doubao":
             from patchbay import _desk
             now = time.time()
             # 每轮都验端口：桌面端随时可能退出，不能靠 10 秒缓存蒙混过去
@@ -1150,14 +1767,14 @@ class Worker(threading.Thread):
                     if STATE["busy"]:
                         STATE["status"] = "doubao 正在生成…"
             self._desk_up = up
-            cur = relay._CACHE.get(name)
+            cur = relay._CACHE.get((name, driver))
             if cur is not None and not str(getattr(cur, "cdp", "")).endswith(f":{config.DOUBAO_CDP_PORT}"):
                 # 旧版本可能缓存过网页版适配器，统一换回桌面版
-                relay._CACHE.pop(name, None)
+                relay.drop_adapter(name, driver)
                 with LOCK:
                     MODEL_CACHE.pop(name, None)
-        ad = relay.get_adapter(name)
-        if name == "doubao":
+        ad = relay.get_adapter(name, driver)
+        if name == "doubao" and driver == "cdp:doubao":
             with LOCK:
                 if self._desk_up:
                     STATE["doubao_channel"] = f"桌面版 {config.DOUBAO_CDP_PORT}"
@@ -1211,6 +1828,10 @@ class Worker(threading.Thread):
                     self.on_doubao_mode(payload)
                 elif kind == "recover":
                     self.on_recover(payload)
+                elif kind == "resend":
+                    self.on_resend(payload)
+                elif kind == "fold":
+                    self.on_fold(payload)
                 elif kind == "fork":
                     self.on_fork(payload)
                 elif kind == "merge":
@@ -1230,7 +1851,8 @@ class Worker(threading.Thread):
 
     def on_bind(self, name):
         self.set_status(f"绑定 {name} …")
-        if name == "doubao":
+        driver = self._bound_driver(self.store, name) if self.store else driver_for(name)
+        if name == "doubao" and driver == "cdp:doubao":
             from patchbay import _desk
             ok, why = _desk.ensure()
             if not ok:
@@ -1238,8 +1860,8 @@ class Worker(threading.Thread):
                     STATE["bound"][name] = {"ok": False, "why": why}
                     STATE["status"] = f"{name}：失败 {why}"
                 return
-            relay._CACHE.pop("doubao", None)   # 换了通道就重建适配器
-        ok, why = self._ad(name).ready()
+            relay.drop_adapter("doubao", driver)   # 换了通道就重建适配器
+        ok, why = self._ad(name, driver).ready()
         with LOCK:
             STATE["bound"][name] = {"ok": ok, "why": why}
             STATE["status"] = f"{name}：{'已绑定' if ok else '失败 ' + why}"
@@ -1276,11 +1898,12 @@ class Worker(threading.Thread):
         if text:
             self._host_turn(text, agent=agent)
 
-    def _check_session(self, lane: str, sid: str, timeout: int = 45):
+    def _check_session(self, lane: str, sid: str, timeout: int = 45, driver: str = ""):
         """让该 lane 的常驻线程做只读就绪/存在性校验，不在 HTTP/control 线程碰适配器。"""
         ev, box = threading.Event(), {}
         _q_push(lane, ("session_check",
-                       {"lane": lane, "sid": sid, "ev": ev, "box": box}))
+                       {"lane": lane, "sid": sid, "driver": driver,
+                        "ev": ev, "box": box}))
         if not ev.wait(timeout):
             raise SessionUnavailable(f"{lane} 未就绪（{timeout}s 超时）")
         if "error" in box:
@@ -1315,20 +1938,42 @@ class Worker(threading.Thread):
         """V1 唯一创建入口：占用检查 → 就绪/存在性 → 建 run/bind → 切 active。
 
         调用方必须先过 _authoritative_block（忙→409），这里只负责串行建。
+        步 2.6：两槽都能选 driver；步 7（第二步）：允许两槽同 driver，
+        由 _ask_now 按 driver 串行（同一客户端/页面的操作不会并发）。
+        非 CDP（openai）槽没有客户端会话，不要求 session_id、不做就绪校验。
         """
         info = {x["lane"]: x for x in bind_lanes(bind or {})}
         for lane in LANE_NAMES:
-            if not str((info.get(lane) or {}).get("session_id") or "").strip():
+            item = info.get(lane) or {}
+            if item.get("driver") == "openai":
+                # 内置 driver 没有客户端会话；界面上残留的会话 id 一律清掉
+                if str(item.get("session_id") or "").strip():
+                    logging.info("槽 %s 用内置 driver，忽略会话 %s", lane,
+                                 item.get("session_id"))
+                item["session_id"] = ""
+                item["title"] = ""
+            elif not str(item.get("session_id") or "").strip():
                 raise ValueError("两边都要选会话")
+        sids_ = [str((info.get(lane) or {}).get("session_id") or "").strip()
+                 for lane in LANE_NAMES]
+        if sids_[0] and sids_[0] == sids_[1]:
+            raise ValueError("两边不能选同一个会话")
         with CREATE_LOCK:
-            # 占用检查便宜，先做；同一 sid 只允许一个活跃 run
+            # 占用检查便宜，先做；同一 sid 只允许一个活跃 run（内置 driver 无 sid）
             for lane in LANE_NAMES:
-                hit = _session_busy_locked(info[lane]["session_id"], lane)
+                sid = (info[lane].get("session_id") or "").strip()
+                if not sid:
+                    continue
+                hit = _session_busy_locked(sid, lane)
                 if hit:
                     raise SessionBusy(hit)
-            # 就绪与 WB 存在性（只读，不切会话）；失败不建 run
+            # 就绪与 WB 存在性（只读，不切会话）；只对 cdp:* 做，失败不建 run
             for lane in LANE_NAMES:
-                self._check_session(lane, info[lane]["session_id"])
+                sid = (info[lane].get("session_id") or "").strip()
+                if not sid:
+                    continue
+                self._check_session(lane, sid,
+                                    driver=info[lane].get("driver") or "")
             now = time.strftime("%Y-%m-%dT%H:%M:%S")
             title = (topic or "").strip() or ("新会话 · " + time.strftime("%H:%M"))
             store = RunStore(ROOT)
@@ -1340,7 +1985,8 @@ class Worker(threading.Thread):
                 store.bind({
                     "topic": title, "at": now, "ts": int(time.time()),
                     "lanes": [{"lane": lane,
-                               "session_id": info[lane]["session_id"],
+                               "driver": info[lane].get("driver") or "",
+                               "session_id": info[lane].get("session_id") or "",
                                "title": info[lane].get("title") or ""}
                               for lane in LANE_NAMES],
                     "broadcast_shared": [],
@@ -1424,10 +2070,28 @@ class Worker(threading.Thread):
             with LOCK:
                 STATE["status"] = f"切换模式失败：{e}"
 
+    def _driver_for_lane(self, name):
+        """当前 run 里这个槽的 driver；没有 run 时按位置默认（老行为）。"""
+        st = self.store
+        if st is not None:
+            return self._bound_driver(st, name)
+        return driver_for(name)
+
     def on_sessions(self, payload):
-        target, ev, box = payload
+        target, ev, box = payload[0], payload[1], payload[2]
+        drv = payload[3] if len(payload) > 3 else ""
         try:
-            ad = self._ad(target)
+            ad = self._ad(target, drv or self._driver_for_lane(target))
+            # 内置 driver 没有「客户端会话」这个概念：不询问、不拉起、不算绑定失败。
+            # 前端拿到 builtin=True 就不该再拿空列表铺红字。
+            if not getattr(ad, "has_sessions", True):
+                box["items"] = []
+                box["current"] = ""
+                box["builtin"] = True
+                with LOCK:
+                    STATE["bound"][target] = {"ok": True, "why": "内置 driver，无客户端会话",
+                                              "id": "", "builtin": True}
+                return
             box["items"] = ad.sessions()
             box["current"] = ad.current_session()
             try:
@@ -1449,11 +2113,16 @@ class Worker(threading.Thread):
     def on_models(self, payload):
         target, ev, box = payload
         try:
-            ad = self._ad(target)
-            box["current"] = ad.current_model()
-            box["items"] = ad.models()
+            ad = self._ad(target, self._driver_for_lane(target))
+            # 内置 driver 的模型由配置给出，没有下拉列表可列
+            fn_cur = getattr(ad, "current_model", None)
+            fn_items = getattr(ad, "models", None)
+            box["current"] = str(fn_cur() or "") if callable(fn_cur) else ""
+            box["items"] = list(fn_items() or []) if callable(fn_items) else []
+            box["builtin"] = not getattr(ad, "has_sessions", True)
             with LOCK:
-                STATE["models"][target] = box["current"]
+                if box["current"]:
+                    STATE["models"][target] = box["current"]
                 MODEL_CACHE[target] = {"items": box["items"], "at": time.time()}
         except Exception as e:
             box["error"] = str(e)
@@ -1463,8 +2132,11 @@ class Worker(threading.Thread):
     def on_model(self, payload):
         target, name, ev, box = payload
         try:
-            ad = self._ad(target)
-            box["current"] = ad.set_model(name)
+            ad = self._ad(target, self._driver_for_lane(target))
+            fn = getattr(ad, "set_model", None)
+            if not callable(fn):
+                raise RuntimeError("这个 driver 不支持在界面里切模型")
+            box["current"] = fn(name)
             with LOCK:
                 STATE["models"][target] = box["current"]
                 STATE["status"] = f"{target} 模型：{box['current']}"
@@ -1481,7 +2153,15 @@ class Worker(threading.Thread):
         sid = str(sid).strip()
         self.set_status(f"切换 {target} 会话…")
         try:
-            ad = self._ad(target)
+            ad = self._ad(target, self._driver_for_lane(target))
+            # 内置 driver 没有会话可切，这段整体跳过（前端本就不该发这个请求）
+            if not getattr(ad, "has_sessions", True):
+                with LOCK:
+                    STATE["status"] = f"{target} 用的是内置 driver，没有客户端会话"
+                if box is not None:
+                    box["ok"] = False
+                    box["error"] = "这个槽位用的是内置 driver，没有客户端会话可切"
+                return
             ad.open_session(sid)
             # 一致性校验：适配器必须真的停在这条会话上才允许报成功。
             # 只信 open_session 的返回值不够——点击被浮层吞掉、goto 落点不对时
@@ -1662,8 +2342,17 @@ class Worker(threading.Thread):
                              pending_key=pending_key,
                              forward_lane=relay.other(lane_a))
             return True
-        # 纯接力：对方原话直接发过去，只有插话时才附一句署名。
-        text = last.strip()
+        # 纯接力：取最后一条模型回合的「有效输入」（§5.5）：
+        # ok → 它的 output；非 ok（失败/中断）→ 它的 prompt 原文（从 turn 文件读，不用截断版）。
+        src = next((t for t in reversed(turns)
+                    if t.get("agent") in LANE_NAMES), None)
+        if src and src.get("status") == "ok":
+            base = str(src.get("output") or "")
+        elif src:
+            base = _full_turn_prompt(self.store, src)
+        else:
+            base = ""
+        text = base.strip()
         if raw:
             text = (text + "\n\n" if text else "") + say + raw
         if raw:
@@ -1701,6 +2390,15 @@ class Worker(threading.Thread):
             return str((bind.get(name) or {}).get("id") or "").strip()
         except Exception:
             return ""
+
+    @staticmethod
+    def _bound_driver(store, name):
+        """该 run 里这个槽的 driver；读不到就按位置默认（老档案行为不变）。"""
+        try:
+            bind = load_bind(store.dir)
+            return lane_driver(name, bind)
+        except Exception:
+            return driver_for(name)
 
     def _set_progress(self, name, token, p):
         with LOCK:
@@ -1798,7 +2496,8 @@ class Worker(threading.Thread):
         return box.get("turn")
 
     def _ask_now(self, name, text, direct=False, quiet=False, store=None, timeout=0,
-                 persist=True, active_counted=False, bridge=False):
+                 persist=True, active_counted=False, bridge=False, resend=False,
+                 model_override=""):
         """在 lane 线程内真正驱动 harness；turn 落盘先于 busy 释放。"""
         # WorkBuddy / 豆包都可能跑长任务（抓日志、改代码）；统一给 15 分钟，
         # 中途可用「停止」中断，不能因为 4 分钟没答完就把已经生成的回答丢掉。
@@ -1817,11 +2516,35 @@ class Worker(threading.Thread):
                 _release_run_active(run_store.run_id)
             return None
         ev["stop"].clear()
+        # 步 7：先按 driver 加锁再进入整条 ask（含切会话/重试/补抓/落盘）；
+        # 等待期间允许被停止：拿到锁后再看一次 cancel。
+        try:
+            _drv_hint = (self._bound_driver(run_store, name)
+                         if run_store is not None else self._driver_for_lane(name))
+        except Exception:
+            _drv_hint = ""
+        _drv_lock = _driver_lock(_drv_hint)
+        if _drv_lock is not None:
+            _drv_lock.acquire()
+            if ev["cancel"].is_set():
+                _drv_lock.release()
+                self.set_status("已停止")
+                ev["stop"].clear()
+                if active_counted and run_store is not None:
+                    _release_run_active(run_store.run_id)
+                return None
         token = uuid.uuid4().hex
         started = time.time()
         t0 = started
         handoff = None
         turn = None
+        drv = ""
+        fail_attempt = 0
+        ctx_mode = False
+        ctx_records = None
+        ctx_epoch = 1
+        ctx_origin = "host"
+        ctx_include_user = True
         try:
             with LOCK:
                 if independent:
@@ -1861,9 +2584,12 @@ class Worker(threading.Thread):
                 self.set_status(f"{name} 正在生成…")
             _sync_active()
             try:
-                ad = self._ad(name)
-                # 两边都必须回到绑定的会话再发；切不过去就报错，不能发到当前碰巧打开的会话
-                if run_store is not None:
+                drv = (self._bound_driver(run_store, name) if run_store is not None
+                       else self._driver_for_lane(name))
+                ad = self._ad(name, drv)
+                # 两边都必须回到绑定的会话再发；切不过去就报错，不能发到当前碰巧打开的会话。
+                # 内置 driver 没有客户端会话，跳过整段核对。
+                if run_store is not None and getattr(ad, "has_sessions", True):
                     sid = self._bound_sid(run_store, name)
                     if sid:
                         try:
@@ -1890,15 +2616,162 @@ class Worker(threading.Thread):
                     else:
                         self._set_progress(name, token, p)
 
+                def set_phase(label):
+                    on_progress({
+                        "phase": "thinking", "label": label,
+                        "step": "", "steps": [], "source": "retry",
+                        "elapsed_ms": int((time.time() - started) * 1000),
+                    })
+                    with LOCK:
+                        if independent:
+                            rec_ = RUNS.get(run_store.run_id)
+                            if rec_ is not None:
+                                rec_["status"] = label
+                        else:
+                            STATE["status"] = label
+
                 send_text = text
-                if not quiet:
+                ctx_mode = bool(str(drv) == "openai" and not quiet
+                                and run_store is not None)
+                if ctx_mode:
+                    ctx_records, ctx_epoch = _ctx_header(run_store, name, drv)
+                    ctx_origin = _ctx_origin_for(run_store, name)
+                    view, _diag = ctx.build_view(ctx_records)
+                    if (resend and view and view[-1].get("role") == "user"
+                            and view[-1].get("content") == text):
+                        # 重发上一轮（openai）：失败轮的 user 原文已在 ctx 里，不重复追加
+                        send_text = list(view)
+                        ctx_include_user = False
+                    else:
+                        send_text = list(view) + [{"role": "user", "content": text}]
+                elif not quiet:
                     # V2：默认注入身份约束 + 交接标记，不再依赖自动开关
                     send_text = (text.rstrip() + "\n\n" + relay.role_guard(name)
                                  + "\n\n" + relay.auto_guard())
-                turn = ad.ask(send_text, timeout=timeout, on_progress=on_progress,
-                              should_stop=ev["stop"].is_set)
-                if not quiet:
+                attempt = 0
+                fail_attempt = 0
+                turn = None
+                while True:
+                    ask_kw = {}
+                    if str(drv) == "openai" and model_override:
+                        ask_kw["model"] = model_override
+                    turn = ad.ask(send_text, timeout=timeout,
+                                  on_progress=on_progress,
+                                  should_stop=ev["stop"].is_set, **ask_kw)
+                    # S1：无空成功；适配器漏判时兜底（尤其 200 空 content）
+                    if (turn is not None and turn.status == "ok"
+                            and not str(turn.output or "").strip()):
+                        turn.status = "error"
+                        turn.layer = turn.layer or "upstream"
+                        turn.error_kind = turn.error_kind or "server_error"
+                        turn.extra["reason"] = (turn.extra.get("reason")
+                                                or "上游返回空内容")
+                    if turn is None or turn.status in ("ok", "interrupted"):
+                        break
+                    layer_ = str(getattr(turn, "layer", "") or "").strip() or \
+                        layer_of(turn.status, str(turn.extra.get("reason") or ""))
+                    kind_ = str(getattr(turn, "error_kind", "") or "").strip() or \
+                        error_kind_of(turn.status, str(turn.extra.get("reason") or ""))
+                    hint_ = decide.plan_safe(layer_, kind_, drv, attempt)
+                    action_ = hint_.get("action")
+                    if action_ == "retry" and turn.status != "ok":
+                        msg_ = str(hint_.get("message") or "正在重试…")
+                        fail_attempt = attempt + 1
+                        set_phase(msg_)
+                        if (str(drv).startswith("cdp")
+                                and layer_ == "transport"
+                                and kind_ == "client_unavailable"):
+                            # A26：client_unavailable 重试前必须先 ready()（可能拉起客户端）
+                            try:
+                                ok_ready, why_ready = ad.ready()
+                            except Exception as exc_:
+                                ok_ready, why_ready = False, str(exc_)
+                            if not ok_ready:
+                                turn.extra["reason"] = (
+                                    f"客户端拉不起来：{why_ready or '未知'}")
+                                break
+                            if not _sleep_stoppable(0.5, ev["stop"].is_set):
+                                turn = Turn(
+                                    id="", agent=name, prompt=text, output="",
+                                    status="interrupted",
+                                    started_at=time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                             time.localtime(t0)),
+                                    ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                    duration_ms=int((time.time() - started) * 1000),
+                                    raw_ref="", extra={"reason": "用户停止"},
+                                    error_kind="cancelled", layer="user",
+                                )
+                                break
+                            attempt += 1
+                            continue
+                        wait_s = _retry_delay(layer_, kind_, attempt)
+                        if not _sleep_stoppable(wait_s, ev["stop"].is_set):
+                            turn = Turn(
+                                id="", agent=name, prompt=text, output="",
+                                status="interrupted",
+                                started_at=time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                         time.localtime(t0)),
+                                ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                duration_ms=int((time.time() - started) * 1000),
+                                raw_ref="", extra={"reason": "用户停止"},
+                                error_kind="cancelled", layer="user",
+                            )
+                            break
+                        attempt += 1
+                        continue
+                    if action_ == "recover" and turn.status != "ok":
+                        # §5.6：CDP 补抓先救回来。只 fetch，不重发。
+                        msg_ = str(hint_.get("message")
+                                   or "没抓到回答，正在重新读取页面…（最多 8 秒）")
+                        set_phase(msg_)
+                        out_ = ""
+                        try:
+                            ad_ = ad
+                            can_ = (getattr(ad_, "can_recover", True)
+                                    and callable(getattr(ad_, "fetch", None))
+                                    and getattr(ad_, "has_sessions", True))
+                            sid_ = (self._bound_sid(run_store, name)
+                                    if run_store is not None else "")
+                            if can_ and sid_:
+                                cur_ = str(ad_.current_session() or "")
+                                can_ = cur_ == sid_
+                            if can_:
+                                prior_ = []
+                                if run_store is not None:
+                                    for it_ in RunStore.load_turns(
+                                            run_store.root, run_store.run_id):
+                                        if it_.get("agent") == name:
+                                            prior_.append(it_.get("prompt") or "")
+                                out_ = ad_.fetch(text, prior_prompts=prior_) or ""
+                            if out_:
+                                out_ = relay.strip_guard(out_)
+                        except Exception:
+                            out_ = ""
+                        if out_:
+                            extra_ = dict(turn.extra or {})
+                            orig_reason_ = str(extra_.get("reason") or "")
+                            extra_.update({
+                                "len": len(out_), "reason": "",
+                                "recovered": True,
+                                "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "original_status": turn.status,
+                                "original_reason": orig_reason_,
+                            })
+                            extra_.pop("incomplete", None)
+                            turn.output = out_
+                            turn.status = "ok"
+                            turn.extra = extra_
+                            break
+                        # 4b：还是没读到 → attempt+1 再问 plan()
+                        fail_attempt = attempt + 1
+                        attempt += 1
+                        break
+                    fail_attempt = attempt
+                    break
+                # §5.5：turn.prompt 统一还原成这一轮的原始输入（quiet 也一样）
+                if turn is not None:
                     turn.prompt = text
+                if not quiet:
                     turn.extra["auto_prompt"] = True
                     if bridge:
                         turn.extra["bridge"] = True
@@ -1910,12 +2783,16 @@ class Worker(threading.Thread):
                     turn.output = relay.strip_guard(turn.output)
                     turn.extra["len"] = len(turn.output)
             except Exception as exc:
+                _reason = str(exc) or "adapter_error"
                 turn = Turn(
                     id="", agent=name, prompt=text, output="", status="error",
                     started_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
                     ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
                     duration_ms=int((time.time() - t0) * 1000),
-                    raw_ref="", extra={"reason": str(exc) or "adapter_error"},
+                    raw_ref="", extra={"reason": _reason},
+                    # 适配器自己抛出的意外异常：driver 无法分类，按 reason 兜底推断
+                    error_kind=error_kind_of("error", _reason),
+                    layer=layer_of("error", _reason),
                 )
             if persist and turn is not None and run_store is not None:
                 if direct:
@@ -1924,6 +2801,10 @@ class Worker(threading.Thread):
                 target = run_store
                 # 先落盘再释放 busy：合并前置把 busy=false 当作“产出已稳定”
                 target.save(turn)
+                if ctx_mode:
+                    _ctx_append_turn(target, name, turn, text, ctx_origin,
+                                     drv, quiet, ctx_records, ctx_epoch,
+                                     include_user=ctx_include_user)
                 if quiet:
                     # 复盘跑在上一场的 store 上，不污染新对话的轮次与说话人
                     with LOCK:
@@ -1943,17 +2824,30 @@ class Worker(threading.Thread):
                             "id": turn.id, "agent": name, "status": turn.status,
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
-                            "prompt": text[:600],
+                            "prompt": text[:600], "usage": turn.usage,
                         })
                         if turn.status == "ok":
                             rec2["last_output"] = turn.output
                             rec2["status"] = f"@{name} 私聊完成"
+                            rec2["fail_hint"] = None
                             STATE["bound"][name] = {"ok": True, "why": "最近一轮正常"}
                         elif turn.status == "interrupted":
                             rec2["status"] = f"@{name} 已停止"
+                            rec2["fail_hint"] = None
                         else:
                             rec2["status"] = (f"@{name} {turn.status}："
                                               f"{turn.extra.get('reason','')}")
+                            layer = str(getattr(turn, "layer", "") or "").strip() or \
+                                layer_of(turn.status, str(turn.extra.get("reason") or ""))
+                            kind = str(getattr(turn, "error_kind", "") or "").strip() or \
+                                error_kind_of(turn.status, str(turn.extra.get("reason") or ""))
+                            attempt = max(fail_attempt,
+                                          self._fail_attempt_locked(name, layer, kind))
+                            hint = self._fail_hint(turn, drv, attempt=attempt)
+                            rec2["fail_hint"] = dict(
+                                hint, agent=name,
+                                turn_id=turn.id or "",
+                                reason=str(turn.extra.get("reason") or ""))
                     with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"),
                               "w", encoding="utf-8") as f:
                         f.write(turn.output or "")
@@ -1963,7 +2857,7 @@ class Worker(threading.Thread):
                             "id": turn.id, "agent": name, "status": turn.status,
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
-                            "prompt": text[:600],
+                            "prompt": text[:600], "usage": turn.usage,
                             "direct": bool(direct),
                             "bridge": bool(bridge),
                             # V6：判停 votes 从这条推导（非 ok 轮为 None，不覆盖上次表态）
@@ -1977,15 +2871,38 @@ class Worker(threading.Thread):
                             STATE["speaker"] = relay.other(name)
                             STATE["status"] = (
                                 f"第 {len(STATE['turns'])} 轮完成，轮到 {STATE['speaker']}")
+                            # 成功即清该 lane 的连续失败计数（§5.3）
+                            if isinstance(STATE.get("auto_fail"), dict):
+                                STATE["auto_fail"].pop(name, None)
+                            STATE["fail_hint"] = None
                         elif turn.status == "interrupted":
                             STATE["status"] = f"{name} 已停止"
+                            STATE["fail_hint"] = None
                         else:
-                            STATE["status"] = (f"{name} {turn.status}："
-                                               f"{turn.extra.get('reason','')}")
+                            # 失败不是内容，是状态（§5.5）：文案走 plan()，别只甩 reason
+                            layer = str(getattr(turn, "layer", "") or "").strip() or \
+                                layer_of(turn.status, str(turn.extra.get("reason") or ""))
+                            kind = str(getattr(turn, "error_kind", "") or "").strip() or \
+                                error_kind_of(turn.status, str(turn.extra.get("reason") or ""))
+                            attempt = max(fail_attempt,
+                                          self._fail_attempt_locked(name, layer, kind))
+                            hint = self._fail_hint(turn, drv, attempt=attempt)
+                            STATE["fail_hint"] = dict(
+                                hint, agent=name,
+                                turn_id=turn.id or "",
+                                reason=str(turn.extra.get("reason") or ""))
+                            STATE["status"] = (f"{name} 失败：{hint['message']}"
+                                               if hint.get("visible")
+                                               else f"{name} 已停止")
                     _sync_active()
                     with open(os.path.join(target.dir, "raw", f"{turn.id}.txt"),
                               "w", encoding="utf-8") as f:
                         f.write(turn.output or "")
+                # 再折也装不下：fail_hint 不再渲染 fold_now（只留换模型）
+                if (turn.status != "ok"
+                        and str(getattr(turn, "error_kind", "")) == "too_long"
+                        and str(drv) == "openai" and not quiet):
+                    self._prune_fold_hint(target.run_id, name)
         finally:
             with LOCK:
                 if independent:
@@ -2006,6 +2923,8 @@ class Worker(threading.Thread):
             if active_counted and run_store is not None:
                 _release_run_active(run_store.run_id)
             _sync_active()
+            if _drv_lock is not None:
+                _drv_lock.release()
         if turn is not None and persist and not quiet and not direct and not bridge:
             with LOCK:
                 auto_now = bool(STATE["auto"])
@@ -2055,6 +2974,81 @@ class Worker(threading.Thread):
             votes[lane] = {"kind": current[0], "detail": current[1] or ""}
         return votes
 
+    def _auto_after_fail(self, turn, lane, rounds):
+        """非 ok 轮的处置：计数 → 达到该层上限才停自动接力（§5.3 / A20）。
+
+        - `cancelled`（layer=user）不计入：用户自己停的，不是故障。
+        - 熔断计数按 lane 独立，同一层错误连续累计；换层或换 kind 就重开。
+        - `turn.layer` 缺失时用 `layer_of()` 兜底推断。
+        """
+        layer = str(getattr(turn, "layer", "") or "").strip()
+        kind = str(getattr(turn, "error_kind", "") or "").strip() or \
+            error_kind_of(turn.status, str(turn.extra.get("reason") or ""))
+        if not layer:
+            layer = layer_of(turn.status, str(turn.extra.get("reason") or ""))
+        limit = decide.breaker_limit(layer, kind)
+        # layer=user（cancelled）不计入熔断：不写计数、不停接力（§5.3）
+        if limit <= 0:
+            self._auto_log(turn, lane, "skip", f"{layer}/{kind} 不计熔断", rounds)
+            return
+        with LOCK:
+            fails = STATE.get("auto_fail")
+            if not isinstance(fails, dict):
+                fails = STATE["auto_fail"] = {}
+            rec = fails.get(lane) or {}
+            if rec.get("layer") == layer and rec.get("kind") == kind:
+                n = int(rec.get("n") or 0) + 1
+            else:
+                n = 1
+            fails[lane] = {"layer": layer, "kind": kind, "n": n}
+        if n < limit:
+            self._auto_log(turn, lane, "retry",
+                           f"{layer}/{kind} 连续 {n} 轮（上限 {limit}）", rounds)
+            return
+        reason = f"{layer}/{kind} 连续 {n} 轮（上限 {limit}）"
+        self._auto_log(turn, lane, "stop", reason, rounds)
+        self._auto_stop(reason, str(turn.extra.get("reason") or ""))
+
+    def _fail_hint(self, turn, driver="", attempt=None):
+        """把失败翻译成前端可渲染的处置建议（§5.3 / A30）。
+
+        返回 `plan()` 的五个键，另加 `layer`/`kind` 便于排查。
+
+        `attempt` 由调用方在**已持有 LOCK** 时算好传入（主线失败分支就在
+        `with LOCK:` 里）；不传时才自己加锁读 `STATE["auto_fail"]`。
+        """
+        layer = str(getattr(turn, "layer", "") or "").strip()
+        kind = str(getattr(turn, "error_kind", "") or "").strip()
+        reason = str(turn.extra.get("reason") or "")
+        if not layer:
+            layer = layer_of(turn.status, reason)
+        if not kind:
+            kind = error_kind_of(turn.status, reason)
+        if attempt is None:
+            with LOCK:
+                fails = STATE.get("auto_fail")
+                rec = (fails or {}).get(turn.agent) or {}
+                attempt = int(rec.get("n") or 0)
+                if rec.get("layer") != layer or rec.get("kind") != kind:
+                    attempt = 0
+        hint = decide.plan_safe(layer, kind, driver, attempt)
+        if kind == "too_long":
+            try:
+                chars = int((getattr(turn, "usage", None) or {}).get("prompt_chars") or 0)
+            except (TypeError, ValueError):
+                chars = 0
+            if chars:
+                hint = dict(hint, message=f"{hint.get('message', '')}（本轮 {chars:,} 字）")
+        return dict(hint, layer=layer, kind=kind)
+
+    def _fail_attempt_locked(self, lane, layer, kind):
+        """调用方必须已持有 LOCK：本 lane 上同层同类错误已连续几次。"""
+        fails = STATE.get("auto_fail")
+        rec = (fails or {}).get(lane) or {}
+        if rec.get("layer") != layer or rec.get("kind") != kind:
+            return 0
+        return int(rec.get("n") or 0)
+
     def _auto_after(self, turn, handoff):
         """V2 判停：两边最近都表态 boss 才停；agree 仍要连续两次。"""
         with LOCK:
@@ -2064,9 +3058,8 @@ class Worker(threading.Thread):
             rounds = int(STATE["auto_rounds"])
             max_rounds = int(STATE["auto_max"] or automode.AUTO_MAX)
         if turn.status != "ok":
-            self._auto_log(turn, lane, "stop", f"回合 {turn.status}", rounds)
-            self._auto_stop(f"回合 {turn.status}",
-                            str(turn.extra.get("reason") or ""))
+            # v2.3：失败不再一律停接力，按 layer 分级熔断（§5.3 / A20）
+            self._auto_after_fail(turn, lane, rounds)
             return
         with LOCK:
             rounds += 1
@@ -2110,12 +3103,185 @@ class Worker(threading.Thread):
             rid = STATE.get("run_id") or ""
         _queue_next({"interject": "", "bind": {}, "auto": True, "run_id": rid})
 
-    def on_recover(self, payload):
-        """补抓：回合因“没抓到文本”超时后，从页面把已有的回答取回来写回记录。"""
-        rid, tid = payload.get("run_id", ""), payload.get("tid", "")
+    def _set_fail_hint_for(self, rid, name, hint, tid=""):
         with LOCK:
-            if STATE["run_id"] != rid:
+            if STATE.get("run_id") == rid:
+                STATE["fail_hint"] = hint
+                if hint and hint.get("visible"):
+                    STATE["status"] = f"{name} 失败：{hint.get('message','')}"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["fail_hint"] = hint
+        _sync_active()
+
+    def _prune_fold_hint(self, rid, name, tid=""):
+        """没有可折前文时，把 fail_hint 里的 fold_now 按钮摘掉（只留 switch_model）。"""
+        store = self.store if (self.store is not None
+                               and self.store.run_id == rid) else RunStore(ROOT, run_id=rid)
+        try:
+            records, _ = ctx.load_run(store.dir, ctx.slot_of(name))
+            can = _fold_plan(records) is not None
+        except Exception:
+            can = False
+        if can:
+            return
+        with LOCK:
+            h = None
+            if STATE.get("run_id") == rid:
+                h = STATE.get("fail_hint")
+            if h is None:
+                rec = RUNS.get(rid) or {}
+                h = rec.get("fail_hint")
+            if not isinstance(h, dict):
                 return
+            h = dict(h)
+            btns = [b for b in (h.get("buttons") or []) if b.get("id") != "fold_now"]
+            h["buttons"] = btns
+            if "压缩" in str(h.get("message") or "") and "换模型" not in str(h.get("message") or ""):
+                h["message"] = str(h.get("message") or "") + "（已无可再折的前文，只能换模型）"
+            if STATE.get("run_id") == rid:
+                STATE["fail_hint"] = h
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["fail_hint"] = h
+        _sync_active()
+
+    def on_fold(self, payload):
+        """§4.6 R3：用户点「压缩前文并继续」→ 摘要一次最早一段 → 写 fold → 重发本轮。"""
+        rid = str((payload or {}).get("run_id") or "")
+        tid = str((payload or {}).get("tid") or "")
+        if not rid or not tid:
+            return
+        store = (self.store if (self.store is not None
+                                and self.store.run_id == rid)
+                 else RunStore(ROOT, run_id=rid))
+        try:
+            with open(store.turn_path(tid), encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            return
+        name = str(raw.get("agent") or "")
+        if name not in LANE_NAMES:
+            return
+        driver = self._bound_driver(store, name)
+        if driver != "openai":
+            return
+        prompt_text = str(raw.get("prompt") or "")
+        direct = bool((raw.get("extra") or {}).get("direct"))
+        slot = ctx.slot_of(name)
+        records, _ = ctx.load_run(store.dir, slot)
+        try:
+            trigger = int((raw.get("usage") or {}).get("prompt_chars") or 0)
+        except (TypeError, ValueError):
+            trigger = 0
+        plan = _fold_plan(records, trigger_chars=trigger)
+        if not plan:
+            msg_ = f"{name} 只剩最近 4 轮，已无可再折的前文，只能换模型"
+            with LOCK:
+                if STATE.get("run_id") == rid:
+                    STATE["status"] = msg_
+                rec = RUNS.get(rid)
+                if rec is not None:
+                    rec["status"] = msg_
+            self._prune_fold_hint(rid, name, tid)
+            return
+        # 独立的摘要调用：不带 persona / role_guard / auto_guard
+        prompt = _fold_prompt(plan["records"])
+        summary = ""
+        sturn = None
+        try:
+            ad = self._ad(name, driver)
+            sturn = ad.ask(prompt, timeout=0)
+            if sturn is not None and sturn.status == "ok":
+                summary = str(sturn.output or "").strip()
+            reason = ("" if summary else
+                      str((getattr(sturn, "extra", None) or {}).get("reason")
+                          or getattr(sturn, "error_kind", "") or "摘要调用失败"))
+        except Exception as exc:
+            reason = str(exc)
+        if not summary:
+            # 失败：不写 fold，不重发本轮（避免二次收费）；报 upstream 层错误
+            kind = str(getattr(sturn, "error_kind", "") or "server_error") if sturn else "server_error"
+            hint = decide.plan_safe("upstream", kind, "openai", 3)
+            hint = dict(hint, layer="upstream", kind=kind, agent=name,
+                        turn_id=tid, reason=reason, attempt=3,
+                        message="压缩前文失败：" + str(hint.get("message") or reason))
+            self._set_fail_hint_for(rid, name, hint, tid)
+            with LOCK:
+                if STATE.get("run_id") == rid:
+                    STATE["status"] = f"{name} 压缩前文失败：{reason}"
+                rec = RUNS.get(rid)
+                if rec is not None:
+                    rec["status"] = f"{name} 压缩前文失败：{reason}"
+            return
+        block = ctx.next_block(records)
+        fold = ctx.make_fold(block=block, start=plan["start"], end=plan["end"],
+                             summary=summary, epoch=plan["epoch"])
+        fold["extra"] = {"fold_reason": "too_long"}
+        try:
+            ctx.append_ctx(store.dir, slot, [fold])
+        except Exception as exc:
+            with LOCK:
+                if STATE.get("run_id") == rid:
+                    STATE["status"] = f"{name} 压缩前文失败：{exc}"
+            return
+        with LOCK:
+            if STATE.get("run_id") == rid:
+                STATE["status"] = f"已折叠 {plan['start']}–{plan['end']}，正在重发本轮…"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["status"] = STATE["status"] if STATE.get("run_id") == rid else                     f"已折叠 {plan['start']}–{plan['end']}，正在重发本轮…"
+        # 视图已变短；重发本轮（user 原文已在 ctx 里，不重复追加）
+        turn = self._ask_now(name, prompt_text, direct=direct, store=store,
+                             resend=True)
+        # 折后仍 too_long 且已无可折段：摘掉 fold_now 按钮
+        if turn is not None and turn.status != "ok" and \
+                str(getattr(turn, "error_kind", "")) == "too_long":
+            self._prune_fold_hint(rid, name, tid)
+
+    def on_resend(self, payload):
+        """§5.7：openai 失败轮的 retry_turn —— 真的重新 POST（复用已写进 ctx 的 user）。
+
+        调用方已把原 prompt 读自 turns/<id>.json；这里再读一次确保口径一致。
+        """
+        rid = str((payload or {}).get("run_id") or "")
+        tid = str((payload or {}).get("tid") or "")
+        if not rid or not tid:
+            return
+        store = (self.store if (self.store is not None
+                                and self.store.run_id == rid)
+                 else RunStore(ROOT, run_id=rid))
+        try:
+            with open(store.turn_path(tid), encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            return
+        name = str(raw.get("agent") or "")
+        if name not in LANE_NAMES:
+            return
+        driver = self._bound_driver(store, name)
+        if driver != "openai":
+            return
+        text = str(raw.get("prompt") or "")
+        if not text.strip():
+            return
+        direct = bool((raw.get("extra") or {}).get("direct"))
+        model = str((payload or {}).get("model") or "").strip()
+        try:
+            self._ask_now(name, text, direct=direct, store=store, resend=True,
+                          model_override=model)
+        except Exception:
+            pass
+
+    def on_recover(self, payload):
+        """补抓：回合因“没抓到文本”超时后，从页面把已有的回答取回来写回记录。
+
+        §5.6：当前 run 与历史 run 都能补抓；成功则清掉该 run 的失败提示，
+        失败则按 `attempt+1` 重新问一次 `plan()`（得到 ask_user + 按钮）。
+        """
+        rid, tid = str(payload.get("run_id") or ""), str(payload.get("tid") or "")
+        if not rid or not tid:
+            return
         store = RunStore(ROOT, run_id=rid)
         path = store.turn_path(tid)
         try:
@@ -2123,15 +3289,46 @@ class Worker(threading.Thread):
                 raw = json.load(f)
         except Exception:
             return
-        name = raw.get("agent", "")
+        name = str(raw.get("agent") or "")
         if name not in LANE_NAMES:
             return
-        if raw.get("status") != "timeout" or (raw.get("output") or "").strip():
+        if not _turn_recoverable(raw):
             return
+        driver = self._bound_driver(store, name)
+
+        def retry_hint(attempt):
+            """把这条失败回合按新的 attempt 重新翻译成提示，写回 STATE/RUNS。"""
+            reason_txt = str((raw.get("extra") or {}).get("reason") or "")
+            layer = str(raw.get("layer") or "").strip() or \
+                layer_of(str(raw.get("status") or ""), reason_txt)
+            kind = str(raw.get("error_kind") or "").strip() or \
+                error_kind_of(str(raw.get("status") or ""), reason_txt)
+            hint = decide.plan_safe(layer, kind, driver, attempt)
+            hint = dict(hint, layer=layer, kind=kind, agent=name, turn_id=tid,
+                        reason=reason_txt, attempt=attempt)
+            with LOCK:
+                if STATE.get("run_id") == rid:
+                    STATE["fail_hint"] = hint
+                    if hint.get("visible"):
+                        STATE["status"] = f"{name} 失败：{hint['message']}"
+                rec = RUNS.get(rid)
+                if rec is not None:
+                    rec["fail_hint"] = hint
+            _sync_active()
+
+
         try:
-            ad = self._ad(name)
+            ad = self._ad(name, driver)
+            # 补抓是 CDP 专属能力：能力声明说不行就直接放弃，不靠 hasattr 现判
+            if not getattr(ad, "can_recover", True):
+                retry_hint(1)
+                return
             fetch = getattr(ad, "fetch", None)
             if not callable(fetch):
+                retry_hint(1)
+                return
+            if not getattr(ad, "has_sessions", True):
+                retry_hint(1)
                 return
             sid = self._bound_sid(store, name)
             if sid:
@@ -2144,6 +3341,7 @@ class Worker(threading.Thread):
                     with LOCK:
                         if STATE["run_id"] == rid:
                             STATE["status"] = f"{tid} 所在会话已切走，放弃补抓"
+                    retry_hint(1)
                     return
             prior = []
             for it in RunStore.load_turns(ROOT, rid):
@@ -2160,6 +3358,7 @@ class Worker(threading.Thread):
             with LOCK:
                 if STATE["run_id"] == rid:
                     STATE["status"] = f"{tid} 暂未抓到，稍后重试"
+            retry_hint(1)
             return
         extra = dict(raw.get("extra") or {})
         reason = str(extra.get("reason") or "")
@@ -2168,43 +3367,70 @@ class Worker(threading.Thread):
             "reason": "",
             "recovered": True,
             "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "original_status": "timeout",
+            "original_status": str(raw.get("status") or ""),
             "original_reason": reason,
         })
+        extra.pop("incomplete", None)
         with LOCK:
             LANE_PATCH[name] = LANE_PATCH.get(name, 0) + 1
         try:
             store.patch_turn(tid, output=out, status="ok", extra=extra)
             store.rebuild_transcript()
+        except Exception:
+            # 冻结快照等拒绝补抓：退化成「补抓失败」提示，不抛给线程
+            with LOCK:
+                LANE_PATCH[name] = max(0, LANE_PATCH.get(name, 0) - 1)
+            retry_hint(1)
+            return
         finally:
             with LOCK:
                 LANE_PATCH[name] = max(0, LANE_PATCH.get(name, 0) - 1)
-        with open(os.path.join(store.dir, "raw", f"{tid}.txt"), "w", encoding="utf-8") as f:
-            f.write(out)
+        try:
+            with open(os.path.join(store.dir, "raw", f"{tid}.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(out)
+        except Exception:
+            pass
         with LOCK:
-            if STATE["run_id"] != rid:
-                return
-            arr = STATE["turns"]
-            idx = next((i for i, x in enumerate(arr) if x.get("id") == tid), -1)
-            if idx >= 0:
-                arr[idx].update({"status": "ok", "output": out, "reason": ""})
-            STATE["status"] = f"已自动补抓 {tid}（{len(out)} 字）"
-            # 补的是最后一轮：接着往下轮，否则下一条会拿旧话重发
-            if idx >= 0 and idx == len(arr) - 1:
-                STATE["last_output"] = out
-                STATE["speaker"] = relay.other(name)
-                STATE["status"] = f"已自动补抓 {tid}，轮到 {STATE['speaker']}"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["fail_hint"] = None
+                arr2 = rec.get("turns")
+                if not isinstance(arr2, list):
+                    arr2 = rec["turns"] = []
+                idx2 = next((i for i, x in enumerate(arr2) if x.get("id") == tid), -1)
+                if idx2 >= 0:
+                    arr2[idx2].update({"status": "ok", "output": out, "reason": ""})
+                else:
+                    arr2.append({"id": tid, "agent": name, "status": "ok",
+                                 "output": out, "ms": 0, "reason": "",
+                                 "prompt": str(raw.get("prompt") or "")[:600]})
+            if STATE["run_id"] == rid:
+                arr = STATE["turns"]
+                idx = next((i for i, x in enumerate(arr) if x.get("id") == tid), -1)
+                if idx >= 0:
+                    arr[idx].update({"status": "ok", "output": out, "reason": ""})
+                STATE["fail_hint"] = None
+                if isinstance(STATE.get("auto_fail"), dict):
+                    STATE["auto_fail"].pop(name, None)
+                STATE["status"] = f"已自动补抓 {tid}（{len(out)} 字）"
+                # 补的是最后一轮：接着往下轮，否则下一条会拿旧话重发
+                if idx >= 0 and idx == len(arr) - 1:
+                    STATE["last_output"] = out
+                    STATE["speaker"] = relay.other(name)
+                    STATE["status"] = f"已自动补抓 {tid}，轮到 {STATE['speaker']}"
         _sync_active()
 
     # ---------- W8：分叉 / 合并 ----------
     @staticmethod
     def _child_bind(parent, lane):
         if parent is None:
-            return "", ""
+            return "", "", ""
         for item in load_bind(parent.dir)["lanes"]:
             if item["lane"] == lane:
-                return item.get("session_id") or "", item.get("title") or ""
-        return "", ""
+                return (item.get("session_id") or "", item.get("title") or "",
+                        item.get("driver") or "")
+        return "", "", ""
 
     @staticmethod
     def _new_child(parent, lane, task, fork_seq):
@@ -2215,10 +3441,11 @@ class Worker(threading.Thread):
                        topic=(task or "")[:120], created_at=now, updated_at=now)
         meta.save(child.dir)
         child.meta = meta
-        sid, title = Worker._child_bind(parent, lane)
+        sid, title, drv = Worker._child_bind(parent, lane)
         child.bind({
             "topic": meta.topic, "at": now, "ts": int(time.time()),
-            "lanes": [{"lane": lane, "session_id": sid, "title": title}],
+            "lanes": [{"lane": lane, "driver": drv, "session_id": sid,
+                       "title": title}],
             "broadcast_shared": [],
         })
         return child
@@ -2771,6 +3998,199 @@ def _schedule_restart(delay: int = 2) -> bool:
         return False
 
 
+_TURN_ID_RE = re.compile(r"^[0-9A-Za-z._-]+$")
+
+
+def _read_turn_raw(root: str, rid: str, tid: str):
+    """读 turns/<tid>.json 的原始落盘（重试取 prompt 原文只认这份，§5.7）。"""
+    if not _TURN_ID_RE.fullmatch(str(tid or "")):
+        return None, ""
+    runs_root = os.path.realpath(os.path.join(root, "runs"))
+    rdir = os.path.realpath(os.path.join(runs_root, rid))
+    if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+        return None, ""
+    store = RunStore(root, run_id=rid)
+    path = store.turn_path(tid)
+    try:
+        if not os.path.isfile(path):
+            return None, ""
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return None, ""
+    return raw, path
+
+
+def _turn_recoverable(raw) -> bool:
+    """§5.6：capture 层（timeout / extract_failed）且 output 为空的失败轮才可补抓。"""
+    if not isinstance(raw, dict):
+        return False
+    status = str(raw.get("status") or "")
+    if status == "ok" or str(raw.get("output") or "").strip():
+        return False
+    reason = str((raw.get("extra") or {}).get("reason") or "")
+    layer = str(raw.get("layer") or "").strip() or layer_of(status, reason)
+    kind = str(raw.get("error_kind") or "").strip() or error_kind_of(status, reason)
+    return layer == "capture" and kind in ("timeout", "extract_failed")
+
+
+def _retry_action(payload, root=None):
+    """POST /api/retry 的后端逻辑（§5.7）。
+
+    返回 (code, body)。`refresh`/`edit_prompt`/`recover` 在此处理；
+    `resend`（openai）与 `not_wired` 依赖尚未实现的步 3/6，返回明确中文错误。
+    """
+    root = root or ROOT
+    if not isinstance(payload, dict):
+        payload = {}
+    rid = str(payload.get("run_id") or "").strip()
+    tid = str(payload.get("turn_id") or "").strip()
+    button = str(payload.get("button") or "").strip()
+    if not rid or not tid or not button:
+        return 400, {"ok": False, "error": "参数不对"}
+    if button not in decide.BUTTONS:
+        return 400, {"ok": False, "error": "按钮不认识"}
+    if (rid in (".", "..") or not _TURN_ID_RE.fullmatch(rid)):
+        return 400, {"ok": False, "error": "参数不对"}
+    runs_root = os.path.realpath(os.path.join(root, "runs"))
+    rdir = os.path.realpath(os.path.join(runs_root, rid))
+    if os.path.dirname(rdir) != runs_root or not os.path.isdir(rdir):
+        return 404, {"ok": False, "error": "run 不存在"}
+    raw, path = _read_turn_raw(root, rid, tid)
+    if not raw:
+        return 404, {"ok": False, "error": "回合不存在"}
+    lane = str(raw.get("agent") or "").strip()
+    if lane not in LANE_NAMES:
+        return 400, {"ok": False, "error": "这条回合不是模型回合"}
+    try:
+        drv = lane_driver(lane, load_bind(rdir))
+    except Exception:
+        drv = driver_for(lane)
+    target = decide.retry_target(button, drv)
+
+    if target == "refresh":
+        return 200, {"ok": True, "action": "refresh"}
+    if target == "edit_prompt":
+        return 200, {"ok": True, "action": "edit_prompt",
+                     "prompt": str(raw.get("prompt") or ""), "lane": lane}
+    if button == "switch_model":
+        if str(drv) != "openai":
+            return 409, {"ok": False, "error": "只有内置 driver 的槽位支持换模型"}
+        model = str((payload or {}).get("model") or "").strip()
+        if not model:
+            try:
+                ids = upstream.probe(timeout=1.0)
+            except Exception:
+                ids = None
+            if ids is None:
+                return 502, {"ok": False, "error": "读取 upstream 模型列表失败",
+                             "action": "switch_model"}
+            cur = str(upstream.settings().get("model") or "")
+            return 200, {"ok": True, "action": "switch_model",
+                         "models": ids, "current": cur}
+        if str(raw.get("status") or "") == "ok":
+            return 409, {"ok": False, "error": "这一轮已经成功，不需要重发"}
+        with LOCK:
+            rec = RUNS.get(rid) or {}
+            busy = bool(rec.get("busy")
+                        or (rec.get("lanes") or {}).get(lane, {}).get("busy"))
+            if STATE.get("run_id") == rid and STATE.get("busy"):
+                busy = True
+        if busy:
+            return 409, {"ok": False, "error": "这个会话还在跑，等这一轮结束再重发"}
+        item = {"run_id": rid, "tid": tid, "lane": lane, "model": model}
+        if FORK:
+            _q_push(lane, ("resend", item))
+        else:
+            CMD.put(("resend", item))
+        with LOCK:
+            if STATE.get("run_id") == rid:
+                STATE["status"] = f"正在用 {model} 重发本轮…"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["status"] = f"正在用 {model} 重发本轮…"
+        return 200, {"ok": True, "action": "switch_model", "queued": True,
+                     "model": model, "status": f"正在用 {model} 重发本轮…"}
+    if button == "fold_now":
+        if str(drv) != "openai":
+            return 409, {"ok": False, "error": "只有内置 driver 的槽位支持折叠"}
+        if str(raw.get("status") or "") == "ok":
+            return 409, {"ok": False, "error": "这一轮已经成功，不需要折叠"}
+        with LOCK:
+            rec = RUNS.get(rid) or {}
+            busy = bool(rec.get("busy")
+                        or (rec.get("lanes") or {}).get(lane, {}).get("busy"))
+            if STATE.get("run_id") == rid and STATE.get("busy"):
+                busy = True
+        if busy:
+            return 409, {"ok": False, "error": "这个会话还在跑，等这一轮结束再折叠"}
+        if FORK:
+            _q_push(lane, ("fold", {"run_id": rid, "tid": tid, "lane": lane}))
+        else:
+            CMD.put(("fold", {"run_id": rid, "tid": tid, "lane": lane}))
+        with LOCK:
+            if STATE.get("run_id") == rid:
+                STATE["status"] = "正在压缩前文…"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["status"] = "正在压缩前文…"
+        return 200, {"ok": True, "action": "fold_now", "queued": True,
+                     "status": "正在压缩前文…"}
+    if target == "not_wired":
+        msg = {"switch_model": "换模型要等内置 driver 接入后（步 3/6）才可用",
+               "fold_now": "压缩前文要等 fold 接入后（步 5.6）才可用",
+               "open_settings": "打开设置入口尚未接入（步 6）"}.get(
+                   button, "这个按钮暂未接入")
+        return 400, {"ok": False, "error": msg, "action": "not_wired"}
+    if target == "resend":
+        if str(raw.get("status") or "") == "ok":
+            return 409, {"ok": False, "error": "这一轮已经成功，不需要重发"}
+        with LOCK:
+            rec = RUNS.get(rid) or {}
+            busy = bool(rec.get("busy")
+                        or (rec.get("lanes") or {}).get(lane, {}).get("busy"))
+            if STATE.get("run_id") == rid and STATE.get("busy"):
+                busy = True
+        if busy:
+            return 409, {"ok": False, "error": "这个会话还在跑，等这一轮结束再重发"}
+        if FORK:
+            _q_push(lane, ("resend", {"run_id": rid, "tid": tid, "lane": lane}))
+        else:
+            CMD.put(("resend", {"run_id": rid, "tid": tid, "lane": lane}))
+        with LOCK:
+            if STATE.get("run_id") == rid:
+                STATE["status"] = "正在重新发送…"
+            rec = RUNS.get(rid)
+            if rec is not None:
+                rec["status"] = "正在重新发送…"
+        return 200, {"ok": True, "action": "resend", "queued": True,
+                     "status": "正在重新发送…"}
+    if target != "recover":
+        return 400, {"ok": False, "error": "不认识的动作", "action": target}
+
+    # recover：只补抓，不重发（§5.6 / §5.7）
+    if not _turn_recoverable(raw):
+        return 409, {"ok": False, "error": "这条回合不是可补抓的 capture 失败"}
+    if FORK:
+        with LOCK:
+            rec = RUNS.get(rid) or {}
+            busy = bool(rec.get("busy")
+                        or (rec.get("lanes") or {}).get(lane, {}).get("busy"))
+        if busy:
+            return 409, {"ok": False, "error": "这个会话还在跑，等这一轮结束再补抓"}
+        _q_push(lane, ("recover", {"run_id": rid, "tid": tid}))
+    else:
+        CMD.put(("recover", {"run_id": rid, "tid": tid}))
+    with LOCK:
+        if STATE.get("run_id") == rid:
+            STATE["status"] = "正在重新读取页面…（最多 8 秒）"
+        rec = RUNS.get(rid)
+        if rec is not None:
+            rec["status"] = "正在重新读取页面…（最多 8 秒）"
+    return 200, {"ok": True, "action": "recover", "queued": True,
+                 "status": "正在重新读取页面…（最多 8 秒）"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2821,13 +4241,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sessions":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             target = (q.get("target") or [""])[0]
+            drv = (q.get("driver") or [""])[0].strip()
             if target not in ("doubao", "workbuddy"):
                 self._json({"error": "unknown target"}, 400)
+                return
+            if drv and drv not in DRIVERS:
+                self._json({"error": "unknown driver"}, 400)
                 return
             # Playwright 的同步对象只能在创建它的线程里用，所以借 worker 线程跑
             ev = threading.Event()
             box = {}
-            CMD.put(("sessions", (target, ev, box)))
+            CMD.put(("sessions", (target, ev, box, drv)))
             ev.wait(25)
             if not box:
                 self._json({"ok": False, "error": "后台忙，等一轮跑完再刷新"})
@@ -2836,6 +4260,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": box["error"]})
                 return
             self._json({"ok": True, "items": box["items"], "current": box["current"],
+                        "builtin": bool(box.get("builtin")),
                         "occupied": occupation_map(ROOT)})
             return
         if path == "/api/models":
@@ -2864,7 +4289,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": box["error"]})
                 return
             self._json({"ok": True, "current": box.get("current", ""),
-                        "items": box.get("items", []), "cached": False})
+                        "items": box.get("items", []), "builtin": bool(box.get("builtin")),
+                        "cached": False})
             return
         if path == "/api/state":
             _sync_active()
@@ -2875,8 +4301,20 @@ class Handler(BaseHTTPRequestHandler):
                 data = dict(STATE)
                 if FORK:
                     data["active_run"] = rid
+            _sync_drivers(data, rid)
             if FORK:
                 data["runs"] = _public_runs()
+            if rid:
+                try:
+                    _has_oa, _folds = _run_fold_info(rid)
+                    if _has_oa:
+                        data["folds"] = _folds
+                except Exception:
+                    pass
+                _turns_now = data.get("turns") or []
+                if any(isinstance(t, dict) and isinstance(t.get("usage"), dict)
+                       for t in _turns_now):
+                    data["usage"] = _usage_summary(_turns_now)
             data["role"] = role
             data["pid"] = os.getpid()
             data["boot_at"] = BOOT_AT
@@ -2884,6 +4322,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/runs":
             self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
+            return
+        if path == "/api/runs/stats":
+            self._json(_runs_stats(ROOT))
+            return
+        if path == "/api/runs/gc/candidates":
+            self._json(_runs_candidates(ROOT))
             return
         if path == "/api/sponsors":
             try:
@@ -2907,12 +4351,19 @@ class Handler(BaseHTTPRequestHandler):
             bind = load_bind(os.path.join(ROOT, "runs", rid))
             meta = RunMeta.load(os.path.join(ROOT, "runs", rid), rid)
             view = RunStore.load_merged_view(ROOT, rid)
+            with LOCK:
+                rec = RUNS.get(rid) or {}
+                fail_hint = rec.get("fail_hint")
+            _has_oa, _folds = _run_fold_info(rid)
             self._json({"ok": True, "run_id": rid, "bind": bind_sessions(bind),
                         "kind": meta.kind, "state": meta.state,
                         "origin_lane": meta.origin_lane,
                         "parent_id": meta.parent_id, "fork_seq": meta.fork_seq,
                         "topic": bind.get("topic") or "",
-                        "turns": view["turns"], "merged": view["merged"]})
+                        "turns": view["turns"], "merged": view["merged"],
+                        "fail_hint": fail_hint,
+                        "usage": _usage_summary(view["turns"]),
+                        "folds": _folds})
             return
         self._json({"error": "not found"}, 404)
 
@@ -3093,6 +4544,14 @@ class Handler(BaseHTTPRequestHandler):
                           flush=True)
             self._json({"ok": True, "title": meta.topic, "harness": harness})
             return
+        elif path == "/api/retry":
+            code, body = _retry_action(payload)
+            self._json(body, code)
+            return
+        elif path in ("/api/unfold", "/api/fold/unfold"):
+            code, body = _unfold_action(payload)
+            self._json(body, code)
+            return
         elif path == "/api/run/activate":
             if not FORK:
                 self._json({"ok": False, "error": "PB_FORK 未开启"}, 400)
@@ -3115,7 +4574,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": f"run 当前 {meta.state}，不能恢复"}, 409)
                 return
             bind = load_bind(rdir)
-            if not any(str(x.get("session_id") or "").strip() for x in bind["lanes"]):
+            # 内置 driver 的槽本来就没有客户端会话 id，不能因此判成「只能回放」
+            if not any(str(x.get("session_id") or "").strip()
+                       or x.get("driver") == "openai" for x in bind["lanes"]):
                 self._json({"ok": False, "error": "没有绑定会话，只能回放"}, 409)
                 return
             allow = bool(payload.get("allow_switch"))
@@ -3134,6 +4595,10 @@ class Handler(BaseHTTPRequestHandler):
                             "state": meta.state})
                 return
             self._json({"ok": True, "activated": True, "state": meta.state})
+            return
+        elif path == "/api/runs/gc":
+            code, body = _runs_gc(payload, role=role)
+            self._json(body, code)
             return
         elif path == "/api/delete":
             rid = (payload.get("run_id") or "").strip()
@@ -3544,7 +5009,8 @@ def _recover_watchdog():
                 st["next"] = now + (15 if st["tries"] <= 8 else 60)
                 with LOCK:
                     STATE["status"] = f"上一条超时，正在自动补抓 {t.get('id')}…"
-                CMD.put(("recover", {"run_id": rid, "tid": t.get("id")}))
+                CMD.put(("recover", {"run_id": rid, "tid": t.get("id"),
+                                     "lane": t.get("agent") or ""}))
                 break
         except Exception:
             pass
@@ -3572,6 +5038,18 @@ def start_server(port=None):
         WORKER = Worker()
         WORKER.start()
     ensure_leader_token()
+    # §6.4 启动探测：只读 GET /models，放后台线程，失败静默、不阻塞启动
+    if upstream.configured():
+        def _upstream_probe():
+            try:
+                ids = upstream.probe(timeout=1.0)
+            except Exception:
+                ids = None
+            if ids is not None:
+                with LOCK:
+                    STATE["upstream"] = {"ok": True, "models": ids}
+        threading.Thread(target=_upstream_probe, daemon=True,
+                         name="pb-upstream-probe").start()
     if not WATCHDOG["started"]:
         WATCHDOG["started"] = True
         threading.Thread(target=_desk_watchdog, daemon=True).start()

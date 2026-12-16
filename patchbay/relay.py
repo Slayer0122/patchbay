@@ -5,7 +5,7 @@ import re
 import threading
 import time
 
-from .store import RunStore
+from .store import RunStore, driver_for
 
 PERSONA_NAME = {"doubao": "小林", "workbuddy": "小陈"}
 
@@ -100,12 +100,22 @@ class _ThreadLocalCache:
 _CACHE = _ThreadLocalCache()
 
 
-def get_adapter(name: str):
-    """同一线程内同名适配器只建一个实例（跨线程各持一份）。"""
+def get_adapter(name: str, driver: str = ""):
+    """同一线程内同一 (槽位, driver) 只建一个实例（跨线程各持一份）。
+
+    driver 为空时按位置推断默认值——老档案与既有调用方因此不用改。
+    缓存 key 是 (name, driver) 二元组：槽位在「场与场之间」可能换 driver，
+    只按名字缓存会拿到上一场的旧实例（表现为「配置改了没生效」且不报错）。
+    """
     name = name.lower()
-    if name in _CACHE:
-        return _CACHE[name]
-    if name == "doubao":
+    driver = driver or driver_for(name)
+    key = (name, driver)
+    if key in _CACHE:
+        return _CACHE[key]
+    if driver == "openai":
+        from .adapters.openai import OpenAIAdapter
+        ad = OpenAIAdapter(name=name)
+    elif driver == "cdp:doubao":
         # 只走桌面版：网页版对本地项目会话没有输入框，静默降级只会制造假故障。
         # 需要网页版调试时显式设 PB_DOUBAO_WEB=1。
         if os.environ.get("PB_DOUBAO_WEB") == "1":
@@ -114,13 +124,25 @@ def get_adapter(name: str):
         else:
             from .adapters.doubao_desk import DoubaoDeskAdapter
             ad = DoubaoDeskAdapter()
-    elif name == "workbuddy":
+    elif driver == "cdp:workbuddy":
         from .adapters.workbuddy import WorkBuddyAdapter
         ad = WorkBuddyAdapter()
     else:
-        raise ValueError(f"未知适配器：{name}")
-    _CACHE[name] = ad
+        raise ValueError(f"未知 driver：{driver}")
+    _CACHE[key] = ad
     return ad
+
+
+def drop_adapter(name: str, driver: str = ""):
+    """丢掉某槽位某 driver 的缓存实例（换通道/重建连接时用）。"""
+    name = name.lower()
+    if driver:
+        return _CACHE.pop((name, driver), None)
+    dropped = None
+    for key in list(_CACHE._d().keys()):
+        if isinstance(key, tuple) and key and key[0] == name:
+            dropped = _CACHE.pop(key, None)
+    return dropped
 
 
 def run(a: str, b: str, seed: str, hops: int, timeout: int, root: str):

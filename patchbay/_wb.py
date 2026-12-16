@@ -20,6 +20,7 @@ NAMES = ("WorkBuddy.exe", "WorkBuddy-app.exe")
 
 _LOCK = threading.Lock()
 _LAUNCH_AT = 0.0
+_LAST_REASON = ""      # 上一次 ensure 失败的人话原因，供调用方拼错误信息
 _LAUNCH_GRACE = 120     # 自己拉起后的冷启动窗口期：只等端口，不重复 kill / 拉起
                         # （WorkBuddy 冷启动可能超过一分钟，期间再 kill 会一直起不来）
 
@@ -97,19 +98,40 @@ def launch(minimize_window: bool = False) -> None:
         threading.Thread(target=minimize, daemon=True, name="wb-minimize").start()
 
 
-def ensure(port: int = PORT, wait: int = 45, minimize_window: bool = True) -> bool:
-    global _LAUNCH_AT
+def ensure(port: int = PORT, wait: int = 45, minimize_window: bool = True,
+           allow_kill: bool = False) -> bool:
+    """保证调试端口可用。返回 False 时用 last_reason() 取人话原因。
+
+    `allow_kill=False`（默认，也是全项目唯一用法）时：进程在跑、只是没带调试端口，
+    **不杀进程**，直接返回失败。杀正在用的客户端会让用户觉得「装了个补丁我的 WB 被关了」，
+    而且 WB 里没保存的会话会一起没掉。
+    只有显式传 `allow_kill=True` 才保留「先杀再拉」的旧行为。
+    """
+    global _LAUNCH_AT, _LAST_REASON
     if port_alive(port):
+        _LAST_REASON = ""
         return True
     with _LOCK:
         # 并发调用（两侧检测 / lane 线程）只让第一个真正拉起，其余只等结果
         if port_alive(port):
+            _LAST_REASON = ""
             return True
         now = time.time()
         if _LAUNCH_AT and now - _LAUNCH_AT < _LAUNCH_GRACE:
             # 刚由自己拉起、还在冷启动：继续等，别杀掉重来
             deadline = _LAUNCH_AT + _LAUNCH_GRACE
         else:
+            if not allow_kill:
+                try:
+                    alive = bool(pids())
+                except Exception:
+                    alive = False
+                if alive:
+                    _LAST_REASON = (
+                        "WB 正开着但没有调试端口，请先用带 --remote-debugging-port "
+                        f"的方式启动（端口 {port}）"
+                    )
+                    return False
             kill()
             time.sleep(2)
             launch(minimize_window)
@@ -117,6 +139,13 @@ def ensure(port: int = PORT, wait: int = 45, minimize_window: bool = True) -> bo
             deadline = _LAUNCH_AT + wait
         while time.time() < deadline:
             if port_alive(port):
+                _LAST_REASON = ""
                 return True
             time.sleep(1)
+        _LAST_REASON = f"{int(wait)} 秒内调试端口 {port} 没起来"
         return False
+
+
+def last_reason() -> str:
+    """上一次 ensure 失败的人话原因；成功时为空串。"""
+    return _LAST_REASON

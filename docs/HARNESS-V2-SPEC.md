@@ -1,4 +1,4 @@
-# 内置 Harness · 架构定稿 v2.2
+# 内置 Harness · 架构定稿 v2.3
 
 > 2026-12-13 起 · 承接《模型插件 · 架构定稿 v1.6》，并在其基础上改了五处实质内容。
 > **改动的部分以本文件为准，没改的部分 v1.6 仍然有效；冲突时以本文件为准。**
@@ -18,6 +18,20 @@
 > ⑤ 用户点停止的那一轮 `error_kind = "cancelled"`（§5.2 / §5.3）。
 > 另有两条小修补：epoch 变更往 `turns/` 留痕（§4.3）、`_wb.ensure()` 不再杀掉正在运行的 WB（§6.6）。
 > **v2.1 里「硬预算」「截断占位」「`lane` 即客户端」三种表述均已作废，以本版为准。**
+>
+> **v2.3（2026-12-14）**：朋友提出 5 条实测问题，逐条核实后**不做点状修补**，
+> 改成三个根因层面的重写。五处实质改动：
+> ① **失败状态化**：`incomplete` 不再是发出去的一条 user 消息，只是 turn 元数据；
+>    ctx 永远不写通知，`build_view` 只重放真实对话（§4.3 / §5.5）；
+> ② **错误模型加「发生层」维度**：`error_kind` 只说「是什么」，`layer` 决定「怎么办」，
+>    处置收敛成一个纯函数 `plan()`（§5.2 / §5.3）；
+> ③ **`too_long` 从「停住」改为「给出可执行出口」**：两个真按钮——换模型重发本轮 / 压缩前文并继续，
+>    后者带 `fold` 的用户点名实现进第一版（§4.6 R1 / R3）；
+> ④ **CDP 空内容与超时先走 `on_recover` 补抓，而不是报错**（§5.5 / §5.6）；
+> ⑤ **断言从「字段非空」改为「可观察的出口」**，并重写 `retry` 语义（按 driver 分叉）（§5.5 / §5.7）。
+> 另删 `empty_output` 伪分类、熔断阈值改为按层分级。
+> **v2.2 里「`incomplete` 通知作为 user 消息发出」「`too_long` 不重试不新开」「连续失败固定 2 轮」
+> 三种表述均已作废，以本版为准。**
 
 ---
 
@@ -42,7 +56,7 @@ v2.2 再补一句：**driver 是「槽位怎么说话」，不是「槽位是谁
    - **代码里的 `"doubao"` / `"workbuddy"` 两个字符串继续用，但语义已改为「槽位 id」**（左 / 右），
      不再代表用哪个客户端。改名要动 90 多处后端 + 60 多处前端，收益为零、回归风险极高，**不改**。
    - 新增第三条 lane 仍然不做（理由同上，且会动 fork 拓扑与前端两列布局）。
-4. **宿主编排零改动，但不是全零**——改动面是 **1 处编排 + 4 处接入 + 3 个新文件**，见第 3 节。
+4. **宿主编排零改动，但不是全零**——改动面是 **1 处编排 + 4 处接入 + 4 个新文件**，见第 3 节。
 5. **网关不归 patchbay 管**，并且**不内置、不托管、不抄源码**。
    patchbay 只填一个 `base_url`，最多加只读探活。理由见第 9 节。
 6. **历史不截断**（v2.2 改）。上下文视图**不设任何上限**，历史有多长就发多长；
@@ -82,7 +96,7 @@ v2.2 又拆开了「lane」与「driver」，因为原来一个词背了两个�
 
 ---
 
-## 3. 改动面：1 处编排 + 4 处接入 + 3 个新文件
+## 3. 改动面：1 处编排 + 4 处接入 + 4 个新文件（v2.3：多一个 `decide.py`）
 
 行号基于 2026-12-13 的 `main`（= `7662521 release: v1.0.3`）。
 
@@ -91,18 +105,24 @@ v2.2 又拆开了「lane」与「driver」，因为原来一个词背了两个�
 | 文件 | 内容 | 关键点 |
 |---|---|---|
 | `patchbay/adapters/openai.py` | `OpenAIAdapter(Adapter)`，实现 `ask()` | 只发 HTTP，不碰 CDP、不碰 store；`timeout` / `on_progress` / `should_stop` 三个入参都要接 |
-| `patchbay/ctx.py` | ctx 的读写 + `build_view()` | `build_view` 必须是**纯函数**（第 4 节） |
-| `patchbay/upstream.py` | 上游端点配置读取 + 探活 | 复用 `config._load_local()`，不新增配置文件 |
+| `patchbay/ctx.py` | ctx 的读写 + `build_view()` + `fold`/`unfold` 落地 | `build_view` 必须是**纯函数**（第 4 节） |
+| `patchbay/upstream.py` | 上游端点配置读取 + 探活 + **长度错误词表**（§4.6 R1） | 复用 `config._load_local()`，不新增配置文件 |
+| `patchbay/decide.py` | **v2.3 新增**：`plan()` / `breaker_limit()` / `retry_turn()` 三件套（§5.3 / §5.7） | `plan()` / `breaker_limit()` 必须是**零 IO 纯函数**；`retry_turn()` 才碰 store |
 
 ### 3.2 修改
 
 | 位置 | 改什么 |
 |---|---|
-| `patchbay/adapters/base.py:9-25` | ✅ **已完成**。`Turn` 加 `usage` / `finish_reason` / `error_kind` 三字段（带默认值）+ `error_kind_of()` |
+| `patchbay/adapters/base.py:9-25` | ✅ **已完成步 1**。`Turn` 加 `usage` / `finish_reason` / `error_kind` 三字段（带默认值）+ `error_kind_of()`；**v2.3 还要加第四字段 `layer`** 与并列的 `layer_of()`（§5.1 / §5.2） |
+| `patchbay/adapters/doubao.py` / `workbuddy.py` 的失败点 | **v2.3 新增**：`_fail()` 调用处补 `layer=`（`capture` / `transport`），并把 `interrupted` 的映射改成 `cancelled`（§5.2） |
 | `patchbay/relay.py:103` `get_adapter()` | 签名加 `driver` 参数、`_CACHE` key 改 `(name, driver)`、按 driver 造适配器（§3.5）。**`_CACHE` 的 key 不再是 lane 名** |
 | `patchbay/store.py` `bind_lanes()` / `bind_sessions()` | 每条 lane 多读一个 `driver` 字段，缺失时按位置补默认值（§3.5）。**老档案不改写** |
+| `patchbay/store.py` `save()` / `_save_turn()` / `_write_turn_local()` | ✅ 已同步落三字段；**v2.3 还要落 `layer`**，并在失败轮写 `extra.incomplete`（§4.3 / §5.5） |
 | `pb_web.py:1320-1331` | `_create_session` 三条拦截按 driver 分流（§3.5） |
 | `pb_web.py:1893`（**编排层，只此一处**） | `send_text = text` 改为「该槽位用内置 driver 时，`send_text = build_view(...) + text`」；否则保持原样 |
+| `pb_web.py:1512-1560` `on_next` | **v2.3 新增**：接力前先问 `plan()`，`action ∈ {stop, ignore}` 时不发起新一轮（§5.3 / §5.5） |
+| `pb_web.py:2067` `_auto_after` | **v2.3 新增**：`turn.status != "ok"` 时不再一律 `_auto_stop`，改为按 `breaker_limit(layer)` 判（§5.3） |
+| `pb_web.py:2113` `on_recover` | **v2.3 新增**：接在 CDP 失败路径上（`action="recover"`），补到则改判 `ok`（§5.6） |
 | `patchbay/config.py` | 加三个 `BUILTIN_*` 常量，复用 `_load_local()` |
 
 **为什么 `get_adapter` 必须改**：它是 adapter 唯一入口——`pb_web._ad()`（`1131`）、`relay.run()` 自检（`128-129`）、`pb.py:40` 都调它。不改它，配置文件写了没人读。
@@ -186,6 +206,22 @@ STATE["drivers"] = {"doubao": "cdp:doubao", "workbuddy": "openai"}
 前端判断依据：**读不到 `drivers` 就按位置默认值处理**（左 `cdp:doubao`、右 `cdp:workbuddy`），
 也就是走改造前的老路径——这样「没做过任何配置」的表现与 v1.0.3 逐字节一致，A1 才成立。
 读到 `drivers` 时，值为 `openai` 的槽位**不请求 `/api/sessions`**（§3.5）。
+
+**v2.3 新增：`kind` 之外还要声明「能不能补抓」**。§5.6 的 `recover` 是 CDP 专属能力，
+`openai` driver 没有 `fetch()`。**不要用 `hasattr(ad, "fetch")` 现判**（新 driver 少写一个方法就静默降级），
+而是把能力写进声明：
+
+```python
+class Adapter:
+    name = "base"
+    kind = "cdp"          # "cdp" | "openai"
+    has_sessions = True   # 是否有客户端会话概念
+    can_recover = True    # v2.3：失败后能否从「已发出但没读到」里补抓
+```
+
+- `OpenAIAdapter.can_recover = False`。
+- `plan()` 拿这个值决定 `layer=capture` 时给 `recover` 还是直接 `ask_user`（§5.3）。
+  这样「driver 能力」与「错误处置」是在同一个地方对齐的，不会各判各的。
 
 **这条同时解释了「启动拉起 WB」**：全项目 `_wb.ensure()` 只有一个调用点
 （`patchbay/adapters/workbuddy.py:93`，在 `_connect()` 的 except 分支），但前端一加载就调
@@ -377,8 +413,20 @@ assistant 消息额外带（失败时也要有，缺省给空）：
 ```json
 {"role":"assistant","status":"ok","finish_reason":"stop",
  "usage":{"prompt_tokens":1234,"completion_tokens":56,"total_tokens":1290},
- "error_kind":""}
+ "error_kind":"","layer":""}
 ```
+
+> **v2.3 改动：失败轮不写 assistant 消息。**
+> v2.2 写的是「失败时也要有」，于是失败轮的占位 assistant 消息进了 ctx，
+> 再配合 §5.5 里会被当消息发出去的「失败通知」，就是「两段机器话都写进历史」。
+> v2.3 定：`status != "ok"` 的轮**只在 `turns/` 留记录**（含 `extra.incomplete`），
+> **ctx 里没有它的 assistant 行**。`msg` 的 assistant 行出现即代表有真实产出，
+> 这条不变量比「字段齐全」有用得多。
+> 因此上面的 `error_kind` / `layer` 字段在 `msg` 层面恒为空字符串，保留是为了
+> **读取 v2.2 写出的老文件时能对齐 schema**，不是为了新写。
+
+**`incomplete` 不是记录类型。** 它只是 `turns/<id>.json` 里的 `extra.incomplete` 对象（§5.5），
+**永不写进 `ctx/*.jsonl`**。如果哪天有人在 ctx 里看到 `incomplete` 字样，那是 bug。
 
 **`fold`** — 一次压缩：
 
@@ -420,7 +468,7 @@ def build_view(records) -> tuple[list[dict], dict]:
 4. 前缀 `sys` 恒定放在最前。
 5. **不做滑窗截断。视图只由 ctx 决定。**
 6. **不做预算保护**（v2.2 删掉 v2.1 的 R1）。视图**不设上限**，
-   历史有多长就发多长；装不下由上游报错，我们在 §4.6 把它翻译成人话。
+   历史有多长就发多长；装不下由上游报错，我们在 §4.6 给出两个可点的出口（v2.3）。
    理由见 §4.6。
 
 `build_view` 的入参是**记录列表**，不是文件路径——这样单测可以喂内存里的记录。
@@ -441,7 +489,7 @@ def build_view(records) -> tuple[list[dict], dict]:
 文件尾部半行损坏时**丢弃半行并告警，不重写文件**。**不自动删任何 ctx 文件**；
 GC 走 §4.7 的独立提示 + 手动确认，不塞进写入路径。
 
-### 4.6 不设上限；只在装不下时说人话（v2.2 重写）
+### 4.6 不设上限；装不下时给真出口（v2.3 重写，原 v2.2「说人话」作废）
 
 **v2.1 原本在这里设计了「硬预算 + 超限截断」，v2.2 整体删掉。** 老板的判断：
 
@@ -458,19 +506,34 @@ GC 走 §4.7 的独立提示 + 手动确认，不塞进写入路径。
    一旦砍掉最早的部分，长对话就退化回失忆状态，等于把功能砍一半来省一点钱。
 3. **上限的主要作用是防报错，不是省钱**。模型有个「一次最多能装多少」的硬顶，
    超过就是 400 错误。但这个错误**必须真撞上才知道我接的这家装多少**——
-   与其拍一个数字（拍小了正常对话被砍，拍大了形同虚设），不如**不设，撞上了给一句人话**。
+   与其拍一个数字（拍小了正常对话被砍，拍大了形同虚设），不如**不设，撞上了给一个真出口**。
 
-**取而代之的两条（写死）**：
+**取而代之的三条（写死，v2.3 由两条扩为三条）**：
 
-**R1 装不下时给可读的错。** 上游返回 400 / 422 且错误信息里出现上下文长度相关字样时
-（`context_length` / `maximum context` / `too long` / `max_tokens` / `token limit` / `reduce the length` 等，
-匹配词表放 `patchbay/upstream.py`，大小写不敏感），`error_kind` 判 `too_long`（新增取值，见 §5.2），
-UI 文案：
+**R1 装不下时必须给出「可执行的出口」，不是一句提示。**
 
-> 这段对话太长了，模型装不下。建议新开一场继续，或换一个能装更多字的模型。
+（v2.3 重写。v2.2 只给一句「建议新开一场」，而界面上没有对应的动作——
+所以用户唯一能点的「继续」仍然在原来那场原来那段历史里，点一次失败一次。**这才是死循环的真因**：
+不是错误码写错，是这条路没有出口。）
 
-**不自动截断、不自动新开会话、不自动摘要**——三样都别做，让用户自己决定。
-报错信息里**必须带上本轮实际发了多少字**（便于用户判断是真长还是别的问题）。
+上游返回 400 / 422 且错误信息里出现上下文长度相关字样时
+（`context_length` / `maximum context` / `too long` / `max_tokens` / `token limit` /
+`reduce the length` / `exceeds` 等，匹配词表放 `patchbay/upstream.py`，大小写不敏感），
+判 `layer="policy"`、`error_kind="too_long"`，并按 §5.3 给出 `action="ask_user"` + 两个按钮：
+
+| 按钮 | 动作 id | 具体做什么 | 适用 driver |
+|---|---|---|---|
+| **换模型重发本轮** | `switch_model` | 列出该 upstream 可用模型（`GET {base_url}/models`），用户选一个后**用新模型重发本轮**，`extra.model` 记录切换 | 仅 `openai` |
+| **压缩前文并继续** | `fold_now` | 把视图里最早的那段（详见 R3）交一次 LLM 压缩，写成 `fold` 记录，重建视图后**重发本轮** | 仅 `openai`（同上，`too_long` 只从这里来） |
+
+**两个按钮都是真动作，不是提示语。** 点下去必须发生可见的状态变化（§5.5 S3）。
+
+- **`switch_model` 不适用于 `cdp:*`**：CDP 的模型在客户端里选，patchbay 无权改，
+  所以 CDP driver 下这个按钮**不渲染**（不是渲染了再报错）。而 `too_long` 本来也只可能来自
+  `openai` driver——客户端自己管上下文，装不下由客户端自己处理，不会传到我们这里。
+- **`fold_now` 与 `switch_model` 互不影响**：前者改历史长度，后者改容量上限。两个都可以先试。
+- **报错信息必须带本轮实际字数**（`usage.prompt_chars`），让用户能判断是真长还是别的问题。
+- **仍然不自动截断、不自动换模型、不自动折叠**：出口由用户点。区别是 v2.2 只有话，v2.3 有按钮。
 
 **R2 记录每轮实际发出的体量。** 每轮 turn 落盘时带 `usage.prompt_chars`（本轮实际送出的正文字符数）。
 不显示在界面上，只在排查账单异常时能翻出来。**这是诊断数据，不是控制手段**——
@@ -478,6 +541,42 @@ UI 文案：
 
 > **为什么不做「显示长度」**：老板明确说不要。且界面上多一个数字，用户会当成一个「该注意了」的信号，
 > 而它其实什么信号都不是。
+
+**R3 用户点名才折叠（v2.3 新增，`fold` 的最小实现正式进第一版）。**
+
+v2.2 §9 把 `fold` 的实现推给「记忆系统那一版」，理由是「没人要求压缩」。
+`too_long` 的出口把这个前提推翻了：**不折叠就没有第二个出口**，而 §9 又明确否决「自动截断」
+和「自动摘要」。折中方案就是**用户点一下才折**——这既保留了「不自动」的原则，又给了真出口。
+
+折叠规则（写死）：
+
+| 项 | 规定 |
+|---|---|
+| 折哪段 | 视图里**最早连续的一段 `msg`**，从当前 epoch 首条起往后取，直到「剩下的视图字数 ≤ 触发 `too_long` 时字数的 50%」为止。**不跨 `sys` 边界，不折最近 4 轮，不折还没被任何一轮引用的最新消息** |
+| 摘要怎么来 | 一次独立的 LLM 调用，模型取 `builtin.model`，`prompt` 固定模板（见下），**不带上 persona / role_guard / auto_guard** |
+| 摘要放哪 | 写一条 `fold` 记录（`range` / `range_sha256` / `summary`），**原文一条不删**（§4.5 C2） |
+| 视图怎么变 | `build_view` 按 §4.4 第 2 条把该区间替换成一条摘要消息 |
+| 怎么撤销 | 界面给「展开前文」（`unfold` 一条记录），视图逐字节还原 |
+| 失败怎么办 | 摘要调用失败 → **不写 `fold`**，报 `upstream` 层错误，本轮不重发（避免二次收费） |
+| 反复折还装不下 | 折到只剩最近 4 轮仍装不下 → **停止再折**（再折就会折掉本轮上下文），改给唯一的出口：换模型。此时 `fold_now` 按钮**不再渲染** |
+
+摘要模板（写死，别改措辞——它是落盘数据的一部分，改了就出现两种格式的摘要）：
+
+```text
+下面是同一场对话的前半部分。请用不超过 800 字，按「谁说了什么、结论是什么、
+还有哪些没定」三块重写。保留所有已定死的决定和数字，不要补充任何新内容。
+只输出摘要正文，不要加标题或前缀。
+
+<被折叠的对话正文>
+```
+
+- **`extra` 必须带 `fold_reason: "too_long"`**，将来统计「多少人真的用了这个出口」。
+- **一次只折一段**：折完仍装不下（极长对话），用户再点一次。不做「折到不超限为止」的循环——
+  循环意味着可能连折五六次，每次一次 LLM 调用，用户看不到中间过程，等于自动摘要。
+
+> **为什么不做「新开一场」**：新开一场会换 `run_id`，等于丢掉了这场的 `turns/` 连续性
+> （界面上变成两段记录），而折叠完全等价且可逆。**用户想要的不是「新的一场」，
+> 是「接着说，别撞墙」**——用能撤回的 `fold` 实现更轻。
 
 **v2.1 的 R2（读取增量缓存）保留，但降级为可选优化。**
 实测 20,000 条 ctx（≈10,000 轮）全量解析 103 ms，占一轮请求（8–30 s）的 0.5%，用户无感。
@@ -530,15 +629,17 @@ UI 文案：
 
 ## 5. 契约
 
-### 5.1 `Turn` 新增字段（✅ 已完成，commit `20af353`）
+### 5.1 `Turn` 新增字段（✅ 已完成，commit `20af353`，v2.3 追加第四个）
 
 ```python
 usage: dict | None = None
 finish_reason: str = ""
 error_kind: str = ""
+layer: str = ""          # v2.3 新增，见 §5.2
 ```
 
 不给默认值，`doubao.py:1027` 的 `_fail` 会直接 TypeError，而它是**每条失败路径的必经之地**。
+`layer` 必须带默认值，否则 v2.3 落地前所有既有调用点一起崩——它是后加的字段。
 
 已落地内容：`adapters/base.py` 加三字段 + `error_kind_of(status, reason)`；
 `doubao.py:1027` 与 `workbuddy.py:872` 的 `_fail` 映射；
@@ -550,39 +651,157 @@ error_kind: str = ""
 > `if status == "interrupted": return "cancelled"`。
 > **注意**：`interrupted` 是既有 status 的写法，不改 status 本身，只改映射出来的 `error_kind`
 > （`store.py` 与前端都按 `status` 判重渲染，改 status 会波及展示层）。
+>
+> **v2.3 补充**：`error_kind_of()` 的职责收窄——它只给 CDP 侧做兜底映射，
+> 新增 `layer_of(status, reason)` 与它并列；真正的「层」由适配器在失败点直接给（§5.2）。
+> 两函数都是纯函数，放 `adapters/base.py`，单测覆盖（§5.3 的 `plan()` 依赖它们）。
+> `layer_of()` 的兜底规则（写死，与 §5.2 判据表一致）：
+> `status == "interrupted"` → `"user"`；`status == "timeout"` → `"capture"`；
+> `reason` 里出现 `client_unavailable` → `"transport"`；其余 → `"upstream"`。
+> 调用点只在跑 `layer_of()` 兜底之后，适配器自己给出的 `layer` 优先。
 
-### 5.2 `error_kind` 是三个域，不是十类并列
+### 5.2 错误模型：`layer` 决定「怎么办」`error_kind` 只说「是什么」
 
-| 域 | 取值 | 处置基调 |
+**v2.3 重写。** v2.2 只按「三个域」分（网关侧 / 我们侧 / 用户侧），事后证明不够——
+因为朋友报的第 2 条（空内容报成 `bad_request`）和第 5 条（熔断阈值拍 2 轮）**是同一个根因**：
+只有「是什么」，没有「谁的问题、该怎么处置」，于是每个错误码各自散落一套处理逻辑，必然冲突。
+
+**新增 `Turn.layer`（第四个契约字段，见 §5.1）**，五层：
+
+| `layer` | 含义 | 典型来源 | 处置基调 |
+|---|---|---|---|
+| `capture` | **我们没读到**，不是模型没答（CDP 特有） | `doubao.py:856`「没有抓到新增文本」、空抽取 | **先 `on_recover` 补抓**，补不到才报错 |
+| `transport` | 连不上 / 断流 | `client_unavailable`、`network` | 重连后重发（幂等） |
+| `upstream` | 上游真报错 | `rate_limit`、`server_error`、`auth`、`bad_request` | 按 kind 退避或停 |
+| `policy` | 被规则拦 / 装不下 | `content_filter`、`too_long` | **给出口，不重试** |
+| `user` | 用户自己停 | `cancelled` | 什么都不做 |
+
+**`layer` 由适配器在失败点直接给出，不在 UI 侧猜。** 判据写死：
+
+| 情形 | `layer` | `error_kind` |
 |---|---|---|
-| 网关侧 | `rate_limit` `server_error` `auth` `bad_request` `timeout` `network` `content_filter` `too_long` | 别动客户端 |
-| 我们侧 | `client_unavailable` | 去开客户端 / 重连 |
-| 用户侧 | `cancelled` | 什么都别做，用户自己停的 |
+| `should_stop()` 被触发 | `user` | `cancelled` |
+| `_connect()` / 页面不可用 | `transport` | `client_unavailable` |
+| CDP 发送成功但没读到新增文本 | `capture` | `timeout` |
+| CDP 抽取器自己抛错 | `capture` | `extract_failed` |
+| 上游 4xx/5xx | `upstream` | 按 HTTP 状态映射 |
+| 上游 400/422 且命中长度词表 | `policy` | `too_long` |
+| 上游 200 但 `content` 为空（openai driver） | `upstream` | `server_error` |
 
-三个域的处置动作相反，混在一张表里会写成同一个 handler。
+**空内容不再新增 `empty_output` 取值。** 理由：CDP 侧空内容 = `capture`（能补抓）；
+openai 侧空内容 = 上游违反了 OpenAI 协议（该字段必有值），本质是上游 bug，归 `server_error`。
+**v2.2 的 A7 把空内容判成 `bad_request` 是错的，v2.3 作废**——它的 UI 文案是「模型名/参数不对」，
+会引导用户去改本来能用的配置，比不提示更糟。
 
-- `too_long`（v2.2 新增）：上游说装不下（§4.6 R1）。**不重试、不截断、不新开会话**。
-- `cancelled`（v2.2 新增）：用户点了停止。**不是故障**，不重试、不告警、不进熔断计数。
+**`error_kind` 取值表（v2.3 定稿）**：
 
-### 5.3 UI 映射与重试（写死，实现照抄）
+| `layer` | `error_kind` |
+|---|---|
+| `capture` | `timeout` / `extract_failed` |
+| `transport` | `client_unavailable` / `network` |
+| `upstream` | `rate_limit` / `server_error` / `auth` / `bad_request` / `timeout` |
+| `policy` | `content_filter` / `too_long` |
+| `user` | `cancelled` |
 
-| error_kind | UI 提示 | 自动重试 |
+- `too_long`（v2.2 引入，v2.3 改处置）：上游说装不下。**不重试、不截断**；
+  但**必须给两个可执行出口**（§4.6 R1），不是只给一句提示。
+- `cancelled`（v2.2 引入）：用户点了停止。**不是故障**，不重试、不告警、不进熔断计数。
+- `extract_failed`（v2.3 新增）：CDP 侧抽取器本身报错（`doubao.py:657` 的 `extract_unavailable`），
+  与「抽取成功但为空」（`doubao.py:855` 的 `_fail(..., "timeout", "没有抓到新增文本")`）区分开。
+  前者要修抽取器，后者要补抓。
+
+### 5.3 处置收敛成一个函数（v2.3 新增，取代 v2.2 的「UI 映射与重试表」）
+
+**所有「失败之后做什么」必须经过同一个纯函数**，不许散落在 `_ask_now` / `_auto_after` / 前端三处：
+
+```python
+# patchbay/decide.py
+def plan(layer: str, kind: str, driver: str, attempt: int) -> dict:
+    """返回这一次失败该怎么处置。纯函数，不读文件、不sleep。
+
+    driver: "cdp:doubao" / "cdp:workbuddy" / "openai"
+    attempt: 本层已尝试次数（0 = 第一次失败）
+    """
+```
+
+返回结构（固定五键，前端与主循环都只认这五个）：
+
+```json
+{"action": "recover | retry | ask_user | stop | ignore",
+ "visible": true,
+ "message": "没抓到回答，正在重新读取页面…（最多 8 秒）",
+ "buttons": [{"id": "retry_turn", "label": "重试上一轮"}],
+ "counts_toward_breaker": true}
+```
+
+`action` 的语义**互斥且穷尽**：
+
+| `action` | 含义 | 谁来执行 |
 |---|---|---|
-| `client_unavailable` | 客户端没开，点刷新重连 | 是，1 次——**先 `ready()` 拉起再重发** |
-| `timeout` | 响应超时，可重试 | 否 |
-| `network` | 网关连不上 | 否 |
-| `auth` | 密钥无效 | 否，提示换 key |
-| `rate_limit` | 上游限流，稍后自动重试 | 是，最多 3 次，1s / 2s / 4s，累计 7s 报错 |
-| `server_error` | 上游 5xx | 是，1 次 |
-| `bad_request` | 模型名 / 参数不对 | 否 |
-| `content_filter` | 被内容策略拦截 | 否 |
-| `too_long` | 这段对话太长了，模型装不下（附本轮字数） | 否 |
-| `cancelled` | （无提示，用户自己停的） | 否，且**不计入连续失败** |
+| `recover` | 页面还在，去补抓（CDP 专属） | 后端调 `on_recover` |
+| `retry` | 重发同一个请求（幂等场景） | 后端 |
+| `ask_user` | 需要人决定，**不给自动动作** | 前端渲染 `buttons` |
+| `stop` | 停自动接力，给可见原因 | 后端 `_auto_stop` |
+| `ignore` | 什么都不做（`cancelled` 专用） | — |
 
-两条重试硬约束：
+> **v2.3 删掉了原设想的 `new_session`**。§4.6 已论证「新开一场」不如「折叠」：
+> 新开一场换 `run_id`，等于丢掉这场的 `turns/` 连续性；而折叠可 `unfold` 撤销。
+> **`action` 里不留 `new_session`，按钮里也不出现「开新场」**——
+> 用户想新开一场，随时可以自己在界面上新建，不需要我们替他决定。
+>
+> **`switch_model` 是按钮 id，不是 `action` 取值**。换模型必须由用户选，所以走到它的路径
+> 一律是 `action="ask_user"` + `buttons=[switch_model, fold_now]`；后端不自己换模型。
+> 同理 `buttons[].id` 是动作 id，与 `action` 不是一一对应。完整清单：
+> `retry_turn` / `recover` / `switch_model` / `fold_now` / `refresh` / `open_settings` / `edit_prompt`。
 
-- `client_unavailable` 重试前必须先 `ready()`（现成的，会拉起客户端）。原地再发一次，1 次重试必然再失败。
-- `rate_limit` 的 7 秒是判定线：超过 7 秒还在限流，不是瞬时抖动，继续等只让用户干等。
+**硬约束三条：**
+
+1. **`visible` 必须为 `true`**，唯一例外是 `action == "ignore"`。
+   后端有动作而界面无变化 = 静默失败，禁止。
+2. **`action != "ignore"` 时 `buttons` 不得为空**——用户必须有可点的东西。
+3. **`plan()` 是纯函数**，同样的 `(layer, kind, driver, attempt)` 必须返回完全相同的 dict。
+   这样失败路径可以单测，不需要起浏览器。
+
+**各层的 `plan()` 结果（写死，实现照抄）**：
+
+| layer / kind | driver | attempt | action | UI 文案 | 按钮 |
+|---|---|---|---|---|---|
+| `capture` / 任意 | cdp | 0 | `recover` | 没抓到回答，正在重新读取页面…（最多 8 秒） | — |
+| `capture` / 任意 | cdp | ≥1 | `ask_user` | 还是没读到回答，页面可能已异常 | 重试上一轮 / 刷新页面 |
+| `capture` / 任意 | openai | — | （不发生，见 §5.2 判据） | — | — |
+| `transport` / `client_unavailable` | cdp | 0 | `retry` | 客户端没开，正在拉起… | — |
+| `transport` / `client_unavailable` | cdp | ≥1 | `ask_user` | 客户端拉不起来 | 刷新重连 / 换成内置 |
+| `transport` / `network` | openai | 0 | `retry` | 网关连不上，重试一次… | — |
+| `transport` / `network` | openai | ≥1 | `ask_user` | 网关连不上 | 检查设置 / 重试 |
+| `upstream` / `rate_limit` | 任意 | <3 | `retry` | 上游限流，1s/2s/4s 退避中… | — |
+| `upstream` / `rate_limit` | 任意 | ≥3 | `ask_user` | 上游一直在限流（>7s） | 稍后重试 / 换模型 |
+| `upstream` / `server_error` | openai | 0 | `retry` | 上游 5xx，重试一次… | — |
+| `upstream` / `server_error` | openai | ≥1 | `ask_user` | 上游持续 5xx | 重试 / 换模型 |
+| `upstream` / `auth` | openai | 任意 | `ask_user` | 密钥无效 | 去设置换 key |
+| `upstream` / `bad_request` | openai | 任意 | `ask_user` | 请求被拒（模型名或参数不对） | 去设置检查 / 换模型 |
+| `policy` / `content_filter` | 任意 | 任意 | `ask_user` | 被内容策略拦截 | 改说法重发 / 换模型 |
+| `policy` / `too_long` | 任意 | 任意 | `ask_user` | 这段对话太长了，模型装不下（本轮 12,345 字） | **换模型重发本轮 / 压缩前文并继续**（按钮 id `switch_model` / `fold_now`） |
+| `user` / `cancelled` | 任意 | 任意 | `ignore` | —（无提示） | — |
+
+**熔断（跨轮）不再是拍死的数字**，而是 `plan()` 的一部分：
+
+```python
+def breaker_limit(layer: str) -> int:
+    """同一槽位连续多少个非 ok 轮就停自动接力。0 = 不计入。"""
+```
+
+| `layer` | 上限 | 理由 |
+|---|---|---|
+| `policy` | 1 | 内容/长度问题重试无意义，立刻停 |
+| `upstream`（`auth` / `bad_request`） | 1 | 配置错了，重试 3 轮只是浪费 |
+| `upstream`（`rate_limit` / `server_error`） | 3 | 网关抖动两下不该停 |
+| `transport` | 3 | 网络问题通常能自愈 |
+| `capture` | 2 | 补抓一次还失败，说明页面真坏了 |
+| `user` | 0 | `cancelled` 不计入（v2.2 已定，保留） |
+
+**`auto_stop.reason` 必须带 `layer` + `error_kind` + 实际轮数**，
+格式：`f"{layer}/{kind} 连续 {n} 轮（上限 {limit}）"`。
+现在是 `f"回合 {turn.status}"`，用户根本看不出是超时还是密钥错。
 
 `extra.model`（实际打到的模型）、`extra.request_id`（对账）随 turn 落盘。
 
@@ -592,61 +811,140 @@ error_kind: str = ""
 - 缺失的轮标 `unknown`，**不能当 0 计入**。
 - 否则 CDP 那半边的 token 统计会把平均值拉低一半，看起来像「网关很省」。
 
-### 5.5 静默失败的三条断言（可判定，验收照跑）
+### 5.5 失败不是内容，是状态（v2.3 重写，本版最重要的改动）
 
-1. `status == ok` → `output.strip()` 必须非空。`finish_reason == length` 且有内容，算过。
-2. `status != ok` → `error_kind` 必须非空。
-3. **接力入口**：`STATE["turns"]` 中最后一条 `agent in LANE_NAMES` 的 turn，
-   决定这一次接力「发什么」，而不是「发不发」。
+**v2.2 的根本错误：把「上一轮失败了」编码成一条 user 消息发出去。** 那条通知
+〔上一轮没有正常完成：client_unavailable，37s 后结束。〕一旦发出，就必然：
 
-**第 3 条 v2.1 已重写**（v2.0 写的「非 ok 即阻断」过于严格，评审意见成立，已推翻）。
+1. 进 `turns/` → 用户在界面上翻到机器话；
+2. 进 `ctx/` → `build_view` 每轮全量重放，模型读到「你说没完成」会反问「指什么」；
+3. 跟着 fork / merge 扩散到子 run；
+4. **让视图变长** → 长对话撞上限时，下一轮视图比上一轮更长 → `too_long` 必然复现 → 死循环。
 
-先看现状（已核实，行号基于 v1.0.3）：
+朋友报的第 1 条（too_long 死循环）和第 3 条（通知写进历史）**是同一个病**：
+v2.2 的补丁思路是「让通知别落盘」，但**这条消息根本不该存在**。
 
-- **现在代码根本不阻断。** `pb_web.py` 里 grep `blocked` / `suspected_repeat` **一个都没有**；
-  `on_next`（`pb_web.py:1512`）通读下来没有任何「上一轮状态」检查。
-- 后果：一轮失败后用户点继续，`send_text` 取自 `STATE["last_output"]`，
-  而它**停在更早一次成功的内容上**——等于**拿旧内容冒充本轮产出**再发一遍。
-  这不是「卡住」，这比卡住严重：对方收到了一句话，以为你在回答刚才的问题。
-- 自动模式更糟：`_auto_after`（`pb_web.py:2058`）遇到 `turn.status != "ok"` 直接
-  `_auto_stop`（`pb_web.py:2066-2070`），整条自动对话停摆。
+#### 规则：`incomplete` 是 turn 的元数据，不是一条消息
 
-**v2.1 规则**：失败轮**不阻断接力**，但**不许拿任何旧内容顶替本轮**。两种出口，二选一：
+失败轮的记录（`turns/<id>.json`）里加 `extra.incomplete`：
 
-| 情形 | 判定 | 处置 |
-|---|---|---|
-| 相邻两轮都 `ok`、`output` 完全相同 | `suspected_repeat` | 只标记，不阻断（维持原样） |
-| 上一轮非 `ok`（`timeout` / `error` / 空输出 / `too_long`） | `incomplete` | **不阻断**；接力内容改成一条明确的未完成通知，见下 |
-| 上一轮 `cancelled`（用户自己停的） | `incomplete` | 同上，但通知里写明「是你自己停的」 |
-
-**`cancelled` 也要走 `incomplete`，不能当成正常轮。** 用户点停止说明这一轮没有产出，
-拿更早一次的 `last_output` 去接力，同样是「拿旧内容冒充本轮」。
-区别只在文案：`<error_kind>` 位置写「被手动停止」而不是错误码。
-
-`incomplete` 时发给对方的内容**必须由该轮记录生成**，不允许回落到 `last_output`：
-
-```text
-〔上一轮没有正常完成：<error_kind>，<duration>s 后结束。以下问题请基于更早的对话回答。〕
-<老板本次输入>
+```json
+{"incomplete": {"layer": "transport", "error_kind": "client_unavailable",
+                "duration_ms": 37123, "prompt": "老板这一轮说的原话"}}
 ```
 
-- 这条通知里的 `<error_kind>` / `<duration>` 来自失败那一轮的 turn 记录，
-  **是本轮事实的一部分，不是凭空拼接的动态内容**（不违反 §4.5 C1 的字节稳定要求——
-  C1 约束的是发出去的 system prompt，此处是 user 消息）。
-- 自动模式：`_auto_after` **不再直接 `_auto_stop`**，改为按 §5.3 重试表判断——
-  可重试的 `error_kind` 走重试；不可重试的才停，且 `auto_stop.reason` 带上 `error_kind`
-  （现在是 `f"回合 {turn.status}"`，太笼统，用户看不出是超时还是密钥错）。
-- **连续失败上限**：同一槽位连续 `PB_MAX_CONSEC_FAIL`（默认 `2`）轮非 `ok` 即停止自动接力并给可见提示，
-  防止在网关挂掉时无限空转烧钱。**`cancelled` 不计入**（用户自己停的，不是故障）。
+- **`ctx` 只写真实对话**：老板的话写一条 `role=user, origin=host`，这轮**没有** assistant 记录。
+- **不写任何通知文本进 ctx。** 模型看到的是「老板说了这句，没人接话」——
+  它自然知道该回答哪句，不需要机器话去提示。这比 v2.2 的写法更自然，也更省 token。
+- **`build_view` 不特殊处理 `incomplete`**：视图是纯的对话重放，不做任何「补一条说明」的加工。
 
-三个实现细节：
+#### 接力：`send_text` 的来源改成「上一轮**有效**输入」
+
+v2.2 让 `send_text` 恒等于 `STATE["last_output"]`（更早一次的成功回复），
+失败轮之后就是拿旧内容冒充本轮。v2.3 改为：
+
+```python
+# 伪代码，落在 pb_web.py:1893 那一处编排
+src = last_lane_turn()                       # 按 agent in LANE_NAMES 筛
+if src and src.status == "ok":
+    send_text = src.output                   # 原有行为
+elif src and src.status == "interrupted":
+    send_text = src.prompt                   # 用户停的那轮：把原话再发一次
+else:
+    send_text = src.prompt if src else ""    # 失败轮：发原话，不发机器话
+```
+
+- **`src.prompt` 才是这一轮真正的输入**，不是通知、不是 `last_output`。
+- 自动模式下 `send_text` 恒为上一轮 `output`（原有语义），但**失败轮不再续跑**，
+  改走 `plan()` 的 `stop` 或 `retry`（§5.3）。
+- **`suspected_repeat`**（相邻两轮 `ok` 且 `output` 完全相同）保留 v2.1 的处置：只标记，不阻断。
+
+#### 三条断言 S1–S3：从「字段非空」改成「可观察的出口」
+
+> **编号用 S 而不是 A**：§12 的验收表已经用了 A1–A31，这里再叫 A1–A3 会撞车
+> （「A3 通过」到底是哪一条）。断言属于契约层，验收属于测试层，分开编号。
+
+v2.2 的第 2 条是「`status != ok` → `error_kind` 必须非空」。**这条是 `bad_request` 误分类的直接原因**——
+指标变成了目标，实现者忙着让字段有值，没人管值对不对。换成可证伪的三条：
+
+**S1 无空成功。** `status == ok` → `output.strip()` 非空。
+`finish_reason == "length"` 且有内容，算过。
+
+**S2 每个失败都有可执行出口。** `status != ok` 且 `error_kind != "cancelled"` 时，
+必须存在一条 `plan()` 结果满足：`visible == true` **且** `buttons` 非空 **或** `action ∈ {recover, retry}`。
+判据是可观察的：**用户在界面上一定能点到一个按钮，或者系统已经自动做了一次动作并显示了状态**。
+「填了 `error_kind` 但界面无变化」直接判失败。
+
+**S3 动作前后有可见状态变化。** 任何 `action != "ignore"` 的处置，执行前后界面上的状态字段
+（`STATE["status"]` 或 run 的 `busy/progress`）必须发生变化。
+判据：抓两次 `/api/state`，`status` 字符串必须不同。
+
+> 这三条比 v2.2 的三条强在：它们**不能用填字段糊弄过去**，只能真做出来。
+
+#### 实现细节
 
 - **必须按 `agent in LANE_NAMES` 筛。** 老板/组长插话也写进 `turns` 且 `status="ok"`
   （`_host_turn`，`pb_web.py:1247`），只取最后一条会被插话绕过。
-- **`incomplete` 必须给可见原因和出口**：UI 提示「上一轮没有正常完成（超时），这一轮发出的是补问」，
-  并给「重试上一轮」动作（重跑失败那轮，而不是重发老板这句）。
-  只不发，用户看到的是点了没反应——那又是静默失败。
+- **`STATE["turns"]` 里的 `prompt` 是 `text[:600]`（截断过的）**，`pb_web.py:1946` 与 `:1966`。
+  重试取原文**只能读 `turns/<id>.json` 的 `prompt`**，不许读内存里这份。
+- **`turn.prompt = text` 的还原要移出 `if not quiet:`。** 现在它包在 `pb_web.py:1900` 的
+  `if not quiet:` 里，导致 quiet 路径（复盘）落盘的是带 `role_guard` 的 `send_text`。
+  失败轮本来就绕过这段（`_fail` 里 `prompt=prompt` 用的是适配器入参），但取回时口径必须统一。
 - 这条修的是**存量 bug**，不依赖网关，可以先单独落地（放在步 5，见 §13）。
+
+### 5.6 CDP 补抓：先救回来，再谈报错（v2.3 新增）
+
+**朋友报的第 2 条（空内容）在 CDP 场景下多半是假失败。**
+
+CDP 的流程是「输入 → 发送 → 从页面读回回答」。失败点 `doubao.py:856`
+（`_fail(t0, t0_ts, prompt, "timeout", "没有抓到新增文本")`）说的是**我们没读到**，
+不是模型没答。而项目里早就有补抓能力：`pb_web.py:2113 def on_recover(payload)`
+的注释就是「补抓：回合因没抓到文本超时后，从页面把已有的回答取回来写回记录」。
+
+**v2.3 把它接到失败路径上（对应 `plan()` 的 `action="recover"`）：**
+
+| 步骤 | 行为 |
+|---|---|
+| 1 | 适配器返回 `layer=capture` 的失败轮（`error_kind` 为 `timeout` 或 `extract_failed`） |
+| 2 | `plan()` 给出 `action="recover"`，`visible=true`，文案「没抓到回答，正在重新读取页面…（最多 8 秒）」 |
+| 3 | 后端调 `on_recover`，给它 8 秒 |
+| 4a | 读到了 → 这一轮**改判为 `ok`**，把输出补进原 turn；`incomplete` 元数据删掉 |
+| 4b | 还是没读到 → `attempt+1` 再问 `plan()`，得到 `action="ask_user"` + 按钮 |
+
+**两条硬约束：**
+
+- **`recover` 期间界面必须有可见状态**（§5.5 S3）。不许静默等 8 秒——
+  那正好是 v2.2 要消灭的毛病换个地方出现。
+- **`recover` 不算一次「重试」**：它不重发请求（`prompt` 已经在客户端里了），
+  所以不会造成客户端里出现两条一样的消息。这是它和 `retry` 的本质区别。
+
+> **为什么不加开关**：没有遇到第二次同类误判之前不加配置项。等真出现「补抓反而更糟」再加也不迟。
+
+### 5.7 重试语义按 driver 分叉（v2.3 新增）
+
+v2.2 只出现过「给『重试上一轮』动作」这一个说法，**从未定义它是什么动作**。
+而两种 driver 下它根本不是一回事：
+
+| driver | 失败时请求到哪了 | 重发的后果 | 正确动作 |
+|---|---|---|---|
+| `cdp:*` | **已经发进客户端了**（`_fail` 发生在 send 之后） | 客户端里出现两条一样的消息，对方重复回答 | `recover` 补抓；补不到才让用户手动决定 |
+| `openai` | 请求失败或没到上游 | 幂等，重发安全 | `retry` 重新 POST |
+
+**所以 `retry_turn` 按钮的语义必须带 driver 判断**：
+
+```python
+def retry_turn(turn_id: str):
+    t = load_turn(turn_id)
+    if driver_of(t.agent) == "openai":
+        return resend(t.prompt)        # 真重发
+    return on_recover(t)               # 只补抓，不重发
+```
+
+**取原文的数据源**（v2.2 漏写的部分）：
+
+- 读 `turns/<turn_id>.json` 的 `prompt` 字段（完整原文）。
+- **不许**读 `STATE["turns"][*]["prompt"]`（那是 `text[:600]` 截断过的，`pb_web.py:1946` / `:1966`）。
+- 也不许用 `incomplete.prompt`（那是本轮老板输入，可能带身份约束还原后的版本，口径以 turn 文件为准）。
 
 ---
 
@@ -832,11 +1130,34 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
 
 ---
 
-**v2.2 保持不变的部分**：第 5 节契约（`Turn` 字段、`error_kind` 的三个域、UI 映射与重试表、
-`usage` 口径、静默失败三条断言的**前两条**）、第 7 节流式与慢请求、1 处编排 + 4 处接入的改动面、
-`灰色一行不改` 的边界。
+**v2.2 保持不变的部分**：第 5 节契约（`Turn` 字段、`usage` 口径）、第 7 节流式与慢请求、
+1 处编排 + 4 处接入的改动面、`灰色一行不改` 的边界。
 
 > 注：§5.5 第 3 条被 v2.1 重写、v2.2 补了 `cancelled` 分支，已在 §5.5 就地说明；此处同步。
+> **v2.3 起 §5.2 / §5.3 / §5.5 整节重写、§5.6 / §5.7 新增**，v2.2 的「三个域」「UI 映射与重试表」
+> 「`incomplete` 通知」三种表述均已作废。
+
+### 8.4 v2.3 相对 v2.2 的改动（由朋友 5 条实测反馈倒推）
+
+| # | v2.2 | v2.3 | 为什么改 |
+|---|---|---|---|
+| 1 | `incomplete` 是一条**发给对方的 user 消息**，含 `error_kind` 与 `duration` | **只是 turn 的元数据**（`extra.incomplete`）；ctx 只写真实对话，失败轮无 assistant 行（§5.5 / §4.3） | 那条通知会进 ctx → 视图变长 → `too_long` 自我复现；且用户在界面上翻到机器话 |
+| 2 | `error_kind` 分「三个域」（网关侧 / 我们侧 / 用户侧） | 加 **`layer`**（`capture` / `transport` / `upstream` / `policy` / `user`），由适配器在失败点给出（§5.2） | 三个域不够：CDP「没读到」与「上游没给」被混成同一类，于是空内容被误判成 `bad_request` |
+| 3 | 空内容（200 但 content 空）判 `bad_request` | 判 `layer=upstream` / `server_error`；**删掉 `empty_output` 的设想**（§5.2） | `bad_request` 的 UI 文案是「模型名/参数不对」，会引导用户改本来能用的配置 |
+| 4 | `too_long` 只给一句提示 +「不重试不新开」 | 两个**真按钮**：换模型重发本轮 / 压缩前文并继续（§4.6 R1）；`fold` 的用户点名实现进第一版（R3） | v2.2 的出口是话不是动作，用户点「继续」仍在原历史里，点一次失败一次 = 死循环 |
+| 5 | CDP 超时/空内容直接报错 | `layer=capture` 时**先 `on_recover` 补抓**（最多 8 秒），补到了改判 `ok`（§5.6） | 项目里早有 `on_recover`（`pb_web.py:2113`），只是没接在失败路径上；大量「假失败」本可以救回 |
+| 6 | 「重试上一轮」只说 "重跑失败那轮"，**未定义**是什么动作 | `retry_turn` **按 driver 分叉**：`cdp:*` 走 `recover`（消息已发出，重发=发两遍），`openai` 才真重发（§5.7） | 朋友报的「一点重试对方答两遍」正是这个未定义处 |
+| 7 | 连续性失败上限固定 `PB_MAX_CONSEC_FAIL=2` | `breaker_limit(layer)` 分级：`policy`/配置错 1 轮，`rate_limit`/`server_error` 3 轮，`transport` 3 轮，`capture` 2 轮，`user` 不计（§5.3） | 一个数字治所有错误必然两头不对：抖动时太早停、配错时不停 |
+| 8 | 处置逻辑散在 `_ask_now` / `_auto_after` / 前端三处，靠一张「UI 映射与重试表」对齐 | 收敛成**一个纯函数** `plan(layer, kind, driver, attempt)`，返回固定五键（§5.3） | 三处各写一套必然漂移；纯函数可以单测，不需要起浏览器 |
+| 9 | 断言 2 是「`status != ok` → `error_kind` 非空」 | 改成**可观察的出口**：`visible==true` 且（`buttons` 非空 或 `action∈{recover,retry}`）；另有「动作前后状态必须变化」（§5.5 S2/S3） | 指标变成目标：实现者忙着让字段有值，没人管值对不对，空内容误分类就是这么来的 |
+| 10 | `fold` 实现推到「记忆系统那一版」 | 进第一版，但只做「用户点一下折最早一段」这一种形态（§4.6 R3） | `too_long` 的第二个出口需要它；不做就又回到「只有一句话」 |
+| 11 | §10 三条风险 | 扩到五条，新增「摘要不可逆是软版本」与「`plan()` 是单点故障」（§10） | 这两个是新引入的机制自带的风险，不写下来下次没人防 |
+
+---
+
+**v2.3 保持不变的部分**：第 2 节术语（槽位 / driver / 网关 / 上游端点五个词）、
+第 3 节改动面与 1+4 的边界、§3.4 能力分层、§3.5 槽位解耦、§4.2–§4.5（目录 / 记录类型 / 视图构建 / 三条硬约束）、
+§4.7 `runs/` 策略、§6 上游端点配置、§7 流式与慢请求、§11 第一版范围（除新增三样）、§13 步 1–4 与 7。
 
 ---
 
@@ -854,10 +1175,13 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
 | 抄一份网关源码「自己搭」 | 对抗性代码（设备指纹 / 风控头对齐），官方一改全部失效；追更负担自担且没有社区分摊 |
 | 内置 dsh-mnemon 或引入 DSH 运行时 | 它是 DSH 宿主侧插件（进程内 JS、非独立服务、无 HTTP 端口），patchbay 引入 DSH 太重 |
 | 新增第三条 lane | 会动 `LANE_NAMES`、fork 双 lane 拓扑（`pb_web.py:730` zip 硬编码）、前端两列布局，违反「灰色一行不改」。**注意 v2.2 的槽位解耦没有新增 lane**，只是让两个既有槽位能选不同 driver |
-| 给 ctx 做「超长自动摘要」（每轮调一次 LLM 压缩历史） | 那解法是**再花一次钱**，且摘要一旦写进真源就不可逆（违反 C2）。v2.2 起连「上限保护」也不做（§4.6），只在上游报错时翻译成人话 |
+| 给 ctx 做「超长自动摘要」（每轮调一次 LLM 压缩历史） | 那解法是**再花一次钱**，且摘要一旦写进真源就不可逆（违反 C2）。v2.2 起连「上限保护」也不做（§4.6）。**v2.3 补充：用户点名的一次性折叠不是这件事**——它不自动、不每轮、可 `unfold` 撤销，见 §4.6 R3 |
 | 视图侧预算 / 自动截断历史 | **v2.2 新增**。老板拍板：正常 harness 不设上限，前缀缓存已把成本压住，截断会砍掉本版最大卖点。见 §4.6 |
-| 在 ctx 里记「压缩记录」（`fold` 之外的被动压缩留痕） | **v2.2 新增**。老板指出：网关是**本地反代**，自己不压缩，压缩（若有）发生在反代目标那边，patchbay 看不到也控制不了。前提不成立，`fold` 只服务我们自己主动折叠那一版（记忆系统），第一版不实现 |
-| 统一两条 lane 的能力差异（内置侧做折叠、CDP 侧不做） | 评审明确说「不需要管」。两边的有效记忆深度本就由各自 harness 决定，强行拉平是已否决的补偿类改动。CDP 侧折叠第一版不做，内置侧折叠也**不在第一版**（`fold` 记录格式先留好，实现留到记忆系统那一版） |
+| 在 ctx 里记「压缩记录」（`fold` 之外的被动压缩留痕） | **v2.2 新增**。老板指出：网关是**本地反代**，自己不压缩，压缩（若有）发生在反代目标那边，patchbay 看不到也控制不了。前提不成立 |
+| 统一两条 lane 的能力差异（内置侧做折叠、CDP 侧不做） | 评审明确说「不需要管」。两边的有效记忆深度本就由各自 harness 决定，强行拉平是已否决的补偿类改动。**v2.3 补充**：`fold` 的实现进第一版（§4.6 R3），但只服务 `openai` driver——`too_long` 只可能从它来 |
+| **把失败写成一条消息发出去** | **v2.3 新增**。任何「上一轮失败了」的说明都只作 turn 元数据（`extra.incomplete`），**不得写进 ctx、不得作为 user 消息发出**。理由见 §5.5：它会让视图变长，从而让 `too_long` 自我复现 |
+| **自动 retry 一个已经发进 CDP 客户端的请求** | **v2.3 新增**。CDP driver 的 `_fail` 发生在 send 之后，重发会让客户端出现两条一样的消息、对方答两遍。CDP 下只能 `recover`（补抓），不能 `retry`（§5.7） |
+| **为「空内容」新增 `empty_output` 等错误码** | **v2.3 新增**。CDP 空内容属 `capture`（能补抓），openai 空内容属上游违约（`server_error`）。再加一个码只会让 §5.3 的处置表多一行没人实现的分支 |
 | 网关挂掉时自动回落拉起 WB（老板说的「六号备案」） | 见 §6.6：两套 driver 的上下文载体不同，自动回落会让模型看到半截历史。只作备案，第一版不做 |
 | 在界面上显示「这一轮发了多少字」 | **v2.2 新增**。老板明确不要。界面上多一个数字，用户会当成「该注意了」的信号，而它什么信号都不是。改记进 turn 的 `usage.prompt_chars`，只作诊断 |
 | 同一场会话中途换 driver | **v2.2 新增**。换 driver 等于换记忆载体，上下文全丢。`bind.json` 里的 `driver` 创建后不可改，UI 不给编辑入口 |
@@ -866,14 +1190,26 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
 
 ---
 
-## 10. 三个风险与处置
+## 10. 风险与处置（v2.3 扩到五条）
 
 1. **key 存哪**：`patchbay.local.json` 里只存**环境变量名**，密钥本身在环境变量里。
    禁止进 `config.py`、禁止进日志（打印前脱敏）。
 2. **隐私边界变了**：CDP 是发到本机客户端；`openai` driver 是**把全文直接发给第三方**。
    对在意「数据不出本地」的使用者，这是实质变化，不是实现细节。
 3. **失败模式变了**：CDP 失败是「窗口没开」，可自愈；HTTP 失败是网络 / 限流 / 欠费，patchbay 修不了。
-   提示按 5.3 的表走，**不许合并成「连接失败」**。
+   提示按 §5.3 的 `plan()` 走，**不许合并成「连接失败」**。
+4. **（v2.3 新增）折叠摘要是「不可逆决策的软版本」**。
+   `fold` 记录可 `unfold` 撤销，但**摘要是 LLM 生成的**：同样的输入两次调用结论可能不同。
+   所以「展开 → 重新折叠」不会回到同一份摘要。
+   处置：① 摘要正文**连同原文 sha256 一起落盘**，能证明折的是哪一段；
+   ② 界面上「展开前文」的入口必须一直存在，不得随折叠次数隐藏；
+   ③ **绝不自动折叠**（§4.6 R3），只在用户点的时候发生——用户点的时候他知道自己在做什么。
+5. **（v2.3 新增）`plan()` 是新的单点故障**。
+   所有失败处置都过它一个函数，一旦它抛异常，原本「能报错」的路径变成「什么都不说」。
+   处置：① `plan()` 必须是**纯函数且零 IO**，不允许读配置、读文件、发网络；
+   ② 主循环里调用它的地方**必须包 try/except**，异常时降级成
+   `{"action": "ask_user", "visible": true, "message": "出错了（<原始异常>）", "buttons": [...]}`；
+   ③ 降级分支本身要有单测——这是唯一「出错时还必须能输出」的函数。
 
 ---
 
@@ -890,8 +1226,12 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
   - 未配 `builtin` → 左 `cdp:doubao`、右 `cdp:workbuddy`（= 改造前，A1 判据）。
   - 已配 `builtin` → 右槽默认 `openai`，左槽仍 `cdp:doubao`（§6.6 第 4 条）。
   - 无论哪种，用户建会话时都能改；**建完不可改**（§3.5）。
-- **验收底线**：5.5 的三条断言全过，不允许出现「看起来成功、内容为空或还是上一轮」的静默失败。
-  第 3 条按 §5.5 v2.2 的写法（`incomplete` 不阻断、但不许顶替，`cancelled` 也走这条路）。
+- **验收底线**：§5.5 的 S1–S3 三条断言全过，不允许出现「看起来成功、内容为空或还是上一轮」的静默失败。
+  S2/S3 按 §5.5 v2.3 的写法（失败轮不写 assistant 消息、`send_text` 取 `prompt`、出口可点）。
+- **v2.3 新增进第一版的三样**：① `fold` 的用户点名实现（§4.6 R3，只服务 `openai` driver 的 `too_long` 出口）；
+  ② `plan()` 与 `layer` 字段（§5.2 / §5.3）；③ CDP 失败路径接 `on_recover`（§5.6）。
+  配套新文件是 `patchbay/decide.py`（§3.1）；**不做** `action="switch_model"`、`new_session`、
+  自动重发已进 CDP 的请求、空内容专属错误码（§9）。
 - **待老板确认（三件事一起点头）**：① 对话全文出本机；② 按 token 计费（CDP 时代是包月/免费）；
   ③ 每轮发全文——每轮 500 token 的 10 轮对话，只发一句累计约 5,000，重建后约 24,500–27,500，五倍上下。
   自己用知道这三点即可；给客户或团队用，三条必须写进说明。
@@ -901,7 +1241,8 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
 ## 12. 验收
 
 按顺序跑，全过才算完成。A1–A10 沿用 v1.6（其中 A1 已在步 1 验过），
-A11–A14 为 v2.0 新增，A17/A18 为 v2.1 新增，A19 / A22–A25 为 v2.2 新增，A21 属第二步（步 7）。
+A11–A14 为 v2.0 新增，A17/A18 为 v2.1 新增，A19 / A22–A25 为 v2.2 新增，
+**A26–A31 为 v2.3 新增**，A21 属第二步（步 7）。
 
 | # | 动作 | 判据 |
 |---|---|---|
@@ -911,8 +1252,8 @@ A11–A14 为 v2.0 新增，A17/A18 为 v2.1 新增，A19 / A22–A25 为 v2.2 �
 | A4 | 网关返回 429 | 自动退避 3 次（1s/2s/4s），7 秒内恢复不报错；7 秒后报 `rate_limit` |
 | A5 | 关掉 CDP 客户端再发 | `error_kind=client_unavailable`，**先 `ready()` 拉起再重试一次**，失败才提示 |
 | A6 | 长任务（>8s 才出首包） | 状态从「正在生成」变「等待响应（较慢）」，请求不中断，最终正常返回 |
-| A7 | 网关返回空内容（200 但 `choices[0].message.content` 为空） | **判非 ok**（`error_kind=bad_request`），不许落 `status=ok`；接力时发 `incomplete` 通知，**不发明文、不发明文占位** |
-| A8 | 上一轮超时后点继续 | 取 `turns` 里最后一条 `agent in LANE_NAMES` 的 turn；非 `ok` 时**照常发**，但内容是 §5.5 的 `incomplete` 通知（含 `error_kind` 与 `duration`），**且 `!= STATE["last_output"]`**；不阻断、不卡死 |
+| A7 | 网关返回空内容（200 但 `choices[0].message.content` 为空） | **判非 ok**（`layer=upstream`、`error_kind=server_error`），不许落 `status=ok`；**ctx 里不出现这一轮的 assistant 行**；界面出现「上游返回空内容」+ 按钮 |
+| A8 | 上一轮超时后点继续 | 取 `turns` 里最后一条 `agent in LANE_NAMES` 的 turn；非 `ok` 时**照常发**，但 `send_text` **取自该 turn 的 `prompt`**（不是 `last_output`、不是任何通知文本），**且 `!= STATE["last_output"]`**；不阻断、不卡死 |
 | A9 | 两个槽位各跑 3 轮 | `usage` 有值的轮数 / 总轮数分开统计，CDP 侧标 `unknown`，不计 0 |
 | A10 | 合并一次 | 快照、总结、段序与改造前一致（换 driver 不改变合并语义） |
 | A11 | ctx 连续两次 `build_view` | sha256 相等（C1 字节稳定） |
@@ -924,19 +1265,28 @@ A11–A14 为 v2.0 新增，A17/A18 为 v2.1 新增，A19 / A22–A25 为 v2.2 �
 | **A17** | WB 正开着（不带调试端口）时起 patchbay | **WB 进程 PID 不变**，`desk.log` 无「拉起」记录；根因见 §6.6 / §3.4 |
 | **A18** | 配 `builtin` 且网关不通，发第一轮 | 右槽报 `network`，**不回落 CDP、不拉起 WB**；左槽豆包不受影响 |
 | **A19** | 一场会话左槽选 `openai`、右槽选 `cdp:workbuddy` | 建会话成功（**不是**「两边都要选会话」）；`/api/state.drivers` 为 `{"doubao":"openai","workbuddy":"cdp:workbuddy"}`；左槽**不**去探豆包端口 |
-| **A20** | 同一槽位连续 2 轮非 ok | 自动接力停止，`auto_stop.reason` 含 `error_kind`；停止后仍可手动继续（手动走 `incomplete` 通知路径） |
+| **A20** | 同一槽位连续非 ok，按 §5.3 达到该 `layer` 的 `breaker_limit` | 自动接力停止，`auto_stop.reason` 格式为 `<layer>/<kind> 连续 <n> 轮（上限 <limit>）`；停止后仍可手动继续 |
 | **A21**（第二步） | 两个槽位都选 `cdp:doubao`，两边交替各跑 3 轮 | **不出现**「两边操作同一个页面导致串话/丢消息」；串行执行、各自 `session_id` 正确 |
 | **A22** | 未配 `builtin` 时建会话 | `driver` 落盘为 `cdp:doubao` / `cdp:workbuddy`；重开该 run 行为与 v1.0.3 逐字节一致 |
-| **A23** | 长对话触顶上游上下文上限 | `error_kind == too_long`，报错带本轮实际字数；**不自动截断、不自动新开会话**；下一轮照常可发 |
+| **A23** | 长对话触顶上游上下文上限 | `layer=policy`、`error_kind=too_long`，报错带本轮实际字数；**出现两个按钮**（换模型重发本轮 / 压缩前文并继续）；**不自动截断、不自动折叠** |
 | **A24** | `GET /api/runs/stats` | 返回 `runs` / `bytes` / `over` / `over_reason`；**调用两次不改任何文件** |
-| **A25** | 用户点停止 | 该轮 `error_kind == "cancelled"`；接力时走 `incomplete` 路径（不顶替 `last_output`）；**不计入连续失败** |
+| **A25** | 用户点停止 | 该轮 `error_kind == "cancelled"`、`layer == "user"`；接力时 `send_text` 取该轮 `prompt`（不顶替 `last_output`）；**不计入熔断** |
+| **A26**（v2.3） | 造一次 `client_unavailable`（关掉 CDP 客户端后发） | `layer == "transport"`；`plan()` 返回 `action="retry"`；**先 `ready()` 拉起再重发**；重发前界面状态已变化（不是静默等待） |
+| **A27**（v2.3） | 造一次 CDP「发送成功但没读到新增文本」 | `layer == "capture"`；**先走 `on_recover` 补抓**；补到了 → 该轮 `status` 从 `timeout` 改判 `ok`、`extra.incomplete` 被删除；界面全程有「正在重新读取页面…」 |
+| **A28**（v2.3） | 断言：任何失败都不得写 ctx assistant 行 | 造 5 种失败（`transport` / `upstream` / `policy` / `capture` / `user`）后，`ctx/*.jsonl` 里**不含** `incomplete`、不含「上一轮没有正常完成」字样，且失败轮 `turn_id` 在 ctx 中**无对应 `msg`** |
+| **A29**（v2.3） | `too_long` 出口真实可用 | 点「压缩前文并继续」→ 写入一条 `fold` 记录 → `build_view` 后视图变短 → **本轮自动重发成功**；再点「展开前文」→ 视图逐字节还原（与 A12 同判据） |
+| **A30**（v2.3） | `plan()` 纯函数与降级 | 同一 `(layer, kind, driver, attempt)` 调 100 次，返回 dict 完全一致；注入异常 → 主循环降级为 `action="ask_user"` + 非空 `message` + 非空 `buttons`，**不抛到外层** |
+| **A31**（v2.3） | `retry_turn` 按 driver 分叉 | 对 `cdp:*` 的失败轮调 `retry_turn` → 客户端里**没有**出现重复消息（走 `on_recover`）；对 `openai` 的失败轮 → 真的重新 POST（抓 upstream 请求计数 +1） |
 
 A1 和 A9 是防退化的，A7/A8 是静默失败防线，A11–A13 是 ctx 三条硬约束，
-A17/A18 是「不拉起 WB」的防线，A19/A22 是槽位解耦的防线，A23/A24 是 v2.2 的「不设限、不自动删」，
-A21 是第二步（同 driver）的前置门槛。**不能只跑 A2 就算完。**
+A17/A18 是「不拉起 WB」的防线，A19/A22 是槽位解耦的防线，A23/A24 是「不设限、不自动删」，
+A26/A27/A31 是「失败处置按 driver 分叉」的防线，A28/A29 是 v2.3 两条根因修复（失败不进 ctx、装不下有真出口），
+A30 是 `plan()` 作为单点故障的防线，A21 是第二步（同 driver）的前置门槛。**不能只跑 A2 就算完。**
 
-> **v2.2 删除的验收**：v2.1 的 A19（`build_view` 超预算返回 `dropped > 0`）— 预算已删；
-> v2.2 的 A19 改为槽位解耦。A20 保留（熔断），编号未变。
+> **v2.2 删除的验收**：v2.1 的 A19（`build_view` 超预算返回 `dropped > 0`）— 预算已删。
+> **v2.3 改判的验收**：A7 的 `bad_request` 改 `server_error`（§5.2）；A8 / A25 的「发 `incomplete` 通知」
+> 改为「发该轮 `prompt`」（§5.5）；A20 的「连续 2 轮」改为按层分级（§5.3）；A23 的「不新开」改为「给两个真按钮」（§4.6 R1）；
+> **A23 的两个按钮里没有「开新场」**，只有「换模型重发本轮 / 压缩前文并继续」（`switch_model` / `fold_now`）。
 
 ---
 
@@ -950,10 +1300,13 @@ A21 是第二步（同 driver）的前置门槛。**不能只跑 A2 就算完。
 | 2 | `ctx.py`（JSONL 读写 + `build_view` + 三条约束的单测；**无预算**） | 无（不依赖 driver） | A11 / A12 / A13 / A14 | revert，无调用方 |
 | 2.5 | **driver 能力分层**（§3.4）：`Adapter.kind` / `has_sessions` + 调用点防御 + `_wb.ensure(allow_kill=False)` | 无 | A1 / A17 | revert，无调用方；未配 `builtin` 时行为不变 |
 | 2.6 | **槽位解耦**（§3.5）：`bind.json.driver` + `get_adapter(name, driver)` + `_ad` 按 driver 判 + `_create_session` 三条拦截 + `/api/state.drivers` | 步 2.5 | A1 / A19 / A22 | revert；老档案按位置默认，行为不变 |
-| 3 | `upstream.py` + `config` 三常量 + `openai.py` 单轮 + `relay.get_adapter` 分派 | 步 1、2.6 | A2 / A3 / A4 / A23 | 关 `builtin` 配置即回原分支 |
+| **2.7** | **错误模型**（v2.3 新增）：`Turn.layer` + `layer_of()` + `patchbay/decide.py` 的 `plan()` / `breaker_limit()` + 纯函数单测 + 主循环降级 | 步 1 | A30（纯函数部分可单测，不需要网关） | revert；`layer` 有默认值，老数据不受影响 |
+| 3 | `upstream.py` + `config` 三常量 + `openai.py` 单轮 + `relay.get_adapter` 分派 + 长度词表与 `too_long` 判定 | 步 1、2.6、**2.7** | A2 / A3 / A4 / A23 | 关 `builtin` 配置即回原分支 |
 | 4 | `_ask_now` 里 `send_text = text` 那一行接 `build_view` | 步 2、3 | 二轮记得一轮；A10 合并不变 | 配置置空即回 `send_text = text` |
-| 5 | **失败出口与熔断**（§5.5 v2.2）：空内容判非 ok、`incomplete` 通知、`cancelled` 归类、连续失败上限、`auto_stop.reason` | 步 1 | A7 / A8 / A20 / A25 | 逐项 revert（不依赖网关，可不带 `builtin` 验） |
-| 6 | 失败 UI + 重试表（§5.3）+ `usage` 口径 + 字面探活 + `runs/` 三接口 | 步 3–5 | A5 / A6 / A9 / A15 / A16 / A18 / A24 | 逐项 revert |
+| **5** | **失败状态化**（§5.5 v2.3）：失败轮不写 assistant 消息、`extra.incomplete` 元数据、`send_text` 取 `prompt`、`cancelled` 归类、`auto_stop.reason` 带 layer | 步 1、**2.7** | A7 / A8 / A20 / A25 / **A28** | 逐项 revert（不依赖网关，可不带 `builtin` 验） |
+| **5.5** | **CDP 补抓接线**（§5.6 / §5.7）：失败路径接 `on_recover`、`recover` 的可见状态、`retry_turn` 按 driver 分叉 | 步 5 | A26 / A27 / A31 | 关掉即可；退回「直接报错」 |
+| **5.6** | **`fold` 用户点名实现**（§4.6 R3）：摘要模板 + `fold`/`unfold` 落地 + `too_long` 两个按钮的后端 | 步 2、3、5 | A12 / A29 | `fold` 是纯追加记录，不写即回原视图 |
+| 6 | 失败 UI + `plan()` 结果渲染（§5.3）+ `usage` 口径 + 字面探活 + `runs/` 三接口 + `too_long` 两个按钮的前端 | 步 3–5.6 | A5 / A6 / A9 / A15 / A16 / A18 / A24 | 逐项 revert |
 | 7 | **（第二步）同 driver 并发**：两槽都选同一客户端时串行排队 | 步 2.6、6 | A21 | 两槽同 driver 仍拒绝即为回滚 |
 
 **步号是执行顺序，不是编号顺序的外表**：2.5 / 2.6 夹在 2 与 3 之间，因为它们必须在 `openai` driver 接班前落地。
@@ -985,10 +1338,21 @@ v1.6 的理由是「没 driver 验不了重建」。但重建是**纯函数 + �
 
 - **步 5 与步 3/4 解耦**：它修的是存量 bug（失败后发旧内容、自动接力遇错停摆），
   不碰网关也能验（把 CDP 客户端关掉就能造 `timeout` / `client_unavailable`）。
-  所以它**不必等网关就绪**，可以先做、先回本。**想先拿确定性收益，就 1 → 2.5 → 5 先跑。**
-- **步 6 才碰 UI**：前面每步都是后端行为，UI 只跟着 `error_kind` 已有的映射表渲染。
+  所以它**不必等网关就绪**，可以先做、先回本。**想先拿确定性收益，就 1 → 2.5 → 2.7 → 5 先跑。**
+- **步 6 才碰 UI**：前面每步都是后端行为，UI 只跟着 `plan()` 返回的 `message` / `buttons` 渲染。
   把 UI 放最后，是因为它是唯一改 `web/index.html` 的步骤（2,000+ 行单文件，冲突代价最高）。
   **v2.2 起 `runs/` 清理界面整块归朋友**（§4.7），我只出接口——步 6 的 UI 部分因此比 v2.1 更小。
+
+**v2.3 对顺序的三处修改**：
+
+1. **新增步 2.7（错误模型）**，排在步 3 之前。`plan()` 与 `layer` 是**不依赖网关的纯逻辑**，
+   和 `ctx.py` 一样可以单测；而步 3 的 `too_long` 判定、步 5 的失败出口都要调它。
+   先把它落地，后面两步不用各写一套错误处理再合并。
+2. **步 5 重写并拆出 5.5 / 5.6**。v2.2 的步 5 是「`incomplete` 通知」，
+   现在拆成「状态化」（5）、「CDP 补抓」（5.5）、「用户点名折叠」（5.6）。
+   5.5 依赖 5 的 `layer`；5.6 依赖 2 的 `ctx.py` 与 3 的 `too_long`。
+3. **步 3 加「长度词表与 `too_long` 判定」**。v2.2 把它挂在步 6（UI 阶段），
+   但它其实是 `upstream.py` 的解析逻辑，且 §4.6 R1 的两个按钮在步 5.6 就要用——放步 6 太晚。
 
 ---
 
@@ -1008,13 +1372,31 @@ v1.6 的理由是「没 driver 验不了重建」。但重建是**纯函数 + �
 | 7 | `PB_RUNS_KEEP_DAYS` / `KEEP_GB` 默认值合不合适 | 先按 90 天 / 2 GB 跑，**只提示不自动删**，所以默认值偏大也不伤人；观察一个月再调（§4.7） |
 | 8 | 「二次拉起 WB」备案要不要预留开关 | 不预留。见 §9 / §6.6 |
 
-**留给下一版的两件事**（不是待拍板，是明确推到记忆系统那一版）：
+**留给下一版的两件事**（v2.3 起只剩一件）：
 
-1. `fold` / `unfold` 的实际实现（记录格式第一版就落，行为不实现）。
-2. 长对话的**主动**压缩策略——不是滑窗截断（那是本版明确否掉的），是「人决定折哪段、系统按 `fold` 记录折叠」。
+1. ~~`fold` / `unfold` 的实际实现~~ → **v2.3 收进第一版**（§4.6 R3）。
+   只做「用户点名折最早一段」这一种形态，不做分层摘要、不做自动判断。
+2. 长对话的**主动**压缩策略——不是滑窗截断（那是本版明确否掉的），
+   也不是 v2.3 的「点一下折一段」，而是「系统按预算判断该折哪段」。
+   **这一版不做**：判断标准没法放进验收，且很容易退化成自动摘要（§9 已否决）。
 
 ---
 
-> 与 v1.6 的关系：改动面（1+4）、`_ad` 边界（**v2.2 起改为按 driver 判**）、契约表、验收底线、
-> 静默失败三条断言均继承；上下文载体、provider 表形态、托管范围、CDP 侧补偿、
-> **槽位与 driver 解耦**五处改动见第 8 节。
+## 15. 与朋友那 5 条反馈的对应关系（v2.3 说明，便于他核对）
+
+朋友在实测里报了 5 条。**没有一条是按他说的字面去补的**，全部按根因合并重写。
+这张表的用途是：他下次读到「我提的问题好像没被修」时，能查到对应的改动在哪一节。
+
+| # | 他的原话（转述） | 根因 | v2.3 的处置 | 落在 |
+|---|---|---|---|---|
+| 1 | 长对话撞上下文上限后再也发不出去，反复点继续都没用，像死循环 | 出口只有一句提示、返回空文案；**没有真动作**，且失败本身让视图更长 | 两个真按钮（换模型 / 折叠）+ 用户点名折叠的完整实现 | §4.6 R1/R3、§5.3 |
+| 2 | CDP 打得开但抽不到回答，几秒后报错，后来连空内容都被判成 `bad_request` | 两个不同故障（没读到 / 读到空）混成一个码；且 CDP 的「没读到」本来可以补抓 | 加 `layer` 区分「我们没读到」与「上游没给」；CDP 先 `on_recover` 补抓；删掉 `bad_request` 误分类 | §5.2、§5.6 |
+| 3 | 失败之后那一轮会往会话里插一段机器话，读起来很怪 | `incomplete` 通知被当 user 消息发出去并进了 ctx | **失败不是内容，是状态**：只在 turn 里留元数据，ctx 不写、不发 | §5.5、§4.3 |
+| 4 | 重试按钮点了没反应 / 点了以后对方答了两遍 | `retry` 语义没按 driver 分叉：CDP 下消息已经发出去了，重发=发两遍 | `retry_turn` 按 driver 分叉（CDP 走补抓，openai 才真重发），并明确取原文的数据源 | §5.7 |
+| 5 | 熔断阈值拍 2 轮太武断，有时网络抖一下就停了，有时配置错了却一直重试 | 用「连续非 ok 轮数」一个数字治所有错误 | 阈值按 `layer` 分级（`plan()` + `breaker_limit()`），`auto_stop.reason` 带层与码 | §5.3 |
+
+---
+
+> 与 v1.6 的关系：改动面（1+4）、`_ad` 边界（**v2.2 起改为按 driver 判**）、契约表、验收底线均继承；
+> 上下文载体、provider 表形态、托管范围、CDP 侧补偿、**槽位与 driver 解耦**五处改动见第 8 节；
+> **失败状态化、错误模型加层、`too_long` 真出口、CDP 补抓、重试按 driver 分叉**五处见 §5 与 §4.6（v2.3）。

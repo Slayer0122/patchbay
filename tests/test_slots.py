@@ -1,0 +1,237 @@
+"""步 2.6 验收：槽位与 driver 解耦（A1 / A19 / A22）。
+
+只测纯逻辑与落盘结构，不需要起浏览器、不需要 CDP 客户端。
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from patchbay import relay, config  # noqa: E402
+from patchbay.store import (  # noqa: E402
+    DRIVER_DEFAULT, DRIVERS, RunStore, bind_lanes, bind_sessions,
+    driver_for, lane_driver,
+)
+
+
+class _NoBuiltin(unittest.TestCase):
+    """测试隔离：本机 patchbay.local.json 可能真配了 builtin，不能让默认值测试受它影响。"""
+
+    def setUp(self):
+        self._m = mock.patch.object(config, "BUILTIN_BASE_URL", "")
+        self._m.start()
+        self.addCleanup(self._m.stop)
+
+
+class DriverForTest(_NoBuiltin):
+    """§3.5/§6.6：默认值只由位置决定；builtin 已配时右槽才默认 openai。"""
+
+    def test_position_defaults(self):
+        self.assertEqual(driver_for("doubao"), "cdp:doubao")
+        self.assertEqual(driver_for("workbuddy"), "cdp:workbuddy")
+        self.assertEqual(DRIVER_DEFAULT["doubao"], "cdp:doubao")
+
+    def test_explicit_wins(self):
+        self.assertEqual(driver_for("doubao", "openai"), "openai")
+        self.assertEqual(driver_for("workbuddy", "cdp:doubao"), "cdp:doubao")
+
+    def test_unknown_explicit_falls_back(self):
+        self.assertEqual(driver_for("doubao", "nope"), "cdp:doubao")
+
+    def test_builtin_only_affects_right_slot(self):
+        # 唯一一处「配置影响默认 driver」：右槽 workbuddy
+        self.assertEqual(driver_for("workbuddy", "", {"base_url": "http://x"}),
+                         "openai")
+        self.assertEqual(driver_for("doubao", "", {"base_url": "http://x"}),
+                         "cdp:doubao")
+
+    def test_builtin_unconfigured_keeps_cdp(self):
+        self.assertEqual(driver_for("workbuddy", "", {"base_url": ""}),
+                         "cdp:workbuddy")
+
+    def test_all_drivers_known(self):
+        self.assertEqual(set(DRIVERS), {"cdp:doubao", "cdp:workbuddy", "openai"})
+
+
+class BindShapeTest(_NoBuiltin):
+    """§4.4：bind 统一成 lanes[]，每条 lane 带 driver。"""
+
+    def test_old_shape_gets_default_drivers(self):
+        lanes = bind_lanes({"bind": {"doubao": {"id": "a"},
+                                     "workbuddy": {"id": "b"}}})
+        got = {x["lane"]: x["driver"] for x in lanes}
+        self.assertEqual(got, {"doubao": "cdp:doubao",
+                               "workbuddy": "cdp:workbuddy"})
+
+    def test_new_shape_keeps_explicit_driver(self):
+        lanes = bind_lanes({"lanes": [
+            {"lane": "doubao", "driver": "openai", "session_id": ""},
+            {"lane": "workbuddy", "driver": "cdp:workbuddy", "session_id": "b"},
+        ]})
+        got = {x["lane"]: x for x in lanes}
+        self.assertEqual(got["doubao"]["driver"], "openai")
+        self.assertEqual(got["doubao"]["session_id"], "")
+        self.assertEqual(got["workbuddy"]["session_id"], "b")
+
+    def test_bind_sessions_carries_driver(self):
+        out = bind_sessions({"lanes": [
+            {"lane": "doubao", "driver": "openai", "session_id": ""},
+            {"lane": "workbuddy", "driver": "cdp:workbuddy", "session_id": "b"},
+        ]})
+        self.assertEqual(out["doubao"]["driver"], "openai")
+        self.assertEqual(out["workbuddy"]["id"], "b")
+
+    def test_lane_driver_reads_bind(self):
+        info = {"lanes": [{"lane": "doubao", "driver": "openai"}]}
+        self.assertEqual(lane_driver("doubao", info), "openai")
+
+
+class RunStoreBindTest(_NoBuiltin):
+    """A22：未配 builtin 建会话，bind.json 落盘带 driver。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+
+    def test_non_fork_bind_writes_drivers(self):
+        store = RunStore(self.tmp)
+        store.bind({"topic": "t", "at": "2026-01-01T00:00:00", "ts": 1,
+                    "lanes": [{"lane": "doubao", "session_id": "a"},
+                              {"lane": "workbuddy", "session_id": "b"}]})
+        with open(os.path.join(store.dir, "bind.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        got = {x["lane"]: x["driver"] for x in data["lanes"]}
+        self.assertEqual(got, {"doubao": "cdp:doubao",
+                               "workbuddy": "cdp:workbuddy"})
+        self.assertEqual(sorted(x["lane"] for x in data["lanes"]),
+                         ["doubao", "workbuddy"])
+
+
+class AdapterCacheTest(unittest.TestCase):
+    """relay 缓存 key 是 (name, driver)：换 driver 不能拿到上一场的旧实例。"""
+
+    def setUp(self):
+        relay._CACHE.clear()
+        self.addCleanup(relay._CACHE.clear)
+
+    def test_openai_adapter_resolved(self):
+        from patchbay.adapters.openai import OpenAIAdapter
+        ad = relay.get_adapter("doubao", "openai")
+        self.assertIsInstance(ad, OpenAIAdapter)
+        self.assertEqual(ad.name, "doubao")
+        self.assertEqual(ad.kind, "openai")
+        self.assertFalse(ad.has_sessions)
+        self.assertFalse(ad.can_recover)
+        # 同一槽位同一 driver 复用；换槽位是另一个实例（名字/人格跟着槽位走）
+        self.assertIs(relay.get_adapter("doubao", "openai"), ad)
+        other = relay.get_adapter("workbuddy", "openai")
+        self.assertIsNot(other, ad)
+        self.assertEqual(other.name, "workbuddy")
+
+    def test_cache_isolated_by_driver(self):
+        from patchbay.adapters.workbuddy import WorkBuddyAdapter
+        fake = WorkBuddyAdapter()
+        with mock.patch("patchbay.adapters.workbuddy.WorkBuddyAdapter",
+                        return_value=fake):
+            a1 = relay.get_adapter("workbuddy", "cdp:workbuddy")
+            a2 = relay.get_adapter("workbuddy", "cdp:workbuddy")
+        self.assertIs(a1, a2)
+
+    def test_drop_adapter_by_driver(self):
+        from patchbay.adapters.workbuddy import WorkBuddyAdapter
+        fake = WorkBuddyAdapter()
+        with mock.patch("patchbay.adapters.workbuddy.WorkBuddyAdapter",
+                        return_value=fake):
+            relay.get_adapter("workbuddy", "cdp:workbuddy")
+        self.assertIn(("workbuddy", "cdp:workbuddy"), relay._CACHE)
+        relay.drop_adapter("workbuddy", "cdp:workbuddy")
+        self.assertNotIn(("workbuddy", "cdp:workbuddy"), relay._CACHE)
+
+
+class StateDriversTest(unittest.TestCase):
+    """A1：两槽都是位置默认时 /api/state 不带 drivers；不同才带完整两槽。"""
+
+    def setUp(self):
+        import pb_web
+        self.pb = pb_web
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+
+    def test_no_drivers_when_all_default(self):
+        data = {"run_id": ""}
+        self.pb._sync_drivers(data, "")
+        self.assertNotIn("drivers", data)
+
+    def test_drivers_present_when_any_differs(self):
+        rid = "20260101-000000"
+        d = os.path.join(self.pb.ROOT, "runs", rid)
+        os.makedirs(d, exist_ok=True)
+        try:
+            with open(os.path.join(d, "bind.json"), "w", encoding="utf-8") as f:
+                json.dump({"lanes": [
+                    {"lane": "doubao", "driver": "openai"},
+                    {"lane": "workbuddy", "driver": "cdp:workbuddy"},
+                ]}, f)
+            data = {"run_id": rid}
+            self.pb._sync_drivers(data, rid)
+            self.assertEqual(data["drivers"], {"doubao": "openai",
+                                               "workbuddy": "cdp:workbuddy"})
+        finally:
+            __import__("shutil").rmtree(d, True)
+
+
+class SameDriverGuardTest(unittest.TestCase):
+    """§3.5 第二/三步：同 driver 放开（靠按 driver 串行）；openai 不要求 session_id。"""
+
+    def setUp(self):
+        import pb_web
+        self.pb = pb_web
+
+    def test_same_driver_allowed_to_reach_session_check(self):
+        worker = self.pb.Worker()
+        bind = {"lanes": [
+            {"lane": "doubao", "driver": "cdp:workbuddy", "session_id": "a"},
+            {"lane": "workbuddy", "driver": "cdp:workbuddy", "session_id": "b"},
+        ]}
+        with mock.patch.object(self.pb, "_session_busy_locked", return_value=""), \
+             mock.patch.object(worker, "_check_session",
+                               side_effect=RuntimeError("reached-check")):
+            with self.assertRaisesRegex(RuntimeError, "reached-check"):
+                worker._create_session(bind, "")
+
+    def test_same_driver_driver_lock_identity(self):
+        a = self.pb._driver_lock("cdp:doubao")
+        b = self.pb._driver_lock("cdp:doubao")
+        c = self.pb._driver_lock("cdp:workbuddy")
+        self.assertIs(a, b)
+        self.assertIsNot(a, c)
+
+    def test_openai_lane_does_not_need_session(self):
+        # 左槽 openai 没写 session_id 也不该报「两边都要选会话」
+        worker = self.pb.Worker()
+        bind = {"lanes": [
+            {"lane": "doubao", "driver": "openai"},
+        ]}
+        with self.assertRaises(ValueError) as ctx:
+            worker._create_session(bind, "")
+        self.assertIn("两边都要选会话", str(ctx.exception))
+
+    def test_cdp_lane_still_needs_session(self):
+        worker = self.pb.Worker()
+        bind = {"lanes": [
+            {"lane": "doubao", "driver": "cdp:doubao"},
+            {"lane": "workbuddy", "driver": "openai"},
+        ]}
+        with self.assertRaises(ValueError) as ctx:
+            worker._create_session(bind, "")
+        self.assertIn("两边都要选会话", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

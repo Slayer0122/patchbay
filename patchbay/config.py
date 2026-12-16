@@ -23,10 +23,17 @@ def _load_local() -> dict:
 _LOCAL = _load_local()
 
 
-def _value(key: str, env: str, default=None):
+def _value(key: str, env: str, default=None, section: str = ""):
+    """优先级：环境变量 > 本地配置 section 子对象 > 本地配置顶层 key > 默认值。"""
     v = os.environ.get(env)
     if v not in (None, ""):
         return v
+    if section:
+        sec = _LOCAL.get(section)
+        if isinstance(sec, dict):
+            v = sec.get(key)
+            if v not in (None, ""):
+                return v
     v = _LOCAL.get(key)
     if v not in (None, ""):
         return v
@@ -85,9 +92,9 @@ def _find_workbuddy() -> str:
     return _first_file(cands)
 
 
-def _int(key: str, env: str, default: int) -> int:
+def _int(key: str, env: str, default: int, section: str = "") -> int:
     try:
-        return int(_value(key, env, default))
+        return int(_value(key, env, default, section=section))
     except (TypeError, ValueError):
         return int(default)
 
@@ -115,3 +122,24 @@ EDGE_EXE = str(_value("edge_exe", "PB_EDGE_EXE", "") or _find_edge())
 # ---------- WorkBuddy 桌面端 ----------
 WORKBUDDY_CDP_PORT = _int("workbuddy_cdp_port", "PB_WORKBUDDY_CDP_PORT", 9223)
 WORKBUDDY_EXE = str(_value("workbuddy_exe", "PB_WORKBUDDY_EXE", "") or _find_workbuddy())
+
+# ---------- 内置模型（OpenAI 兼容接口，步 2.6 起） ----------
+# 本地配置写在 patchbay.local.json 的 "builtin" 子对象里：
+#   {"builtin": {"base_url": "...", "api_key_env": "PATCHBAY_LLM_KEY",
+#                "model": "...", "timeout": 900}}
+# base_url 为空 = 未配置，右槽默认仍是 cdp:workbuddy（见 SPEC §6.6）。
+BUILTIN_BASE_URL = str(_value("base_url", "PB_BUILTIN_BASE_URL", "", section="builtin")
+                       or _value("builtin_base_url", "PB_BUILTIN_BASE_URL", ""))
+BUILTIN_KEY_ENV = str(_value("api_key_env", "PB_BUILTIN_KEY_ENV", "PATCHBAY_LLM_KEY",
+                             section="builtin")
+                      or _value("builtin_key_env", "PB_BUILTIN_KEY_ENV", "PATCHBAY_LLM_KEY"))
+BUILTIN_MODEL = str(_value("model", "PB_BUILTIN_MODEL", "", section="builtin")
+                    or _value("builtin_model", "PB_BUILTIN_MODEL", ""))
+BUILTIN_TIMEOUT = _int("timeout", "PB_BUILTIN_TIMEOUT", 900, section="builtin")
+if not _value("timeout", "PB_BUILTIN_TIMEOUT", "", section="builtin"):
+    BUILTIN_TIMEOUT = _int("builtin_timeout", "PB_BUILTIN_TIMEOUT", BUILTIN_TIMEOUT)
+
+# ---------- runs/ 保留策略（SPEC §4.7；只提示与手动清理，不自动删） ----------
+RUNS_KEEP_DAYS = _int("runs_keep_days", "PB_RUNS_KEEP_DAYS", 90)
+RUNS_KEEP_GB = _int("runs_keep_gb", "PB_RUNS_KEEP_GB", 2)
+RUNS_PROTECT_DAYS = _int("runs_protect_days", "PB_RUNS_PROTECT_DAYS", 7)
