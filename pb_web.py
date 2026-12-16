@@ -5,7 +5,6 @@
 然后浏览器打开 http://127.0.0.1:8765
 """
 
-import base64
 import json
 import logging
 import os
@@ -98,17 +97,13 @@ CREATE_ACTIVE = False   # 已受理但尚未完成登记的创建请求（防并
 DELETE_LOCK = threading.Lock()
 BOOT_AT = time.time()
 
-# 检查更新：优先读远端 version.json（带更新要点），缺失时退回 pyproject.toml 的版本号。
-# raw.githubusercontent 的 CDN 会缓存几分钟且忽略查询参数，所以先用 GitHub API（缓存约 1 分钟）。
-UPDATE_URLS = (
-    "https://api.github.com/repos/Slayer0122/patchbay/contents/version.json?ref=main",
-    "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/version.json",
-    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/version.json",
-    "https://api.github.com/repos/Slayer0122/patchbay/contents/pyproject.toml?ref=main",
-    "https://raw.githubusercontent.com/Slayer0122/patchbay/main/pyproject.toml",
-    "https://cdn.jsdelivr.net/gh/Slayer0122/patchbay@main/pyproject.toml",
-)
+# 检查更新：读 GitHub Releases（正式版、非预发布、非草稿），不再读 main 分支的 version.json。
+# 原因：main 上可能先有 beta/未发布的版本号，按分支读会把 beta 当正式更新推给用户；
+# 发布正式版 = 建一个正式（非 prerelease、非 draft）Release，tag 如 v1.1.0。
+REPO_SLUG = "Slayer0122/patchbay"
+UPDATE_RELEASES_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases?per_page=100"
 UPDATE_TIMEOUT = 4
+UPDATE_WAIT = UPDATE_TIMEOUT * 2 + 3   # /api/update/check 最多等这两个地址
 FALLBACK_VERSION = "1.1.0-beta"
 UPDATE_LOCK = threading.Lock()
 UPDATE_CANCEL = None      # 正在进行的检查的取消事件
@@ -3843,71 +3838,131 @@ def _local_version(root: str = ROOT) -> str:
         return FALLBACK_VERSION
 
 
+def _parse_version(v: str) -> tuple:
+    """把 v1.2.3 / 1.2.3-beta / 1.2.3-rc.1 归一成 (数字元组, 预发布标记)。
+
+    预发布标记：空/正式 = 0，beta/rc/alpha 等 = 1；用于区分「正式版」与「预发布版」，
+    正式版永远大于同数字的预发布版（1.2.3 > 1.2.3-beta），beta 之间按数字比。
+    """
+    raw = str(v or "").strip().lstrip("vV")
+    m = re.match(r"^[0-9]+(?:\.[0-9]+)*", raw)
+    nums = tuple(int(x) for x in m.group(0).split(".")) if m else ()
+    if m:
+        rest = raw[m.end():].strip().lower()
+    else:
+        rest = raw.lower()
+    has_suffix = bool(rest) and not rest.startswith("+")
+    pre = 0
+    if has_suffix and re.search(r"(alpha|beta|preview|rc|\.dev|[.\-_]?pre)", rest):
+        pre = 1
+    return nums, pre
+
+
 def _version_key(v: str) -> tuple:
-    """把 v1.2.3 / 1.2.3-beta 归一成可比较的数字元组。"""
-    parts = []
-    for token in re.split(r"[.\-+_]", str(v or "").strip().lstrip("vV")):
-        m = re.match(r"^\d+", token)
-        if not m:
-            break
-        parts.append(int(m.group(0)))
-    return tuple(parts)
+    """旧接口：仅数字段（保留给其它调用方/兼容）。"""
+    return _parse_version(v)[0]
 
 
 def _needs_update(current: str, latest: str) -> bool:
-    a, b = _version_key(current), _version_key(latest)
-    n = max(len(a), len(b))
-    a += (0,) * (n - len(a))
-    b += (0,) * (n - len(b))
-    return b > a
+    """远端正式版本是否比本机新。预发布/测试版永远不提示升级（beta 用户除外见下）。"""
+    cur_nums, cur_pre = _parse_version(current)
+    lat_nums, lat_pre = _parse_version(latest)
+    if lat_pre:
+        # 远端是 beta/预发布：不把它当正式更新推给普通用户
+        return False
+    n = max(len(cur_nums), len(lat_nums))
+    a = cur_nums + (0,) * (n - len(cur_nums))
+    b = lat_nums + (0,) * (n - len(lat_nums))
+    if b > a:
+        return True
+    # 本机是 beta/rc，远端正式版同数字（1.1.0-beta → 1.1.0）：提示转正
+    return b == a and cur_pre == 1
+
+
+def _release_notes(body: str, limit: int = 12) -> list:
+    """从 Release 正文里取更新要点：优先 markdown 列表项，否则取非空行（截断 200 字）。"""
+    text = str(body or "").replace("\r\n", "\n").strip()
+    if not text:
+        return []
+    items = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith(("- ", "* ", "• ")):
+            s = s[2:].strip()
+        if not s or s.startswith("#") or s.startswith("下载："):
+            continue
+        if s.endswith(("：", ":")):
+            continue   # 小节标题（本次更新：/ 主要更新：…）不是要点
+        items.append(s[:200])
+    return items[:limit]
+
+
+def _pick_release(releases):
+    """从 Releases 列表里挑「最新的正式（非 draft、非 prerelease）版本」。"""
+    if not isinstance(releases, list):
+        return None, "发布列表格式不对"
+    candidates = []
+    for r in releases:
+        if not isinstance(r, dict):
+            continue
+        if r.get("draft") or r.get("prerelease"):
+            continue
+        tag = str(r.get("tag_name") or "").strip()
+        nums, pre = _parse_version(tag)
+        if not nums or pre in (1,):
+            continue
+        if not tag:
+            continue
+        candidates.append((nums, tag, r))
+    if not candidates:
+        return None, "没有找到正式版 Release"
+    candidates.sort(key=lambda x: x[0])
+    nums, tag, r = candidates[-1]
+    version = tag.lstrip("vV")
+    notes = _release_notes(r.get("body") or "")
+    link = str(r.get("html_url") or "").strip()
+    if link and not link.lower().startswith(("http://", "https://")):
+        link = ""
+    return {"version": version, "tag": tag, "notes": notes,
+            "url": link or f"https://github.com/{REPO_SLUG}/releases/latest",
+            "published_at": r.get("published_at") or ""}, ""
 
 
 def _fetch_update(cancel: threading.Event, timeout: int = UPDATE_TIMEOUT) -> dict:
-    """按顺序尝试 version.json / pyproject.toml；cancel 置位时尽快返回。"""
+    """读 GitHub Releases（仅正式版）取最新版本；cancel 置位时尽快返回。
+
+    只认最新正式 Release，不再读 main 分支上的 version.json —— 分支上可能有 beta。
+    """
     last = ""
-    # CDN（raw.githubusercontent / jsDelivr）会缓存几分钟，加时间戳参数强制拿最新
+    urls = [UPDATE_RELEASES_URL, f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"]
     bust = f"_pb={int(time.time())}"
-    for base in UPDATE_URLS:
+    for base in urls:
         if cancel.is_set():
             return {"cancelled": True}
         url = base + ("&" if "?" in base else "?") + bust
         try:
             req = urllib.request.Request(url, headers={
-                "User-Agent": "Patchbay-UpdateCheck/1.0",
-                "Accept": "application/json, text/plain, */*",
+                "User-Agent": "Patchbay-UpdateCheck/2.0",
+                "Accept": "application/vnd.github+json",
             })
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read(256 * 1024)
-            text = raw.decode("utf-8")
-            parts = urllib.parse.urlsplit(base)
-            if parts.netloc == "api.github.com":
-                # contents API：正文在 base64 的 content 字段里
-                data = json.loads(text)
-                content = str(data.get("content") or "")
-                if not content:
-                    raise ValueError("no content")
-                text = base64.b64decode(content).decode("utf-8")
-            notes, link = [], ""
-            if parts.path.endswith(".toml"):
-                import tomllib
-                data = tomllib.loads(text)
-                version = str((data.get("project") or {}).get("version") or "").strip()
+                raw = r.read(512 * 1024)
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, list):
+                rel, why = _pick_release(data)
+                if rel is None:
+                    last = why
+                    continue
+            elif isinstance(data, dict) and not data.get("draft") and not data.get("prerelease"):
+                rel, why = _pick_release([data])
+                if rel is None:
+                    last = why
+                    continue
             else:
-                data = json.loads(text)
-                if not isinstance(data, dict):
-                    raise ValueError("bad json")
-                version = str(data.get("version") or "").strip()[:40]
-                raw_notes = data.get("notes") or []
-                if isinstance(raw_notes, str):
-                    raw_notes = [raw_notes]
-                if isinstance(raw_notes, list):
-                    notes = [str(x).strip()[:200] for x in raw_notes if str(x).strip()][:12]
-                link = str(data.get("url") or "").strip()
-                if link and not link.lower().startswith(("http://", "https://")):
-                    link = ""
-            if not version:
-                raise ValueError("no version")
-            return {"version": version, "notes": notes, "url": link, "source": url}
+                last = "最新 Release 是预发布版，已跳过"
+                continue
+            rel["source"] = url
+            return rel
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
     return {"error": last or "无法获取远端版本"}
@@ -3944,31 +3999,46 @@ def _update_block_reason() -> str:
 
 
 def _apply_update(root: str = ROOT):
-    """git fetch + merge --ff-only；返回 (ok, message, version, commits)。
+    """更新到**最新正式 Release 的 tag**（不是 main 分支的 tip）；返回 (ok, message, version, commits)。
 
-    只做快进合并，不碰未提交改动；有歧义就停下让人处理，绝不 reset。
+    先查 GitHub Releases 拿最新正式版 tag，再 fetch 该 tag 并 --ff-only 合并；
+    不碰未提交改动、不 reset、不碰带未提交修改的工作区；预发布 tag 不会被选中。
     """
     rc, branch, _ = _git(["rev-parse", "--abbrev-ref", "HEAD"], root)
     if rc != 0 or not branch or branch == "HEAD":
         return False, "读不到当前分支（可能不是 git 仓库）", "", 0
-    rc, _, err = _git(["fetch", "origin", branch], root, timeout=150)
+    cancel = threading.Event()
+    rel = _fetch_update(cancel, timeout=UPDATE_TIMEOUT)
+    if rel.get("error") or not rel.get("version"):
+        return False, "无法确认最新正式版：" + str(rel.get("error") or "未知错误"), "", 0
+    tag = str(rel.get("tag") or ("v" + rel["version"]))
+    latest = str(rel["version"])
+    if not _needs_update(_local_version(root), latest):
+        return True, "已是最新正式版", _local_version(root), 0
+    rc, _, err = _git(["fetch", "origin", f"refs/tags/{tag}"], root, timeout=150)
     if rc != 0:
-        return False, "拉取失败：" + (err or "网络不可用"), "", 0
-    rc, count, _ = _git(["rev-list", "--count", "HEAD..FETCH_HEAD"], root)
+        return False, "拉取更新失败：" + (err or "网络不可用"), "", 0
+    rc, sha, err = _git(["rev-parse", f"{tag}^{{commit}}"], root)
+    if rc != 0 or not sha:
+        return False, "找不到正式版 tag：" + tag, "", 0
+    rc, _, _ = _git(["merge-base", "--is-ancestor", "HEAD", sha], root)
+    if rc != 0:
+        return False, f"当前代码不是 {tag} 的直系旧版本，无法自动更新，请手动处理", "", 0
+    rc, count, _ = _git(["rev-list", "--count", f"HEAD..{sha}"], root)
     try:
         commits = int(count or 0)
     except ValueError:
         commits = 0
     if commits <= 0:
-        return True, "已是最新代码", _local_version(root), 0
+        return True, "已是最新正式版", _local_version(root), 0
     rc, dirty, _ = _git(["status", "--porcelain", "--untracked-files=no"], root)
     if rc == 0 and dirty:
         first = dirty.splitlines()[0][:100]
         return False, f"本地有未提交的改动，请先提交或还原（{first}）", "", 0
-    rc, out, err = _git(["merge", "--ff-only", "FETCH_HEAD"], root, timeout=150)
+    rc, out, err = _git(["merge", "--ff-only", sha], root, timeout=150)
     if rc != 0:
         return False, "合并失败：" + (err or out or "请手动处理后重试"), "", 0
-    return True, "更新完成", _local_version(root), commits
+    return True, f"更新完成（{tag}）", _local_version(root), commits
 
 
 def _schedule_restart(delay: int = 2) -> bool:
@@ -4417,7 +4487,7 @@ class Handler(BaseHTTPRequestHandler):
                     ev.set()
 
             threading.Thread(target=run, daemon=True).start()
-            if not ev.wait(UPDATE_TIMEOUT * len(UPDATE_URLS) + 3):
+            if not ev.wait(UPDATE_WAIT):
                 self._json({"ok": False, "error": "检查超时", "cancelled": cancel.is_set()})
                 return
             if cancel.is_set() or box.get("cancelled"):
@@ -4430,7 +4500,9 @@ class Handler(BaseHTTPRequestHandler):
             latest = str(box.get("version") or "")
             self._json({"ok": True, "current": current, "latest": latest,
                         "update": _needs_update(current, latest),
-                        "notes": box.get("notes") or [], "url": box.get("url") or ""})
+                        "notes": box.get("notes") or [], "url": box.get("url") or "",
+                        "tag": box.get("tag") or "", "published_at": box.get("published_at") or "",
+                        "source": "release"})
             return
 
         if path == "/api/update/apply":
