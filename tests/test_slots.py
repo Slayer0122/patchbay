@@ -91,6 +91,98 @@ class BindShapeTest(_NoBuiltin):
         self.assertEqual(lane_driver("doubao", info), "openai")
 
 
+class LegacyBindTest(_NoBuiltin):
+    """旧档案防误切：已落盘的 bind.json 缺 driver 时，读回固定按位置默认 cdp。
+
+    不能因为之后配了 builtin / 开了内置网关，就把旧 CDP 会话静默切成 openai
+    （切 driver 等于换记忆载体，旧会话没有 ctx，会失忆）。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        self.run_dir = os.path.join(self.tmp, "runs", "old")
+        os.makedirs(self.run_dir, exist_ok=True)
+
+    def _write_old_bind(self, payload):
+        with open(os.path.join(self.run_dir, "bind.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+
+    def test_v103_bind_without_driver_reads_cdp_even_with_builtin(self):
+        from patchbay.store import load_bind
+        self._write_old_bind({
+            "topic": "旧会话", "at": "2026-12-10T00:00:00", "ts": 1,
+            "lanes": [{"lane": "doubao", "session_id": "a", "title": "A"},
+                      {"lane": "workbuddy", "session_id": "b", "title": "B"}],
+        })
+        with mock.patch.object(config, "BUILTIN_BASE_URL", "http://127.0.0.1:8788/v1"):
+            bind = load_bind(self.run_dir)
+        got = {x["lane"]: x["driver"] for x in bind["lanes"]}
+        self.assertEqual(got, {"doubao": "cdp:doubao",
+                               "workbuddy": "cdp:workbuddy"})
+        self.assertEqual(lane_driver("workbuddy", bind), "cdp:workbuddy")
+
+    def test_old_bind_without_driver_unchanged_when_gateway_enabled(self):
+        from patchbay import gateway
+        from patchbay.store import load_bind
+        self._write_old_bind({"bind": {"doubao": {"id": "a"},
+                                       "workbuddy": {"id": "b"}}})
+        old_conf = gateway._CONFIGURED
+        self.addCleanup(lambda: setattr(gateway, "_CONFIGURED", old_conf))
+        with mock.patch.object(config, "BUILTIN_BASE_URL", ""):
+            gateway.set_enabled(True)
+            bind = load_bind(self.run_dir)
+        self.assertEqual(bind["lanes"][0]["driver"], "cdp:doubao")
+        self.assertEqual(bind["lanes"][1]["driver"], "cdp:workbuddy")
+
+    def test_reading_old_bind_does_not_rewrite_file(self):
+        from patchbay.store import load_bind
+        payload = {"topic": "旧会话", "at": "2026-12-10T00:00:00", "ts": 1,
+                   "lanes": [{"lane": "doubao", "session_id": "a"},
+                             {"lane": "workbuddy", "session_id": "b"}]}
+        self._write_old_bind(payload)
+        path = os.path.join(self.run_dir, "bind.json")
+        with open(path, "rb") as f:
+            before = f.read()
+        with mock.patch.object(config, "BUILTIN_BASE_URL", "http://127.0.0.1:8788/v1"):
+            load_bind(self.run_dir)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        with open(path, encoding="utf-8") as f:
+            self.assertNotIn("driver", json.load(f)["lanes"][1])
+
+    def test_explicit_driver_in_new_bind_is_kept(self):
+        from patchbay.store import load_bind
+        self._write_old_bind({"lanes": [
+            {"lane": "doubao", "driver": "openai", "session_id": ""},
+            {"lane": "workbuddy", "driver": "cdp:workbuddy", "session_id": "b"}]})
+        with mock.patch.object(config, "BUILTIN_BASE_URL", "http://127.0.0.1:8788/v1"):
+            bind = load_bind(self.run_dir)
+        self.assertEqual([x["driver"] for x in bind["lanes"]],
+                         ["openai", "cdp:workbuddy"])
+
+    def test_new_session_input_without_driver_still_uses_builtin_default(self):
+        # 新建会话的输入（未落盘）仍允许配置影响默认：右槽 builtin 已配 → openai
+        with mock.patch.object(config, "BUILTIN_BASE_URL", "http://127.0.0.1:8788/v1"):
+            got = {x["lane"]: x["driver"] for x in bind_lanes({"lanes": [
+                {"lane": "doubao", "session_id": "a"},
+                {"lane": "workbuddy", "session_id": "b"}]})}
+        self.assertEqual(got, {"doubao": "cdp:doubao", "workbuddy": "openai"})
+
+    def test_configured_builtin_with_empty_base_url(self):
+        # _builtin_configured 的 bool/strip 修正：空 base_url 不再抛异常进入兜底
+        from patchbay import gateway
+        from patchbay.store import _builtin_configured
+        old_conf = gateway._CONFIGURED
+        self.addCleanup(lambda: setattr(gateway, "_CONFIGURED", old_conf))
+        with mock.patch.object(config, "BUILTIN_BASE_URL", ""):
+            gateway.set_enabled(True)
+            self.assertTrue(_builtin_configured())
+            self.assertEqual(driver_for("workbuddy"), "openai")
+
+
 class RunStoreBindTest(_NoBuiltin):
     """A22：未配 builtin 建会话，bind.json 落盘带 driver。"""
 

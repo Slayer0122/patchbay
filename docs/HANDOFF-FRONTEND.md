@@ -122,7 +122,7 @@
 
 | 接口 / 字段 | 用途 |
 |---|---|
-| `GET /api/state` → `drivers` | 当前 run 两槽的 driver；**仅当某槽与位置默认不同时出现**，读不到按位置默认（左 `cdp:doubao`、右 `cdp:workbuddy`） |
+| `GET /api/state` → `drivers` | 当前 run 两槽的 driver；**仅当某槽与位置默认不同时出现**，读不到按位置默认（左 `cdp:doubao`、右 `cdp:workbuddy`）。旧档案缺 `driver` 时读回固定按位置默认，不随 builtin/网关配置切换；已配 builtin 时只有**新建会话**的默认右槽为 `openai` |
 | `GET /api/state` → `upstream` | 启动探测结果：`{ok, models: [...]}` |
 | `GET /api/state` → `usage` | 当前 run 的用量汇总（有 usage 时才出现），按 lane 分组，含 `with_usage / unknown` |
 | `GET /api/state` → `folds` | 当前 run 的活动折叠块列表；每项含 `block / lane / range / at / summary` |
