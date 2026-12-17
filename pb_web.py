@@ -105,7 +105,7 @@ REPO_SLUG = "Slayer0122/patchbay"
 UPDATE_RELEASES_URL = f"https://api.github.com/repos/{REPO_SLUG}/releases?per_page=100"
 UPDATE_TIMEOUT = 4
 UPDATE_WAIT = UPDATE_TIMEOUT * 2 + 3   # /api/update/check 最多等这两个地址
-FALLBACK_VERSION = "1.1.0-beta"
+FALLBACK_VERSION = "1.1.1-beta"
 UPDATE_LOCK = threading.Lock()
 UPDATE_CANCEL = None      # 正在进行的检查的取消事件
 UPDATE_TOKEN = ""         # 发起检查的页面令牌：关弹窗时只取消自己那次
