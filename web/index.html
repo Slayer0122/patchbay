@@ -32,6 +32,22 @@
   .side-group { flex:1; overflow-y:auto; padding:0 8px 12px; scrollbar-width:none; }
   .side-group::-webkit-scrollbar { width:0; height:0; }
 
+  /* 侧边栏左下角「更多」：圆角方形 + 三条等长横线；菜单向上展开 */
+  .side-foot { position:relative; flex:0 0 auto; padding:8px 12px 12px; display:flex; align-items:center; }
+  .more-btn { width:32px; height:32px; padding:0; display:inline-flex; align-items:center;
+    justify-content:center; background:transparent; color:var(--dim);
+    border:1px solid transparent; border-radius:8px; cursor:pointer; line-height:0; }
+  .more-btn:hover, .more-btn.on { background:var(--panel); border-color:var(--line); color:var(--fg); }
+  .more-btn svg { display:block; }
+  .more-menu { position:absolute; left:12px; bottom:calc(100% + 4px); z-index:60;
+    min-width:118px; padding:5px; display:flex; flex-direction:column; gap:1px;
+    background:#1a1c1f; border:1px solid #2c2f34; border-radius:9px;
+    box-shadow:0 10px 28px rgba(0,0,0,.45); }
+  .more-menu[hidden] { display:none; }
+  .more-menu button { text-align:left; padding:7px 10px; font-size:12px; line-height:1.3;
+    color:#c8c9cc; background:transparent; border:0; border-radius:6px; white-space:nowrap; }
+  .more-menu button:hover { background:#25282d; color:var(--fg); }
+
   /* 自绘滚动条：原生伪元素不支持 transition，所以滑块单独画，闲置淡出 / 悬停淡入 */
   .sg-bar { position:absolute; top:6px; bottom:6px; right:1px; width:12px;
     opacity:0; pointer-events:none; transition:opacity .22s ease; }
@@ -640,6 +656,19 @@
     <div class="sg-bar"><div class="sg-thumb"></div></div>
   </div>
   <div id="side-resize" title="拖动调整侧边栏宽度"></div>
+  <div class="side-foot">
+    <button id="more-btn" class="more-btn" title="更多" aria-haspopup="true" aria-expanded="false" aria-controls="more-menu">
+      <svg viewBox="0 0 18 18" width="16" height="16" aria-hidden="true">
+        <path d="M3 4.5h12M3 9h12M3 13.5h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <div class="more-menu" id="more-menu" hidden>
+      <button id="config-btn" title="配置内置模型与反代网关">配置</button>
+      <button id="update-btn" title="检查是否有新版本">检查更新</button>
+      <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
+      <button id="help-btn" title="使用说明与反馈入口">帮助</button>
+    </div>
+  </div>
 </aside>
 
 <main>
@@ -648,11 +677,6 @@
     <button class="model-btn" id="model-doubao" data-target="doubao" title="切换小林模型">模型 ▾</button>
     <span><span class="dot" id="dot-workbuddy"></span>小陈</span>
     <button class="model-btn" id="model-workbuddy" data-target="workbuddy" title="切换小陈模型">模型 ▾</button>
-    <span class="sep"></span>
-    <button id="config-btn" title="配置内置模型与反代网关">配置</button>
-    <button id="update-btn" title="检查是否有新版本">检查更新</button>
-    <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
-    <button id="help-btn" title="使用说明与反馈入口">帮助</button>
     <span id="chinfo" class="muted"></span>
     <span class="spacer"></span>
     <span id="runid"></span>
@@ -1001,6 +1025,28 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && modelPop) { closeModelPop(); e.stopPropagation(); }
 });
+
+/* 左下角「更多」菜单：配置 / 检查更新 / 赞助 / 帮助 */
+(function () {
+  const btn = document.getElementById('more-btn');
+  const menu = document.getElementById('more-menu');
+  if (!btn || !menu) return;
+  function setOpen(open) {
+    menu.hidden = !open;
+    btn.classList.toggle('on', open);
+    btn.setAttribute('aria-expanded', String(open));
+  }
+  btn.onclick = (e) => { e.stopPropagation(); setOpen(menu.hidden); };
+  menu.addEventListener('click', (e) => { if (e.target.closest('button')) setOpen(false); });
+  document.addEventListener('click', (e) => {
+    if (menu.hidden) return;
+    if (menu.contains(e.target) || btn.contains(e.target)) return;
+    setOpen(false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !menu.hidden) setOpen(false);
+  });
+})();
 
 const chat = document.getElementById('chat');
 let seen = new Set();
