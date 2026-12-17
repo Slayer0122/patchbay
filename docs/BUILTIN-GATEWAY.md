@@ -52,14 +52,17 @@ Patchbay 内置了一份反代网关内核（开源 [cty1735/wb-proxy](https://g
 - 内核的账号登录、签到、积分等由它自带面板负责；Patchbay 不代管、不自动登录。
 - 默认关闭的原因之一：未启用时不得对用户机器产生任何额外进程或网络行为。
 
-## 能力边界：当前版本不能调用工具
+## 能力边界：工具集（M1 / M2 已实现，默认关闭）
 
-> 状态标注（2026-12-17）：**当前网关版本只支持纯文本对话，不能调用任何工具**。
-> read / write、网页搜索、PPT 等工具或技能在当前版本都不可用；工具集（MCP / Skills）留待后续版本增强，
-> 初版设计见 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md)。
+> 更新（2026-12-17）：工具集 **M1 / M2 已实现，默认关闭**；在 `patchbay.local.json` 的 `tools` 子对象里设
+> `"enabled": true` 后，内置模型（`openai` driver）可以调用本地只读工具 `read` / `glob` / `grep`，
+> 以及需要用户审批的 `write` / `edit` / `shell`。未开启时行为与纯文本版本完全一致。
+> MCP（M3）与 Skills（M4）尚未实现，见 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md)。
 
-- 网关是模型反向代理，只转发模型请求/响应，不提供、也不执行工具。
-- 当前内置 harness 的 `openai` driver 请求只带 `model` / `messages` / `stream`，不发送 `tools`；
-  响应只收集正文，不解析、不执行 `tool_calls`。
-- 因此“模型会说可以读文件/写文件”只是文本能力，Patchbay 不会真的执行任何文件或搜索操作。
-- 网关 `/v1/models` 里的 `tool_calls: true` 只表示该模型具备工具调用能力，不代表 Patchbay 已接入工具。
+- 网关仍是模型反向代理，只转发模型请求/响应，不提供也不执行工具；工具的定义、审批与执行都在 Patchbay 本地完成。
+- 工具循环只在 `openai` 驱动的槽位生效（CDP 槽位由桌面客户端自带工具负责）；`quiet` 的复盘/互评回合不启用。
+- 写、改、执行类工具默认走 `approval: "ask"`：模型发起调用后界面出现审批条，用户点「允许」才执行，拒绝或超时则不执行并把结果回给模型。
+  可改成 `"auto"`（自动放行）或 `"deny"`（一律拒绝）。
+- 工具只能访问 `tools.workspace` 配置的目录（默认仓库根）；越界路径、符号链接逃逸、UNC 路径都会被拒绝。
+- 工具调用轨迹记在最终回答那一轮的 `extra.tool_trace` 里（界面显示为几行小字）；中间的工具消息不写入上下文真源（ctx）。
+- 当前是 M1/M2；`web_search` / `web_fetch` 等内置网页工具不在本阶段，后续阶段才考虑。MCP、Skills 同样留待后续。

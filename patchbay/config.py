@@ -149,6 +149,23 @@ GATEWAY_PORT = _int("port", "PB_GATEWAY_PORT", 8788, section="gateway")
 GATEWAY_DATA_DIR = _path("data_dir", "PB_GATEWAY_DATA_DIR",
                          RUNTIME_DIR / "gateway")
 
+# ---------- 内置 harness 工具集（M1/M2，默认关闭） ----------
+# patchbay.local.json 的 "tools" 子对象，或 PB_TOOLS_* 环境变量：
+#   {"tools": {"enabled": false, "approval": "ask", "workspace": ".",
+#              "max_rounds": 20, "shell_timeout": 120, "approval_timeout": 300}}
+# enabled=false（默认）：不向模型发送 tools，行为与纯文本版本一致。
+TOOLS_ENABLED = str(_value("enabled", "PB_TOOLS_ENABLED", "0", section="tools")
+                    or "0").strip().lower() in ("1", "true", "yes", "on")
+TOOLS_WORKSPACE = _path("workspace", "PB_TOOLS_WORKSPACE", ROOT)
+TOOLS_APPROVAL = str(_value("approval", "PB_TOOLS_APPROVAL", "ask", section="tools")
+                     or "ask").strip().lower()
+if TOOLS_APPROVAL not in ("ask", "auto", "deny"):
+    TOOLS_APPROVAL = "ask"
+TOOLS_MAX_ROUNDS = _int("max_rounds", "PB_TOOLS_MAX_ROUNDS", 20, section="tools")
+TOOLS_SHELL_TIMEOUT = _int("shell_timeout", "PB_TOOLS_SHELL_TIMEOUT", 120, section="tools")
+TOOLS_APPROVAL_TIMEOUT = _int("approval_timeout", "PB_TOOLS_APPROVAL_TIMEOUT", 300,
+                              section="tools")
+
 # ---------- runs/ 保留策略（SPEC §4.7；只提示与手动清理，不自动删） ----------
 RUNS_KEEP_DAYS = _int("runs_keep_days", "PB_RUNS_KEEP_DAYS", 90)
 RUNS_KEEP_GB = _int("runs_keep_gb", "PB_RUNS_KEEP_GB", 2)

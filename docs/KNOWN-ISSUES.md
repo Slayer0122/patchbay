@@ -105,22 +105,18 @@
 
 ---
 
-## KI-005 · 网关版本不能调用工具（2026-12-17 收录；老板拍板：**本版不实现，后续版本增强**）
+## KI-005 · 网关版本不能调用工具（2026-12-17 收录；M1/M2 已补齐，M3/M4 未做）
 
 **现象**：内置 harness 接上网关（或外部 OpenAI 兼容网关）后只能纯文本对话；`read` / `write`、网页搜索、PPT 等工具与技能都调不了。
 
-**机制**（已核代码）：`patchbay/adapters/openai.py` 的请求只发 `model` / `messages` / `stream`，不发送 `tools`；响应只收集正文，不解析、不执行 `tool_calls`。网关是模型反向代理，不提供也不执行工具——工具定义、调用与执行是客户端职责。网关 `/v1/models` 中的 `tool_calls: true` 只代表模型能力，不代表 Patchbay 已接入工具。
+**机制**（收录时已核代码）：`patchbay/adapters/openai.py` 的请求只发 `model` / `messages` / `stream`，不发送 `tools`；响应只收集正文，不解析、不执行 `tool_calls`。网关是模型反向代理，不提供也不执行工具——工具定义、调用与执行是客户端职责。网关 `/v1/models` 中的 `tool_calls: true` 只代表模型能力，不代表 Patchbay 已接入工具。
 
-**临时绕法**：需要工具的任务先用 WorkBuddy 桌面端（CDP 槽位）；内置 harness 只当纯文本对话用。
+**进展（2026-12-17）**：M1/M2 已实现并默认关闭：`tools.enabled=true` 后，内置模型可用 `read`/`glob`/`grep`（只读）及需审批的 `write`/`edit`/`shell`；审批条和轨迹行已接入界面。MCP（M3）、Skills（M4）、内置网页工具尚未实现，仍按 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md) 推进；`app`/`web_search`/`PPT` 等技能仍不可用。
 
-**修法预案**：后续版本按 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md) 实施：Agent 工具循环 + 本地核心工具 + MCP client + Skills 加载器。
+**临时绕法**：需要 MCP/技能类工具时仍先用 WorkBuddy 桌面端（CDP 槽位）；内置 harness 目前只带 M1/M2 本地工具。
 
-**待决点**：模型源与协议冒烟验证、搜索 API 选型、MCP 配置与审批粒度、技能包筛选与许可。
+**待办**：M3 MCP client、M4 Skills、M5 并行与体验；以及真实网关 + 支持 tool_calls 的模型端到端验证。
 
 **关联**：`docs/TOOLSET-DESIGN.md`、`docs/BUILTIN-GATEWAY.md`。
 
 ---
-
-## 已关闭
-
-（暂无）

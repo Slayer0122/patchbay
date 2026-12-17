@@ -107,6 +107,9 @@ def plan(layer: str, kind: str, driver: str, attempt: int) -> dict:
             # 具体字数由渲染层追加，保证 plan 本身仍是纯函数
             return _out(_ASK, "这段对话太长了，模型装不下",
                         ["switch_model", "fold_now"])
+        if kind == "tool_limit":
+            # 工具循环超过轮数上限：不再自动重试，交给人决定继续还是改说法
+            return _out(_ASK, "工具调用次数已达上限", ["retry_turn", "edit_prompt"])
         return _out(_ASK, "被内容策略拦截", ["edit_prompt", "switch_model"])
 
     # 未知层：宁可让用户看到，也不要静默

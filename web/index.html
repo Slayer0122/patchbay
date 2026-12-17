@@ -447,6 +447,24 @@
   #foldbar .fb-actions { display:flex; gap:6px; flex-wrap:wrap; }
   #foldbar button { height:26px; padding:0 10px; border-radius:7px; font-size:12px; }
 
+  /* 工具审批条（M2）：模型请求写/改/执行命令时确认 */
+  #approvalbar { display:none; width:100%; align-items:center; gap:8px; flex-wrap:wrap;
+    font-size:12px; color:#cfe3d6; border:1px solid #2f5a43; background:#12201a;
+    border-radius:8px; padding:7px 10px; }
+  #approvalbar.open { display:flex; }
+  #approvalbar .ap-tool { font-weight:600; color:#9fe0b9; }
+  #approvalbar .ap-args { flex:1 1 260px; font-family:ui-monospace,Consolas,monospace;
+    font-size:11px; color:#a9b6c6; white-space:pre-wrap; word-break:break-all;
+    max-height:54px; overflow:auto; }
+  #approvalbar .ap-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  #approvalbar button { height:28px; padding:0 12px; border-radius:7px; font-size:12px; }
+  #approvalbar button.primary { background:#2f6b4d; border-color:#3d8a64; color:#eaf6ef; }
+  .t-tools { margin:2px 0 6px 2px; font-size:11.5px; color:#8d949c; }
+  .t-tools .tt-row { display:flex; gap:6px; align-items:baseline; padding:1px 0; }
+  .t-tools .tt-dot { width:7px; height:7px; border-radius:50%; background:#5a5f66; flex:0 0 auto; }
+  .t-tools .tt-dot.ok { background:#4f9d6e; } .t-tools .tt-dot.error, .t-tools .tt-dot.denied { background:#b0644b; }
+  .t-tools .tt-name { color:#c8c9cc; } .t-tools .tt-note { color:#6f7276; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:420px; }
+
   /* 侧栏重命名 */
   .item .dots { flex:0 0 auto; width:16px; height:16px; padding:0; border:0;
     background:transparent; color:#6f7276; font-size:13px; line-height:14px;
@@ -721,6 +739,14 @@
     <div id="failbar" aria-live="polite">
       <span class="fb-msg" id="failbar-msg"></span>
       <span class="fb-actions" id="failbar-btns"></span>
+    </div>
+    <div id="approvalbar" aria-live="polite">
+      <span class="ap-tool" id="approval-tool"></span>
+      <span class="ap-args" id="approval-args"></span>
+      <span class="ap-actions">
+        <button id="approval-allow" class="primary">允许</button>
+        <button id="approval-deny">拒绝</button>
+      </span>
     </div>
     <div id="foldbar">
       <span>已折叠前文：</span>
@@ -2024,6 +2050,45 @@ function clearFailHint() {
   renderFailHint(null, '');
 }
 
+/* ---------- 工具审批条（M2）：/api/state.pending_tool_approval ---------- */
+let APPROVAL_SIG = '';
+function renderApproval(ap) {
+  const bar = document.getElementById('approvalbar');
+  if (!bar) return;
+  if (!ap || !ap.id) {
+    if (APPROVAL_SIG) { bar.classList.remove('open'); APPROVAL_SIG = ''; }
+    return;
+  }
+  const sig = ap.id + '|' + ap.tool + '|' + (ap.args || '');
+  if (sig === APPROVAL_SIG) return;
+  APPROVAL_SIG = sig;
+  document.getElementById('approval-tool').textContent =
+    (NAMES[ap.lane] || ap.lane || '') + ' 请求执行工具：' + (ap.tool || '');
+  document.getElementById('approval-args').textContent = ap.args || '';
+  bar.classList.add('open');
+}
+async function decideToolApproval(id, decision) {
+  try {
+    const r = await api('/api/tool/approve', {id, decision});
+    if (!r || r.ok === false) addSys('审批未生效：' + ((r && r.error) || '未知'), true);
+  } catch (e) {
+    addSys('审批未生效：' + String((e && e.message) || e), true);
+  }
+  APPROVAL_SIG = '';
+}
+document.getElementById('approval-allow').onclick = () => {
+  const bar = document.getElementById('approvalbar');
+  const id = APPROVAL_SIG.split('|')[0];
+  if (id) decideToolApproval(id, 'approve');
+  bar.classList.remove('open');
+};
+document.getElementById('approval-deny').onclick = () => {
+  const bar = document.getElementById('approvalbar');
+  const id = APPROVAL_SIG.split('|')[0];
+  if (id) decideToolApproval(id, 'deny');
+  bar.classList.remove('open');
+};
+
 function renderFolds(folds, runId) {
   const bar = document.getElementById('foldbar');
   const box = document.getElementById('foldbar-btns');
@@ -2386,6 +2451,22 @@ function renderTurns(turns, opts) {
     else b.textContent = text;
     if (t.broadcast_id && (t.agent === 'host' || t.agent === 'leader')) {
       row.appendChild(el('div', 'bcast-tag', '（同时对两边说）'));
+    }
+    if (Array.isArray(t.tool_trace) && t.tool_trace.length) {
+      const box = el('div', 't-tools');
+      for (const tt of t.tool_trace.slice(0, 20)) {
+        const line = el('div', 'tt-row');
+        line.appendChild(el('span', 'tt-dot ' + (tt.status || '')));
+        line.appendChild(el('span', 'tt-name', tt.tool || 'tool'));
+        const note = tt.status === 'denied' ? '未批准'
+          : tt.status === 'error' ? ('失败：' + (tt.error || ''))
+          : ((tt.duration_ms ? tt.duration_ms + 'ms' : '') +
+             (tt.approval === 'approved' ? ' · 已批准' : '') +
+             (tt.approval === 'auto' && tt.tool !== 'read' && tt.tool !== 'glob' && tt.tool !== 'grep' ? ' · 自动' : ''));
+        if (note) line.appendChild(el('span', 'tt-note', note));
+        box.appendChild(line);
+      }
+      row.appendChild(box);
     }
   }
   firstPaint = false;
@@ -4205,6 +4286,15 @@ async function poll() {
         renderFolds(s.folds, CUR_RUN);
       }
     }
+    // 工具审批：当前查看的 run 有等待中的调用就出确认条（主线与私聊都看）
+    let _ap = null;
+    if (s.pending_tool_approval && s.pending_tool_approval.run_id === CUR_RUN) {
+      _ap = s.pending_tool_approval;
+    } else if (CUR_RUN) {
+      const _rec = (s.runs || []).find(r => r.run_id === CUR_RUN);
+      if (_rec && _rec.pending_tool_approval) _ap = _rec.pending_tool_approval;
+    }
+    renderApproval(_ap);
   } catch (e) { /* 服务没起就静默 */ }
   setTimeout(poll, delay);
 }
@@ -4307,6 +4397,7 @@ async function startNewChat() {
   MERGED_BRANCH = false;
   clearFailHint();
   renderFolds([], '');
+  renderApproval(null);
   document.getElementById('golive').hidden = true;
   document.getElementById('runid').textContent = '';
   chat.innerHTML = '';

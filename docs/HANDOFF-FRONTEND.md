@@ -139,6 +139,10 @@
 | `POST /api/gateway/toggle` | `{enabled: true|false}` 开关内置网关（仅本机管理员）；写回 `patchbay.local.json` 的 `gateway.enabled`，下次启动沿用；失败返回 502 + 原因 |
 | `POST /api/update/check` | 只读 GitHub 正式 Release 检查更新：返回 `ok / current / latest / update / notes / url / tag / published_at / source`；不再读 main 分支的 version.json |
 | `POST /api/update/apply` | `{confirm: true}` 把代码快进到最新正式 Release 的 tag（不合并 main 的 beta 代码）并触发重启；仅本机管理员 |
+| `GET /api/tools` | 工具集状态快照：`enabled / approval / workspace / max_rounds / shell_timeout / approval_timeout / readonly_tools / approval_tools`（M1/M2） |
+| `GET /api/state` → `tools` / `pending_tool_approval` | `tools` 同上；有工具调用等待确认时 `pending_tool_approval = {id, tool, args, run_id, lane, at}`，否则 `null`（`/api/state.runs[]` 每条也带 `pending_tool_approval`） |
+| `POST /api/tool/approve` | `{id, decision:"approve"|"deny"}`；仅本机管理员；404 已超时/不存在、409 已处理；审批条由这一接口驱动 |
+| 回合字段 `tool_trace` | 最终回合里 `tool_trace: [{id, tool, args, status, approval, result_preview, duration_ms, error}]`（`/api/run` 与实时 `turns` 都带；纯文本回合为 `[]`）；当前页面已渲染为小字行，前端可按需改成卡片 |
 
 其他约定：
 - 内置 harness 槽位的 `session_id` 恒为空、没有客户端会话；`/api/sessions` 对这类槽位直接返回

@@ -28,6 +28,8 @@ from patchbay import relay, auto as automode, config, sponsors, _proc, upstream,
 from patchbay import _wb  # noqa: E402
 from patchbay.adapters.base import Turn, error_kind_of, layer_of  # noqa: E402
 from patchbay import decide, gateway  # noqa: E402
+from patchbay.tools import runtime as tool_runtime  # noqa: E402
+from patchbay.tools.guard import Workspace as ToolWorkspace  # noqa: E402
 from patchbay.store import (  # noqa: E402
     DRIVER_DEFAULT, DRIVERS, RunMeta, RunStore, bind_lanes, bind_sessions,
     driver_for, fork_enabled, lane_driver, load_bind,
@@ -148,6 +150,11 @@ LANE_OCCUPY = {name: 0 for name in LANE_NAMES}   # 正在驱动该 harness 的�
 LANE_PATCH = {name: 0 for name in LANE_NAMES}    # 该 harness 上补抓在途数
 RUN_ACTIVE = {}                                   # run_id -> 在跑/已入队的 ask 数
 RUN_IDLE = threading.Condition(LOCK)
+
+# 工具审批（M2）：tool_call_id -> {"event": Event, "decision": None|"approve"|"deny",
+#   "run_id", "lane", "tool", "args", "at", "resolved_at"}
+TOOL_APPROVALS = {}
+TOOL_APPROVALS_LOCK = threading.Lock()
 CORE = None                                       # fork 拓扑下共享的业务对象（不占线程）
 LANE_KINDS = {
     "bind", "open", "sessions", "models", "model", "doubao_mode",
@@ -248,6 +255,184 @@ def _full_turn_prompt(store, src: dict) -> str:
         except Exception:
             pass
     return str((src or {}).get("prompt") or "")
+
+
+def _tools_enabled_for(drv: str, quiet: bool) -> bool:
+    """工具循环只对内置 harness（openai driver）的非 quiet 回合启用，且需显式打开。"""
+    try:
+        return bool(str(drv) == "openai" and not quiet
+                    and getattr(config, "TOOLS_ENABLED", False))
+    except Exception:
+        return False
+
+
+def _tool_trace_payload(trace) -> list:
+    """落盘/给前端的轨迹裁剪：逐条去掉过长的参数与结果预览。"""
+    out = []
+    for t in trace or []:
+        if not isinstance(t, dict):
+            continue
+        out.append({
+            "id": str(t.get("id") or ""),
+            "tool": str(t.get("tool") or ""),
+            "args": str(t.get("args") or "")[:600],
+            "status": str(t.get("status") or ""),
+            "approval": str(t.get("approval") or ""),
+            "result_preview": str(t.get("result_preview") or "")[:400],
+            "duration_ms": int(t.get("duration_ms") or 0),
+            "error": str(t.get("error") or "")[:200],
+        })
+    return out
+
+
+def _tool_approver(run_id: str, lane: str, token: str, on_progress=None, should_stop=None):
+    """返回给 ToolRuntime 的审批回调：写 pending → 等前端 /api/tool/approve → 超时拒绝。"""
+    def _approver(name, args, call_id):
+        cid = str(call_id or "") or uuid.uuid4().hex
+        ev = threading.Event()
+        with TOOL_APPROVALS_LOCK:
+            TOOL_APPROVALS[cid] = {
+                "event": ev, "decision": None, "run_id": run_id, "lane": lane,
+                "tool": name, "args": _tool_args_preview(args),
+                "at": time.time(), "resolved_at": None,
+            }
+        try:
+            if on_progress:
+                try:
+                    on_progress({
+                        "phase": "tool", "label": f"等待确认：{name}",
+                        "step": f"等待确认：{name}", "steps": [],
+                        "source": "tool", "tool": name, "tool_call_id": cid,
+                        "pending_approval": True,
+                        "elapsed_ms": 0,
+                    })
+                except Exception:
+                    pass
+            timeout = max(1, int(getattr(config, "TOOLS_APPROVAL_TIMEOUT", 300) or 300))
+            deadline = time.time() + timeout
+            while not ev.wait(0.2):
+                if should_stop and should_stop():
+                    return "deny"
+                if time.time() >= deadline:
+                    return "timeout"
+            got = TOOL_APPROVALS.get(cid, {}).get("decision")
+            return "approve" if got == "approve" else "deny"
+        finally:
+            with TOOL_APPROVALS_LOCK:
+                TOOL_APPROVALS.pop(cid, None)
+    return _approver
+
+
+def _tool_args_preview(args) -> str:
+    try:
+        return json.dumps(args, ensure_ascii=False)[:800]
+    except Exception:
+        return str(args)[:800]
+
+
+def _pending_tool_approval() -> dict | None:
+    """当前等待审批的工具调用（给 /api/state 用；同一时刻只跑一轮所以最多一条）。"""
+    now = time.time()
+    with TOOL_APPROVALS_LOCK:
+        for cid, rec in TOOL_APPROVALS.items():
+            if rec.get("decision"):
+                continue
+            if now - float(rec.get("at") or 0) > max(
+                    1, int(getattr(config, "TOOLS_APPROVAL_TIMEOUT", 300) or 300)):
+                continue
+            return {"id": cid, "tool": rec.get("tool", ""),
+                    "args": rec.get("args", ""), "run_id": rec.get("run_id", ""),
+                    "lane": rec.get("lane", ""), "at": rec.get("at")}
+    return None
+
+
+def _tool_approval_decision(call_id: str, decision: str) -> tuple[int, dict]:
+    cid = str(call_id or "").strip()
+    want = str(decision or "").strip().lower()
+    if want in ("approve", "approved", "allow", "yes", "true", "1", "ok"):
+        want = "approve"
+    elif want in ("deny", "denied", "reject", "no", "false", "0"):
+        want = "deny"
+    else:
+        return 400, {"ok": False, "error": "decision 只能是 approve 或 deny"}
+    with TOOL_APPROVALS_LOCK:
+        rec = TOOL_APPROVALS.get(cid)
+        if rec is None:
+            return 404, {"ok": False, "error": "没有等待中的工具调用（可能已超时或已处理）"}
+        if rec.get("decision"):
+            return 409, {"ok": False, "error": "该工具调用已处理"}
+        rec["decision"] = want
+        rec["resolved_at"] = time.time()
+        rec["event"].set()
+    return 200, {"ok": True, "id": cid, "decision": want}
+
+
+def _prompt_chars_of(send_text) -> int:
+    try:
+        if isinstance(send_text, (list, tuple)):
+            return sum(len(str(m.get("content") or "")) for m in send_text
+                       if isinstance(m, dict))
+        return len(str(send_text or ""))
+    except Exception:
+        return 0
+
+
+def _run_tool_loop(store, name: str, drv: str, send_text, *, model: str = "",
+                   timeout: int = 0, on_progress=None, should_stop=None,
+                   ev_stop=None, start_ts: float | None = None, ad=None) -> dict:
+    """M1/M2：openai 回合的工具循环。
+
+    返回 {"ok": True, "content", "trace", "usage", "model", "finish_reason", "request_id"}
+    或 {"ok": False, "trace", "usage", "model", "request_id", "status", "layer", "error_kind", "reason"}。
+    调用方（`_ask_now`）在 `ctx.build_view` 之后、最终 turn 落盘之前接入；
+    中间的工具消息只存在于本次请求，最终只把用户原文与最终回答写进 ctx。
+    """
+    cfg_ws = str(getattr(config, "TOOLS_WORKSPACE", "") or "").strip()
+    if not cfg_ws:
+        cfg_ws = str(config.ROOT)
+    try:
+        ws = ToolWorkspace(cfg_ws)
+    except Exception as exc:
+        return {"ok": False, "trace": [], "usage": None, "model": model,
+                "request_id": "", "status": "error", "layer": "policy",
+                "error_kind": "bad_request", "reason": f"工具工作区不可用：{exc}"}
+    approval = str(getattr(config, "TOOLS_APPROVAL", "ask") or "ask").strip().lower()
+    run_id = store.run_id if store is not None else ""
+    approver = _tool_approver(run_id, name, "", on_progress=on_progress,
+                              should_stop=should_stop)
+    rt = tool_runtime.ToolRuntime(
+        ws, approval=approval,
+        max_rounds=int(getattr(config, "TOOLS_MAX_ROUNDS", 20) or 20),
+        shell_timeout=int(getattr(config, "TOOLS_SHELL_TIMEOUT", 120) or 120),
+        approver=approver, should_stop=should_stop, on_progress=on_progress,
+    )
+    if ad is None:
+        ad = relay.get_adapter(name, "openai")
+
+    def call_model(messages, tools):
+        return ad.complete(messages, tools=tools, model=model or None,
+                           timeout=timeout, on_progress=on_progress,
+                           should_stop=should_stop)
+
+    res = rt.run(send_text, call_model, model=model)
+    usage = dict(res.get("usage") or {})
+    if start_ts and not usage.get("prompt_chars"):
+        # prompt_chars 沿用本轮实际输入的消息字数（多轮工具往返不重复累加历史）
+        usage["prompt_chars"] = _prompt_chars_of(send_text)
+    trace = list(res.get("trace") or [])
+    status = res.get("status")
+    if status == "ok":
+        return {"ok": True, "content": str(res.get("content") or ""),
+                "trace": trace, "usage": usage, "model": str(res.get("model") or model),
+                "finish_reason": str(res.get("finish_reason") or ""),
+                "request_id": str(res.get("request_id") or "")}
+    return {"ok": False, "trace": trace, "usage": usage,
+            "model": str(res.get("model") or model),
+            "request_id": str(res.get("request_id") or ""),
+            "status": "interrupted" if status == "interrupted" else "error",
+            "layer": str(res.get("layer") or "upstream"),
+            "error_kind": str(res.get("error_kind") or "server_error"),
+            "reason": str(res.get("reason") or "工具循环失败")}
 
 
 def _ctx_header(store, name: str, drv: str):
@@ -998,6 +1183,11 @@ def _public_runs() -> list:
                   rec.get("progress"), rec.get("fail_hint"))
                  for rid, rec in RUNS.items()]
     rows = []
+    pending_approval = None
+    try:
+        pending_approval = _pending_tool_approval()
+    except Exception:
+        pending_approval = None
     for (rid, kind, state, busy, parent_id, lane_state,
          busy_agent, busy_since, progress, fail_hint) in snaps:
         if not active:
@@ -1017,6 +1207,9 @@ def _public_runs() -> list:
             "busy_since": busy_since,
             "progress": progress,
             "fail_hint": fail_hint,
+            "pending_tool_approval": (pending_approval
+                                      if (pending_approval or {}).get("run_id") == rid
+                                      else None),
             "lanes": [{
                 "lane": name,
                 "busy": lane_state.get(name, (False, 0))[0],
@@ -3085,13 +3278,57 @@ class Worker(threading.Thread):
                 attempt = 0
                 fail_attempt = 0
                 turn = None
+                tools_mode = _tools_enabled_for(drv, quiet)
                 while True:
                     ask_kw = {}
                     if str(drv) == "openai" and model_override:
                         ask_kw["model"] = model_override
-                    turn = ad.ask(send_text, timeout=timeout,
-                                  on_progress=on_progress,
-                                  should_stop=ev["stop"].is_set, **ask_kw)
+                    if tools_mode:
+                        # M1/M2：模型发起的 tool_calls 由本地工具循环执行并回填，
+                        # 只把最终回答记成这一轮 turn；中间过程进 trace，不写 ctx。
+                        _res = _run_tool_loop(
+                            run_store, name, drv, send_text,
+                            model=str(ask_kw.get("model") or ""),
+                            timeout=timeout, on_progress=on_progress,
+                            should_stop=ev["stop"].is_set,
+                            ev_stop=ev["stop"], start_ts=started, ad=ad)
+                        _usage = _res.get("usage")
+                        _extra = {}
+                        if _res.get("ok"):
+                            turn = Turn(
+                                id="", agent=name, prompt=text,
+                                output=_res.get("content") or "", status="ok",
+                                started_at=time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                         time.localtime(started)),
+                                ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                duration_ms=int((time.time() - started) * 1000),
+                                raw_ref="", extra=_extra, usage=_usage,
+                                finish_reason=_res.get("finish_reason") or "stop",
+                            )
+                        else:
+                            turn = Turn(
+                                id="", agent=name, prompt=text, output="",
+                                status=_res.get("status") or "error",
+                                started_at=time.strftime("%Y-%m-%dT%H:%M:%S",
+                                                         time.localtime(started)),
+                                ended_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                duration_ms=int((time.time() - started) * 1000),
+                                raw_ref="",
+                                extra={"reason": _res.get("reason") or ""},
+                                usage=_usage,
+                                error_kind=_res.get("error_kind") or "server_error",
+                                layer=_res.get("layer") or "upstream",
+                            )
+                        if _res.get("request_id"):
+                            turn.extra["request_id"] = _res["request_id"]
+                        if _res.get("model"):
+                            turn.extra["model"] = _res["model"]
+                        if _res.get("trace"):
+                            turn.extra["tool_trace"] = _tool_trace_payload(_res["trace"])
+                    else:
+                        turn = ad.ask(send_text, timeout=timeout,
+                                      on_progress=on_progress,
+                                      should_stop=ev["stop"].is_set, **ask_kw)
                     # S1：无空成功；适配器漏判时兜底（尤其 200 空 content）
                     if (turn is not None and turn.status == "ok"
                             and not str(turn.output or "").strip()):
@@ -3101,6 +3338,12 @@ class Worker(threading.Thread):
                         turn.extra["reason"] = (turn.extra.get("reason")
                                                 or "上游返回空内容")
                     if turn is None or turn.status in ("ok", "interrupted"):
+                        break
+                    if tools_mode and turn.extra.get("tool_trace"):
+                        # 工具可能已经产生副作用（写入/执行命令）：不自动重发整轮，
+                        # 否则同一工具会被重复执行。直接交给人决定是否重试。
+                        fail_attempt = 3
+                        attempt = 3
                         break
                     layer_ = str(getattr(turn, "layer", "") or "").strip() or \
                         layer_of(turn.status, str(turn.extra.get("reason") or ""))
@@ -3259,6 +3502,7 @@ class Worker(threading.Thread):
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
                             "prompt": text[:600], "usage": turn.usage,
+                            "tool_trace": turn.extra.get("tool_trace") or [],
                         })
                         if turn.status == "ok":
                             rec2["last_output"] = turn.output
@@ -3292,6 +3536,7 @@ class Worker(threading.Thread):
                             "output": turn.output, "ms": turn.duration_ms,
                             "reason": turn.extra.get("reason", ""),
                             "prompt": text[:600], "usage": turn.usage,
+                            "tool_trace": turn.extra.get("tool_trace") or [],
                             "direct": bool(direct),
                             "bridge": bool(bridge),
                             # V6：判停 votes 从这条推导（非 ok 轮为 None，不覆盖上次表态）
@@ -4893,6 +5138,14 @@ class Handler(BaseHTTPRequestHandler):
                 if any(isinstance(t, dict) and isinstance(t.get("usage"), dict)
                        for t in _turns_now):
                     data["usage"] = _usage_summary(_turns_now)
+            try:
+                data["tools"] = tool_runtime.tools_status()
+            except Exception as e:
+                data["tools"] = {"enabled": False, "error": str(e)}
+            try:
+                data["pending_tool_approval"] = _pending_tool_approval()
+            except Exception:
+                data["pending_tool_approval"] = None
             data["role"] = role
             data["pid"] = os.getpid()
             data["boot_at"] = BOOT_AT
@@ -4917,6 +5170,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/gateway":
             self._json({"ok": True, **gateway.status()})
+            return
+        if path == "/api/tools":
+            self._json({"ok": True, **tool_runtime.tools_status()})
             return
         if path == "/api/builtin/config":
             self._json({"ok": True, **_builtin_config_payload()})
@@ -5486,6 +5742,15 @@ class Handler(BaseHTTPRequestHandler):
             if busy:
                 self._json({"ok": True, "queued": True})
                 return
+        elif path == "/api/tool/approve":
+            if role != "boss":
+                self._json({"ok": False, "error": "该操作仅本机管理员可用"}, 403)
+                return
+            code, body = _tool_approval_decision(
+                payload.get("id") or payload.get("tool_call_id") or "",
+                payload.get("decision") or "")
+            self._json(body, code)
+            return
         elif path == "/api/approve":
             # 老板专属：把「批准开工」记进当前会议，作为最终裁定的服务端凭据。
             note = (payload.get("note") or "").strip()

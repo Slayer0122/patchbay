@@ -12,5 +12,13 @@
     "enabled": false,
     "port": 8788,
     "data_dir": ".runtime/gateway"
+  },
+  "tools": {
+    "enabled": false,
+    "approval": "ask",
+    "workspace": ".",
+    "max_rounds": 20,
+    "shell_timeout": 120,
+    "approval_timeout": 300
   }
 }

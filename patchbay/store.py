@@ -888,6 +888,7 @@ class RunStore:
                 "broadcast_id": t.get("broadcast_id") or "",
                 "error_kind": t.get("error_kind") or "",
                 "layer": t.get("layer") or "",
+                "tool_trace": list((t.get("extra") or {}).get("tool_trace") or []),
             })
         return items
 
@@ -916,6 +917,8 @@ class RunStore:
             "layer": t.get("layer") or "",
             "usage": (t.get("usage") if isinstance(t.get("usage"), dict)
                       else ("unknown" if t.get("agent") in LANES else None)),
+            # M1/M2 工具轨迹：由 turn.extra.tool_trace 投影而来；纯文本回合为空数组
+            "tool_trace": list((t.get("extra") or {}).get("tool_trace") or []),
         }
 
     @staticmethod

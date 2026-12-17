@@ -1,8 +1,10 @@
 # Patchbay 工具集（MCP / Skills）· 初版设计文档
 
-> 状态：v0.1 草案 · 2026-12-17 · **尚未实现**
-> 适用：内置 harness（`openai` driver）的后续版本
-> 当前版本标注：**网关版本不能调用工具**，只支持纯文本对话；read/write、网页搜索、PPT 等工具/技能均不可用。本文件只做后续版本的设计，不改动当前行为。
+> 状态：v0.2 · 2026-12-17 · **M1 / M2 已实现（默认关闭）**，M3（MCP）及之后尚未开始
+> 适用：内置 harness（`openai` driver）；CDP 槽位仍由桌面客户端自带工具
+> 当前实现：设置 `tools.enabled=true` 后，内置模型可调用 `read` / `glob` / `grep` / `write` / `edit` / `shell`；
+> 写、改、执行类工具默认要用户审批。未开启时行为与纯文本版本完全一致。
+> M3 的 MCP、M4 的 Skills、M5 的并行调用尚未实现，以下对应章节仍为设计稿。
 
 ---
 
@@ -266,14 +268,32 @@ skills/pptx/
 
 ## 9. 分阶段实施
 
-| 阶段 | 内容 | 验收要点 |
+| 阶段 | 内容 | 状态 / 验收要点 |
 |---|---|---|
-| M0（当前提交） | 仅文档标注：网关版本不能调用工具 | 行为不变，文档明确限制 |
-| M1 | Agent loop + `read`/`glob`/`grep` + 工具轨迹 | 模型能发起工具调用、读文件并基于结果回答；纯文本模式不变 |
-| M2 | `write`/`edit`/`shell` + 审批 + 工作区边界 | 越界路径被拒；危险操作可审批/拒绝；shell 输出结构化回填 |
-| M3 | MCP client（stdio）+ 配置 + 权限 | 接入 filesystem 等现成 MCP server；工具能被发现和调用；server 故障隔离 |
-| M4 | Skill loader + 筛选导入技能（含 PPT/Office） | 技能按需加载；能通过技能脚本生成 pptx 等产物 |
-| M5 | 并行工具调用、截断/摘要优化、UI 体验 | 长任务稳定、结果可读、上下文可控 |
+| M0 | 仅文档标注：网关版本不能调用工具 | 已被 M1/M2 取代 |
+| M1 | Agent loop + `read`/`glob`/`grep` + 工具轨迹 | **已完成**：模型能发起工具调用、读文件并基于结果回答；纯文本模式不变 |
+| M2 | `write`/`edit`/`shell` + 审批 + 工作区边界 | **已完成**：越界路径被拒；危险操作可审批/拒绝；shell 输出结构化回填 |
+| M3 | MCP client（stdio）+ 配置 + 权限 | 未开始：接入 filesystem 等现成 MCP server；工具能被发现和调用；server 故障隔离 |
+| M4 | Skill loader + 筛选导入技能（含 PPT/Office） | 未开始：技能按需加载；能通过技能脚本生成 pptx 等产物 |
+| M5 | 并行工具调用、截断/摘要优化、UI 体验 | 未开始：长任务稳定、结果可读、上下文可控 |
+
+### 9.1 M1 / M2 实际实现（2026-12-17）
+
+- 配置：`patchbay.local.json` 的 `"tools"` 子对象或 `PB_TOOLS_*` 环境变量：
+  `enabled`（默认 false）、`approval`（`ask` / `auto` / `deny`，默认 `ask`）、
+  `workspace`（工作区根绝对路径，默认仓库根）、`max_rounds`（20）、
+  `shell_timeout`（120 秒）、`approval_timeout`（300 秒）。
+- 代码：`patchbay/tools/`（`guard.py` 路径边界、`local.py` 六个工具、`runtime.py` 工具循环与状态）、
+  `patchbay/adapters/openai.py` 的 `complete()`（请求带 `tools`、SSE/非流式累积 `tool_calls`、只含 `tool_calls` 的响应不判空内容）、
+  `pb_web.py` 的 `_ask_now` 接入与审批接口、`web/index.html` 的审批条与轨迹行。
+- 接口：`GET /api/tools`、`GET /api/state` 的 `tools` 与 `pending_tool_approval`、
+  `POST /api/tool/approve`（`{id, decision:"approve"|"deny"}`，仅本机管理员）。
+- 落盘：最终 turn 的 `extra.tool_trace`（`/api/run` 与实时 `turns` 都带 `tool_trace`），
+  字段 `id/tool/args/status/approval/result_preview/duration_ms/error`；
+  ctx 只写用户原文与最终回答，中间 `tool`/`assistant(tool_calls)` 消息不进 ctx。
+- 边界：工具循环只对 `openai` 驱动的非 quiet 回合启用；一次模型请求最多一轮工具批次（可多次往返至 `max_rounds`）；
+  工具失败（参数 JSON 不合法、路径越界、未找到、未批准）作为 `role=tool` 结果回给模型，不中断整轮；
+  工具已有副作用时该回合失败不自动重发（避免重复写/执行），由用户点重试。
 
 ---
 

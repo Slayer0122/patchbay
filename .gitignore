@@ -3,7 +3,7 @@
 runs/
 memory/
 .screenshots/
-tools/
+/tools/
 patchbay.local.json
 *.log
 debug.log
