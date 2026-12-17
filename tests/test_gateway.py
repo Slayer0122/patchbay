@@ -107,7 +107,12 @@ class GatewayDisabledTest(unittest.TestCase):
         gateway._CONFIGURED = None
         config.GATEWAY_ENABLED = False
         config.GATEWAY_PORT = _free_port()
-        config.GATEWAY_DATA_DIR = tempfile.mkdtemp()
+        # 必须记住本测试自己的临时目录：_restore 会先把配置恢复成真实值，
+        # 若那时再拿 config.GATEWAY_DATA_DIR 去删，删掉的就是用户正在用的
+        # .runtime/gateway（账号、用量、缓存全没，运行中的网关只因日志文件
+        # 被占用才没被删干净）。曾因此两次把登录进内存的账号连同磁盘档案清掉。
+        self._tmp_dir = tempfile.mkdtemp()
+        config.GATEWAY_DATA_DIR = self._tmp_dir
         self.addCleanup(self._restore)
 
     def _restore(self):
@@ -115,7 +120,7 @@ class GatewayDisabledTest(unittest.TestCase):
          config.GATEWAY_DATA_DIR) = self._bk
         gateway._CONFIGURED = None
         import shutil
-        shutil.rmtree(config.GATEWAY_DATA_DIR, ignore_errors=True)
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
     def test_disabled_does_not_start_or_touch_port(self):
         st = gateway.start()
