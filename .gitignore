@@ -32,3 +32,6 @@ desktop.ini
 *.bak
 *.bak-*
 *.orig
+
+# ---- 内部过程文档（本地保留，不进公开仓库与发布包） ----
+_internal_docs/

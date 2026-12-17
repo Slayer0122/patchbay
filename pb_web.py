@@ -63,6 +63,8 @@ STATE = {
     "run_id": "",
     "bound": {},
     "models": {"doubao": "", "workbuddy": ""},
+    # 每个槽位当前 STATE["models"] 里的值属于哪个 driver：driver 变了旧值就不算数
+    "model_drivers": {"doubao": "", "workbuddy": ""},
     "turns": [],
     "speaker": "doubao",
     "last_output": "",
@@ -161,6 +163,10 @@ LANE_KINDS = {
     "recover", "resend", "fold", "ask", "fork_lane", "session_check", "rename",
     "switch_desktop", "drop_cdp_adapter",
 }
+# 只读/辅助查询，不算「有任务在跑」：列会话、列模型、创建前只读校验、丢缓存。
+# 它们与真正生成/接力的指令共用同一条 lane 队列，不能因为界面上正在刷新列表
+# 就把 /api/session/new、/api/start、/api/new 判成 runs_active，也不能被权威入口清掉。
+PASSIVE_QUEUE_KINDS = {"sessions", "models", "session_check", "drop_cdp_adapter"}
 RUN_FIELDS = (
     "status", "turns", "speaker", "last_output", "busy", "busy_agent",
     "busy_since", "progress", "stopping", "pending", "auto", "auto_rounds",
@@ -451,7 +457,7 @@ def _ctx_header(store, name: str, drv: str):
         add.append(ctx.make_run(
             run_id=store.run_id, lane=name, layers=layers,
             created_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-            model=s.get("model") or "", key_env=s.get("api_key_env") or "",
+            model=upstream.lane_model(name), key_env=s.get("api_key_env") or "",
             upstream=s.get("base_url") or "openai"))
     if not any(r.get("t") == "sys" for r in records):
         add.append(ctx.make_sys(
@@ -829,6 +835,9 @@ def _drain_locked(run_id: str | None = None):
     for name in QUEUES:
         keep = []
         for kind, payload in QUEUES[name]:
+            if kind in PASSIVE_QUEUE_KINDS:
+                keep.append((kind, payload))
+                continue
             if kind in ("start", "session_new"):
                 CREATE_ACTIVE = False
             if kind == "next":
@@ -864,6 +873,12 @@ def _any_lane_busy_locked() -> bool:
     return False
 
 
+def _any_queue_work_locked() -> bool:
+    """调用方必须持有 LOCK：队列里是否有真正的生成/接力/结构指令（排除只读查询）。"""
+    return any(kind not in PASSIVE_QUEUE_KINDS
+               for qname in QUEUES for kind, _payload in QUEUES[qname])
+
+
 def _authoritative_block(kind: str = "", payload=None) -> bool:
     """W4.6：两个权威入口（/api/start、/api/new）共用的并行守卫。
 
@@ -880,7 +895,7 @@ def _authoritative_block(kind: str = "", payload=None) -> bool:
         if CREATE_ACTIVE:
             # V1：创建尚未登记 RUNS 时也必须挡住其它权威入口
             return True
-        if _any_lane_busy_locked() or any(QUEUES[name] for name in QUEUES):
+        if _any_lane_busy_locked() or _any_queue_work_locked():
             return True
         _drain_locked(None)
         PENDING.clear()
@@ -905,6 +920,20 @@ def _drain_queue(run_id: str | None = None):
             CMD.get_nowait()
         except queue.Empty:
             break
+
+
+def _drain_nonpassive_cmd():
+    """非 FORK 的 CMD 队列：清掉真正的待执行指令，但保留只读查询（会话/模型列表）。"""
+    keep = []
+    while True:
+        try:
+            kind, payload = CMD.get_nowait()
+        except queue.Empty:
+            break
+        if kind in PASSIVE_QUEUE_KINDS:
+            keep.append((kind, payload))
+    for item in keep:
+        CMD.put(item)
 
 
 def _reset_pending():
@@ -1023,9 +1052,11 @@ def _run_lane_cmd(lane: str, kind: str, payload):
             ok, why = ad.ready()
             box["ok"] = bool(ok)
             box["why"] = str(why or "")
-            if ok and lane == "workbuddy":
-                check = getattr(ad, "session_exists", None)
-                box["exists"] = bool(check(payload.get("sid") or "")) if check else True
+            # 只读存在性校验按 driver 判：WorkBuddy 适配器有 session_exists，
+            # 豆包桌面端适配器没有对应只读 API（保持原行为：创建时不校验）。
+            check = getattr(ad, "session_exists", None)
+            if ok and drv == "cdp:workbuddy" and callable(check):
+                box["exists"] = bool(check(payload.get("sid") or ""))
             else:
                 box["exists"] = True
         except Exception as e:
@@ -1598,7 +1629,7 @@ def _switch_workbuddy_to_gateway(rid: str = "") -> dict:
         return {"changed": False, "error": str(e)}
     msg = "内置网关已开启，小陈已切回网关连接"
     try:
-        cur_model = str(upstream.settings().get("model") or "")
+        cur_model = upstream.lane_model("workbuddy")
     except Exception:
         cur_model = ""
     with LOCK:
@@ -1606,6 +1637,7 @@ def _switch_workbuddy_to_gateway(rid: str = "") -> dict:
                                        "id": "", "builtin": True}
         MODEL_CACHE.pop("workbuddy", None)
         STATE["models"]["workbuddy"] = cur_model
+        STATE["model_drivers"]["workbuddy"] = "openai"
         if STATE.get("run_id") == rid:
             STATE["fail_hint"] = None
             STATE["status"] = msg
@@ -1642,6 +1674,23 @@ def _lane_drivers_snapshot() -> dict:
                 drv = ""
         out[lane] = drv
     return out
+
+
+def _models_cache_get(target: str, drv_now: str):
+    """取某槽位的模型列表缓存；只认同一个 driver 的缓存，driver 不符返回 None。"""
+    with LOCK:
+        c = MODEL_CACHE.get(target)
+        if not (c and c.get("items") and c.get("driver") == drv_now
+                and time.time() - c.get("at", 0) < MODEL_TTL):
+            return None
+        if drv_now == "openai":
+            cur = upstream.lane_model(target)
+        else:
+            cur = str(c.get("current") or STATE["models"].get(target, "") or "")
+        return {"ok": True, "current": cur, "driver": drv_now,
+                "items": c["items"], "cached": True,
+                "labels": (c.get("labels") or {}) if drv_now == "openai" else {},
+                "configured": bool(c.get("configured")) if drv_now == "openai" else False}
 
 
 def _lane_channels_snapshot(gw=None) -> dict:
@@ -1681,12 +1730,14 @@ def _lane_channels_snapshot(gw=None) -> dict:
                 label = "内置网关"
             else:
                 label = "内置模型（未就绪）"
-        elif lane == "doubao":
+        elif drv == "cdp:doubao":
             label = "豆包桌面端"
             if doubao_ch and ("未就绪" in doubao_ch or "启动中" in doubao_ch):
                 label = doubao_ch
-        else:
+        elif drv == "cdp:workbuddy":
             label = "WorkBuddy 桌面端"
+        else:
+            label = lane
         out[lane] = label
     return out
 
@@ -1775,17 +1826,20 @@ def _write_bind_lane_desktop(rdir: str, sid: str, title: str = "") -> bool:
 
 
 def _session_busy_locked(sid: str, lane: str | None = None) -> str:
-    """V1：会话硬独占。merged 不算占用；返回占用它的 run_id，空闲返回空串。"""
+    """V1：会话硬独占。merged 不算占用；返回占用它的 run_id，空闲返回空串。
+
+    占用按客户端会话本身算，不按槽位名：跨槽选 driver 后，同一客户端会话
+    （例如 WorkBuddy 的某条会话）可能在左槽被选中、却在右槽的 run 里被占用，
+    仍必须判忙。lane 参数仅为兼容旧调用保留，不再用于跳过其它槽位。
+    """
     sid = str(sid or "").strip()
     if not sid:
         return ""
     for rid, rec in RUNS.items():
-        # disputed 仅为旧数据兼容（V2 新写入不产生该状态）
+        # disputed 仅为旧数据兼容（V2 新写入不产生这种状态）
         if rec.get("state") not in ("running", "frozen", "disputed"):
             continue
         for item in load_bind(os.path.join(ROOT, "runs", rid))["lanes"]:
-            if lane and item.get("lane") != lane:
-                continue
             if str(item.get("session_id") or "").strip() == sid:
                 return rid
     return ""
@@ -1952,6 +2006,9 @@ def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
             return False
         STATE.update({
             "run_id": run_id, "turns": turns, "speaker": speaker,
+            # 换 run 后模型必须按新 run 的 driver 重新取：先清空，免得顶部显示上一条 run 的模型
+            "models": {"doubao": "", "workbuddy": ""},
+            "model_drivers": {"doubao": "", "workbuddy": ""},
             "last_output": last_output, "busy": False, "busy_agent": None,
             "busy_since": None, "progress": None, "stopping": False,
             "pending": 0, "auto": False, "auto_rounds": 0,
@@ -1959,6 +2016,7 @@ def _restore_active_run(run_id: str, allow_switch: bool = False) -> bool:
             "auto_fail": {}, "fail_hint": None,
             "status": f"已恢复，run={run_id}",
         })
+        MODEL_CACHE.clear()
     if CORE is not None:
         CORE.store = store
     _ensure_run(run_id, store)
@@ -2208,7 +2266,7 @@ class Worker(threading.Thread):
 
     def _ad(self, name, driver=""):
         driver = driver or driver_for(name)
-        if name == "doubao" and driver == "cdp:doubao":
+        if driver == "cdp:doubao":
             from patchbay import _desk
             now = time.time()
             # 每轮都验端口：桌面端随时可能退出，不能靠 10 秒缓存蒙混过去
@@ -2236,7 +2294,7 @@ class Worker(threading.Thread):
                 with LOCK:
                     MODEL_CACHE.pop(name, None)
         ad = relay.get_adapter(name, driver)
-        if name == "doubao" and driver == "cdp:doubao":
+        if driver == "cdp:doubao":
             with LOCK:
                 if self._desk_up:
                     STATE["doubao_channel"] = f"桌面版 {config.DOUBAO_CDP_PORT}"
@@ -2329,7 +2387,7 @@ class Worker(threading.Thread):
     def on_bind(self, name):
         self.set_status(f"绑定 {name} …")
         driver = self._bound_driver(self.store, name) if self.store else driver_for(name)
-        if name == "doubao" and driver == "cdp:doubao":
+        if driver == "cdp:doubao":
             from patchbay import _desk
             ok, why = _desk.ensure()
             if not ok:
@@ -2337,7 +2395,7 @@ class Worker(threading.Thread):
                     STATE["bound"][name] = {"ok": False, "why": why}
                     STATE["status"] = f"{name}：失败 {why}"
                 return
-            relay.drop_adapter("doubao", driver)   # 换了通道就重建适配器
+            relay.drop_adapter(name, driver)   # 换了通道就重建适配器
         ok, why = self._ad(name, driver).ready()
         with LOCK:
             STATE["bound"][name] = {"ok": ok, "why": why}
@@ -2557,8 +2615,9 @@ class Worker(threading.Thread):
     def on_sessions(self, payload):
         target, ev, box = payload[0], payload[1], payload[2]
         drv = payload[3] if len(payload) > 3 else ""
+        drv = drv or self._driver_for_lane(target)
         try:
-            ad = self._ad(target, drv or self._driver_for_lane(target))
+            ad = self._ad(target, drv)
             # 内置 driver 没有「客户端会话」这个概念：不询问、不拉起、不算绑定失败。
             # 前端拿到 builtin=True 就不该再拿空列表铺红字。
             if not getattr(ad, "has_sessions", True):
@@ -2580,6 +2639,7 @@ class Worker(threading.Thread):
                                           "id": str(box.get("current") or "")}
                 if model:
                     STATE["models"][target] = model
+                    STATE["model_drivers"][target] = drv
         except Exception as e:
             box["error"] = str(e)
             with LOCK:
@@ -2597,19 +2657,36 @@ class Worker(threading.Thread):
             fn_items = getattr(ad, "models", None)
             box["current"] = str(fn_cur() or "") if callable(fn_cur) else ""
             items = list(fn_items() or []) if callable(fn_items) else []
+            labels = {}
+            configured = False
             if drv == "openai":
-                try:
-                    ids = upstream.probe(timeout=1.0)
-                except Exception:
-                    ids = None
-                if ids:
-                    items = ids
+                conf = upstream.configured_models()
+                if conf:
+                    # 主界面顶部的下拉只列配置弹窗里保存的模型清单
+                    items = [m["id"] for m in conf]
+                    labels = {m["id"]: m["name"] for m in conf if m.get("name")}
+                    configured = True
+                else:
+                    try:
+                        ids = upstream.probe(timeout=1.0)
+                    except Exception:
+                        ids = None
+                    if ids:
+                        items = ids
             box["items"] = items
             box["builtin"] = not getattr(ad, "has_sessions", True)
+            box["driver"] = drv
+            if labels:
+                box["labels"] = labels
+            if configured:
+                box["configured"] = True
             with LOCK:
                 if box["current"]:
                     STATE["models"][target] = box["current"]
-                MODEL_CACHE[target] = {"items": box["items"], "at": time.time()}
+                STATE["model_drivers"][target] = drv
+                MODEL_CACHE[target] = {"items": box["items"], "at": time.time(),
+                                       "labels": labels, "configured": configured,
+                                       "driver": drv, "current": box["current"]}
         except Exception as e:
             box["error"] = str(e)
         finally:
@@ -2625,17 +2702,27 @@ class Worker(threading.Thread):
                 if not name:
                     raise RuntimeError("模型名不能为空")
                 ids = None
-                try:
-                    ids = upstream.probe(timeout=1.0)
-                except Exception:
-                    ids = None
+                conf = upstream.configured_models()
+                if conf:
+                    ids = [m["id"] for m in conf]
+                else:
+                    try:
+                        ids = upstream.probe(timeout=1.0)
+                    except Exception:
+                        ids = None
                 if ids and name not in ids:
-                    raise RuntimeError("上游没有这个模型：" + name)
-                if not _save_builtin_model(name):
+                    raise RuntimeError(("模型不在配置清单里：" if conf else "上游没有这个模型：") + name)
+                if not _save_builtin_lane_model(target, name):
                     raise RuntimeError("写入内置模型配置失败")
                 box["current"] = name
                 with LOCK:
+                    # 两槽各选各的：只改这个槽位的当前模型
                     STATE["models"][target] = name
+                    STATE["model_drivers"][target] = "openai"
+                    c = MODEL_CACHE.get(target)
+                    if c is not None:
+                        c["current"] = name
+                        c["driver"] = "openai"
                     STATE["status"] = f"{target} 模型：{name}"
                 return
             fn = getattr(ad, "set_model", None)
@@ -2644,6 +2731,11 @@ class Worker(threading.Thread):
             box["current"] = fn(name)
             with LOCK:
                 STATE["models"][target] = box["current"]
+                STATE["model_drivers"][target] = drv
+                c = MODEL_CACHE.get(target)
+                if c is not None:
+                    c["current"] = box["current"]
+                    c["driver"] = drv
                 STATE["status"] = f"{target} 模型：{box['current']}"
         except Exception as e:
             box["error"] = str(e)
@@ -2717,7 +2809,8 @@ class Worker(threading.Thread):
                         cid = str(c.get("id") or "").strip()
                         if not cid:
                             continue
-                        busy = occ.get("workbuddy:" + cid) or ""
+                        busy = (occ.get("workbuddy:" + cid)
+                                or occ.get("doubao:" + cid) or "")
                         if busy and busy != rid:
                             continue
                         if usable(cid):
@@ -2760,6 +2853,7 @@ class Worker(threading.Thread):
                     "ok": True, "why": "已切到 WorkBuddy 桌面端", "id": sid}
                 MODEL_CACHE.pop("workbuddy", None)
                 STATE["models"]["workbuddy"] = cur_model
+                STATE["model_drivers"]["workbuddy"] = "cdp:workbuddy"
                 if rid and STATE.get("run_id") == rid:
                     STATE["fail_hint"] = None
                     STATE["status"] = msg
@@ -4901,14 +4995,18 @@ def _retry_action(payload, root=None):
             return 409, {"ok": False, "error": "只有内置 driver 的槽位支持换模型"}
         model = str((payload or {}).get("model") or "").strip()
         if not model:
-            try:
-                ids = upstream.probe(timeout=1.0)
-            except Exception:
-                ids = None
+            conf = upstream.configured_models()
+            if conf:
+                ids = [m["id"] for m in conf]
+            else:
+                try:
+                    ids = upstream.probe(timeout=1.0)
+                except Exception:
+                    ids = None
             if ids is None:
                 return 502, {"ok": False, "error": "读取 upstream 模型列表失败",
                              "action": "switch_model"}
-            cur = str(upstream.settings().get("model") or "")
+            cur = upstream.lane_model(lane)
             return 200, {"ok": True, "action": "switch_model",
                          "models": ids, "current": cur}
         if str(raw.get("status") or "") == "ok":
@@ -5092,15 +5190,17 @@ class Handler(BaseHTTPRequestHandler):
             if target not in ("doubao", "workbuddy"):
                 self._json({"error": "unknown target"}, 400)
                 return
+            try:
+                drv_now = _lane_drivers_snapshot().get(target, "") or ""
+            except Exception:
+                drv_now = ""
             refresh = (q.get("refresh") or [""])[0].lower() in ("1", "true", "yes")
             if not refresh:
-                with LOCK:
-                    c = MODEL_CACHE.get(target)
-                    if c and c.get("items") and time.time() - c.get("at", 0) < MODEL_TTL:
-                        self._json({"ok": True,
-                                    "current": STATE["models"].get(target, ""),
-                                    "items": c["items"], "cached": True})
-                        return
+                # 缓存只对“同一个槽位 + 同一个 driver”有效：换了 run/driver 就作废重读
+                got = _models_cache_get(target, drv_now)
+                if got is not None:
+                    self._json(got)
+                    return
             ev = threading.Event()
             box = {}
             CMD.put(("models", (target, ev, box)))
@@ -5113,6 +5213,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True, "current": box.get("current", ""),
                         "items": box.get("items", []), "builtin": bool(box.get("builtin")),
+                        "driver": box.get("driver") or drv_now,
+                        "labels": box.get("labels") or {},
+                        "configured": bool(box.get("configured")),
                         "cached": False})
             return
         if path == "/api/state":
@@ -5166,6 +5269,26 @@ class Handler(BaseHTTPRequestHandler):
                 data["lane_drivers"] = _lane_drivers_snapshot()
             except Exception:
                 data["lane_drivers"] = {}
+            try:
+                # 顶部模型按钮的显示名：只给走内置 harness 的槽位用配置清单里的显示名
+                ld = data.get("lane_drivers") or {}
+                conf = upstream.configured_models()
+                label_map = {m["id"]: (m.get("name") or "") for m in conf}
+                data["model_labels"] = {}
+                dm = dict(data.get("models") or {})
+                for ln in LANE_NAMES:
+                    if ld.get(ln) == "openai":
+                        cur = upstream.lane_model(ln)
+                        data["model_labels"][ln] = label_map.get(cur, "")
+                        dm[ln] = cur
+                    else:
+                        data["model_labels"][ln] = ""
+                        md = (data.get("model_drivers") or {}).get(ln, "")
+                        if md != ld.get(ln):
+                            dm[ln] = ""    # 旧值是别的 driver 的模型：不能当成这个槽的当前模型
+                data["models"] = dm
+            except Exception:
+                data["model_labels"] = {}
             self._json(data)
             return
         if path == "/api/gateway":
@@ -5176,6 +5299,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/builtin/config":
             self._json({"ok": True, **_builtin_config_payload()})
+            return
+        if path == "/api/builtin/models":
+            # 配置弹窗的「获取可用模型」：只读上游 /models，供勾选加入清单
+            items = upstream.available_models(timeout=8.0)
+            if items is None:
+                if not upstream.configured():
+                    self._json({"ok": False, "error": "还没有配置上游地址"}, 400)
+                else:
+                    self._json({"ok": False, "error": "读取上游模型列表失败，请检查上游地址、密钥是否可达"}, 502)
+                return
+            self._json({"ok": True, "items": items})
             return
         if path == "/api/runs":
             self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
@@ -5386,13 +5520,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(e)}, 500)
                 return
             # Patchbay 名为主，harness 名为辅：WB rename 失败只记日志，不回滚
+            # 不写死右槽：哪一槽（driver 为 cdp:workbuddy）绑定了客户端会话就同步哪一槽
             harness = ""
-            wb = next((x for x in load_bind(rdir)["lanes"]
-                       if x["lane"] == "workbuddy"), None)
-            sid = str((wb or {}).get("session_id") or "")
-            if FORK and sid:
+            wb_lane = ""
+            sid = ""
+            for x in load_bind(rdir)["lanes"]:
+                if x.get("driver") == "cdp:workbuddy" and str(x.get("session_id") or ""):
+                    wb_lane = x.get("lane") or ""
+                    sid = str(x.get("session_id") or "")
+                    break
+            if FORK and sid and wb_lane:
                 ev, box = threading.Event(), {}
-                CMD.put(("rename", {"lane": "workbuddy", "sid": sid,
+                CMD.put(("rename", {"lane": wb_lane, "sid": sid,
                                     "title": meta.topic, "ev": ev, "box": box}))
                 if ev.wait(15):
                     harness = "ok" if box.get("ok") else "failed"
@@ -5465,6 +5604,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 code, body = _builtin_config_save(payload)
+                self._json(body, code)
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, 500)
+            return
+        elif path == "/api/tools/config":
+            if role != "boss":
+                self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
+                return
+            try:
+                code, body = _tools_config_save(payload)
                 self._json(body, code)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, 500)
@@ -5557,7 +5706,8 @@ class Handler(BaseHTTPRequestHandler):
             item = {"topic": topic, "bind": payload.get("bind"), "role": role}
             if not FORK:
                 # v1 语义不变：清掉队列里的一切，解除停止状态
-                _drain_queue(None)
+                # （只读查询不是指令，不能在开新话题时被吞掉）
+                _drain_nonpassive_cmd()
                 _reset_pending()
                 CANCEL.clear()
                 CMD.put(("start", item))
@@ -5768,7 +5918,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/new":
             if not FORK:
                 # v1 语义不变：丢掉排队，下一条消息重新开 run
-                _drain_queue(None)
+                # （只读查询不是指令，保留，免得界面在等一个永远不回的响应）
+                _drain_nonpassive_cmd()
                 _reset_pending()
                 CANCEL.clear()
                 CMD.put(("new", {}))
@@ -5950,8 +6101,11 @@ def _recover_watchdog():
             pass
 
 
-def _save_builtin_model(name: str) -> bool:
-    """把内置模型选择写回 patchbay.local.json 的 builtin.model（供模型下拉切换）。"""
+def _save_builtin_lane_model(lane: str, name: str) -> bool:
+    """把某个槽位的模型选择写回 patchbay.local.json 的 builtin.lane_models[lane]。
+
+    两槽各存各的（doubao / workbuddy）；builtin.model 仍是没单独配过的槽位的默认值。
+    """
     try:
         config.LOCAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -5962,12 +6116,17 @@ def _save_builtin_model(name: str) -> bool:
             data = {}
         b = data.get("builtin")
         b = dict(b) if isinstance(b, dict) else {}
-        b["model"] = str(name or "").strip()
+        lm = b.get("lane_models")
+        lm = dict(lm) if isinstance(lm, dict) else {}
+        lm[str(lane)] = str(name or "").strip()
+        b["lane_models"] = lm
         data["builtin"] = b
         config.LOCAL_CONFIG.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         config._LOCAL = data
-        config.BUILTIN_MODEL = str(name or "").strip()
+        cur = dict(getattr(config, "BUILTIN_LANE_MODELS", {}) or {})
+        cur[str(lane)] = str(name or "").strip()
+        config.BUILTIN_LANE_MODELS = cur
         return True
     except Exception:
         return False
@@ -5985,6 +6144,8 @@ def _builtin_config_payload() -> dict:
             "api_key_env": env_name,
             "model": s.get("model", ""),
             "timeout": s.get("timeout", 0),
+            "models": upstream.configured_models(),
+            "lane_models": dict(getattr(config, "BUILTIN_LANE_MODELS", {}) or {}),
             "configured": bool(upstream.configured()),
             "key_set": bool(os.environ.get(env_name)),
             "gateway_on": bool(gateway.enabled()),
@@ -5998,7 +6159,6 @@ def _builtin_config_save(payload: dict):
     payload = payload if isinstance(payload, dict) else {}
     base_url = str(payload.get("base_url") or "").strip().rstrip("/")
     api_key_env = str(payload.get("api_key_env") or "").strip() or "PATCHBAY_LLM_KEY"
-    model = str(payload.get("model") or "").strip()
     try:
         timeout = int(payload.get("timeout") or 900)
     except (TypeError, ValueError):
@@ -6009,6 +6169,69 @@ def _builtin_config_save(payload: dict):
         return 400, {"ok": False, "error": "上游地址需以 http:// 或 https:// 开头"}
     if any(ch.isspace() for ch in base_url):
         return 400, {"ok": False, "error": "上游地址不能包含空白"}
+    old_model = str(getattr(config, "BUILTIN_MODEL", "") or "").strip()
+    models = []
+    if "models" in payload:
+        # 新界面：提交模型清单 [{id, name}]，不提交活动模型（活动模型只由主界面顶部选）
+        raw_models = payload.get("models")
+        if raw_models is None:
+            raw_models = []
+        if not isinstance(raw_models, list):
+            return 400, {"ok": False, "error": "模型清单需为数组"}
+        if len(raw_models) > 200:
+            return 400, {"ok": False, "error": "模型清单最多 200 个"}
+        seen = set()
+        for it in raw_models:
+            if isinstance(it, str):
+                it = {"id": it}
+            if not isinstance(it, dict):
+                return 400, {"ok": False, "error": "模型清单项格式不对"}
+            mid = str(it.get("id") or "").strip()
+            if not mid:
+                continue
+            if len(mid) > 200:
+                return 400, {"ok": False, "error": "模型 ID 过长（最多 200 字符）"}
+            if mid in seen:
+                continue
+            seen.add(mid)
+            name = str(it.get("name") or "").strip()
+            models.append({"id": mid, "name": name[:80]})
+        if "model" in payload:
+            model = str(payload.get("model") or "").strip()
+            if model and model not in seen:
+                return 400, {"ok": False, "error": "当前模型不在模型清单里：" + model}
+        else:
+            # 活动模型保持不变；若它被从清单里删掉了，回落到清单第一个
+            model = old_model
+            if model not in seen:
+                model = models[0]["id"] if models else ""
+    else:
+        # 旧调用（不带 models）：只改活动模型，不动已配置的模型清单；
+        # 清单为空时顶部仍回退到上游探测的完整列表（升级前的行为）。
+        model = str(payload.get("model") or old_model).strip()
+        models = upstream.configured_models()
+        if models and model and model not in {m["id"] for m in models}:
+            models.insert(0, {"id": model, "name": ""})
+    # 两槽各自的活动模型（lane_models）：没单独配的槽位回落 builtin.model
+    lane_models = {}
+    raw_lm = getattr(config, "BUILTIN_LANE_MODELS", None)
+    if isinstance(raw_lm, dict):
+        for ln in ("doubao", "workbuddy"):
+            v = str(raw_lm.get(ln) or "").strip()
+            if v:
+                lane_models[ln] = v
+    if isinstance(payload.get("lane_models"), dict):
+        lane_models = {}
+        for ln in ("doubao", "workbuddy"):
+            v = str(payload["lane_models"].get(ln) or "").strip()
+            if v:
+                lane_models[ln] = v
+    if models:
+        ids = {m["id"] for m in models}
+        # 槽位选的模型被移出清单：清掉该槽位的覆盖，让它回落到仍在清单里的默认模型
+        for ln in list(lane_models):
+            if lane_models[ln] not in ids:
+                lane_models.pop(ln, None)
     try:
         config.LOCAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -6022,6 +6245,8 @@ def _builtin_config_save(payload: dict):
             "api_key_env": api_key_env,
             "model": model,
             "timeout": timeout,
+            "models": models,
+            "lane_models": lane_models,
         }
         config.LOCAL_CONFIG.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -6031,9 +6256,70 @@ def _builtin_config_save(payload: dict):
     config.BUILTIN_BASE_URL = base_url
     config.BUILTIN_KEY_ENV = api_key_env
     config.BUILTIN_MODEL = model
+    config.BUILTIN_MODELS = models
+    config.BUILTIN_LANE_MODELS = lane_models
     config.BUILTIN_TIMEOUT = timeout
+    try:
+        with LOCK:
+            MODEL_CACHE.clear()     # 主界面顶部下拉下次打开就按新清单列
+    except Exception:
+        pass
     threading.Thread(target=_probe_upstream_once, daemon=True).start()
     return 200, {"ok": True, **_builtin_config_payload()}
+
+
+_TOOLS_SEARCH_PROVIDERS = ("", "tavily", "brave", "serpapi", "searxng")
+
+
+def _tools_config_save(payload: dict):
+    """保存网页搜索配置到 patchbay.local.json 的 tools 子对象（只存变量名，不存密钥）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    provider = str(payload.get("search_provider") or "").strip().lower()
+    if provider not in _TOOLS_SEARCH_PROVIDERS:
+        return 400, {"ok": False,
+                     "error": "不支持的搜索服务：可选 tavily / brave / serpapi / searxng，留空表示关闭"}
+    key_env = str(payload.get("search_key_env") or "").strip() or "PATCHBAY_SEARCH_KEY"
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env):
+        return 400, {"ok": False, "error": "密钥环境变量名只能用字母、数字、下划线，且不能以数字开头"}
+    endpoint = str(payload.get("search_endpoint") or "").strip().rstrip("/")
+    if endpoint and (not re.match(r"^https?://", endpoint) or any(ch.isspace() for ch in endpoint)):
+        return 400, {"ok": False,
+                     "error": "搜索服务地址需以 http:// 或 https:// 开头，且不能包含空白"}
+    if provider == "searxng" and not endpoint:
+        return 400, {"ok": False,
+                     "error": "searxng 需要填写搜索服务地址（本机 SearXNG 地址，如 http://127.0.0.1:8888/search）"}
+    try:
+        timeout = int(payload.get("search_timeout") or 15)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "超时需为整数秒"}
+    if timeout <= 0:
+        timeout = 15
+    timeout = min(timeout, 300)
+    try:
+        config.LOCAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(config.LOCAL_CONFIG.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        tools = data.get("tools")
+        tools = dict(tools) if isinstance(tools, dict) else {}
+        tools["search_provider"] = provider
+        tools["search_key_env"] = key_env
+        tools["search_endpoint"] = endpoint
+        tools["search_timeout"] = timeout
+        data["tools"] = tools
+        config.LOCAL_CONFIG.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        config._LOCAL = data
+    except Exception as e:
+        return 500, {"ok": False, "error": f"写入本地配置失败：{e}"}
+    config.TOOLS_SEARCH_PROVIDER = provider
+    config.TOOLS_SEARCH_KEY_ENV = key_env
+    config.TOOLS_SEARCH_ENDPOINT = endpoint
+    config.TOOLS_SEARCH_TIMEOUT = timeout
+    return 200, {"ok": True, **tool_runtime.tools_status()}
 
 
 def _probe_upstream_once():

@@ -20,12 +20,16 @@ from patchbay.store import (  # noqa: E402
 
 
 class _NoBuiltin(unittest.TestCase):
-    """测试隔离：本机 patchbay.local.json 可能真配了 builtin，不能让默认值测试受它影响。"""
+    """测试隔离：本机 patchbay.local.json 可能真配了 builtin 或开着网关，不能让默认值测试受它影响。"""
 
     def setUp(self):
         self._m = mock.patch.object(config, "BUILTIN_BASE_URL", "")
         self._m.start()
         self.addCleanup(self._m.stop)
+        from patchbay import gateway
+        self._m2 = mock.patch.object(gateway, "_CONFIGURED", False)
+        self._m2.start()
+        self.addCleanup(self._m2.stop)
 
 
 class DriverForTest(_NoBuiltin):
@@ -323,6 +327,184 @@ class SameDriverGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             worker._create_session(bind, "")
         self.assertIn("两边都要选会话", str(ctx.exception))
+
+
+class CrossLaneDriverTest(unittest.TestCase):
+    """每槽三选一：左槽可以选 WorkBuddy/内置，右槽可以选豆包/内置；与槽位名解耦。"""
+
+    def setUp(self):
+        from patchbay import relay
+        relay._CACHE.clear()
+        self.addCleanup(relay._CACHE.clear)
+
+    def test_cross_lane_bind_lanes_keeps_explicit_driver(self):
+        lanes = bind_lanes({"lanes": [
+            {"lane": "doubao", "driver": "cdp:workbuddy", "session_id": "w1"},
+            {"lane": "workbuddy", "driver": "cdp:doubao", "session_id": "d1"},
+        ]})
+        got = {x["lane"]: x["driver"] for x in lanes}
+        self.assertEqual(got, {"doubao": "cdp:workbuddy",
+                               "workbuddy": "cdp:doubao"})
+
+    def test_cross_lane_adapters_carry_lane_name(self):
+        from patchbay import relay
+        wb = relay.get_adapter("doubao", "cdp:workbuddy")
+        db = relay.get_adapter("workbuddy", "cdp:doubao")
+        self.assertEqual(wb.name, "doubao")
+        self.assertEqual(db.name, "workbuddy")
+
+    def test_any_driver_on_any_lane_creates_ok(self):
+        import pb_web
+        worker = pb_web.Worker()
+        for left, right in [("cdp:workbuddy", "cdp:doubao"),
+                            ("cdp:doubao", "cdp:workbuddy"),
+                            ("openai", "cdp:workbuddy"),
+                            ("cdp:workbuddy", "openai"),
+                            ("cdp:workbuddy", "cdp:workbuddy")]:
+            sid = lambda lane, drv: "" if drv == "openai" else (lane + "-sid")
+            bind = {"lanes": [
+                {"lane": "doubao", "driver": left,
+                 "session_id": sid("doubao", left)},
+                {"lane": "workbuddy", "driver": right,
+                 "session_id": sid("workbuddy", right)},
+            ]}
+            with mock.patch.object(pb_web, "_session_busy_locked", return_value=""), \
+                 mock.patch.object(worker, "_check_session",
+                                   side_effect=RuntimeError("reached-check")):
+                with self.assertRaisesRegex(RuntimeError, "reached-check"):
+                    worker._create_session(bind, "")
+            # 进入创建前置校验即说明两侧 driver 组合都合法（openai 槽不要求会话）
+            self.assertTrue(True, (left, right))
+
+    def test_both_openai_needs_no_session_and_creates(self):
+        import pb_web
+        import tempfile
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: shutil.rmtree(tmp, True))
+        worker = pb_web.Worker()
+        bind = {"lanes": [
+            {"lane": "doubao", "driver": "openai", "session_id": ""},
+            {"lane": "workbuddy", "driver": "openai", "session_id": ""},
+        ]}
+        old_root = pb_web.ROOT
+        old_state = dict(pb_web.STATE)
+        def restore():
+            pb_web.ROOT = old_root
+            pb_web.STATE.clear(); pb_web.STATE.update(old_state)
+        pb_web.ROOT = tmp
+        self.addCleanup(restore)
+        try:
+            store = worker._create_session(bind, "")
+        except Exception as exc:
+            self.fail(f"openai+openai 应能直接创建，实际失败：{exc}")
+        self.assertTrue(os.path.isdir(store.dir))
+        data = json.load(open(os.path.join(store.dir, "bind.json"), encoding="utf-8"))
+        got = {x["lane"]: x["driver"] for x in data["lanes"]}
+        self.assertEqual(got, {"doubao": "openai", "workbuddy": "openai"})
+
+    def test_cdp_slot_missing_session_still_rejected(self):
+        import pb_web
+        worker = pb_web.Worker()
+        bind = {"lanes": [
+            {"lane": "doubao", "driver": "openai", "session_id": ""},
+            {"lane": "workbuddy", "driver": "cdp:doubao", "session_id": ""},
+        ]}
+        with self.assertRaises(ValueError) as ctx:
+            worker._create_session(bind, "")
+        self.assertIn("两边都要选会话", str(ctx.exception))
+
+
+class AuthoritativeGuardTest(unittest.TestCase):
+    """权威入口守卫：只读查询（列会话/列模型/创建前校验）排队不算「有任务在跑」，也不能被清掉。"""
+
+    def setUp(self):
+        import pb_web
+        self.pb = pb_web
+        self._saved = {
+            "QUEUES": {k: list(v) for k, v in pb_web.QUEUES.items()},
+            "PENDING": dict(pb_web.PENDING),
+            "PENDING_LANES": dict(pb_web.PENDING_LANES),
+            "CREATE_ACTIVE": pb_web.CREATE_ACTIVE,
+            "LANE_OCCUPY": dict(pb_web.LANE_OCCUPY),
+            "LANE_PATCH": dict(pb_web.LANE_PATCH),
+            "RUNS": dict(pb_web.RUNS),
+        }
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        p = self.pb
+        for name in ("QUEUES", "PENDING", "PENDING_LANES", "LANE_OCCUPY", "LANE_PATCH", "RUNS"):
+            obj = getattr(p, name)
+            obj.clear(); obj.update(self._saved[name])
+        p.CREATE_ACTIVE = self._saved["CREATE_ACTIVE"]
+
+    def _set(self, **kw):
+        for k, v in kw.items():
+            obj = getattr(self.pb, k)
+            if isinstance(obj, dict):
+                obj.clear(); obj.update(v)
+            else:
+                setattr(self.pb, k, v)
+
+    def test_passive_queries_in_queue_do_not_block(self):
+        p = self.pb
+        ev = {"ev": None}
+        with mock.patch.object(p, "FORK", True):
+            self._set(QUEUES={"control": [], "doubao": [("sessions", ev), ("session_check", {})],
+                              "workbuddy": [("models", ev)]},
+                      LANE_OCCUPY={"doubao": 0, "workbuddy": 0},
+                      LANE_PATCH={"doubao": 0, "workbuddy": 0}, RUNS={}, CREATE_ACTIVE=False)
+            blocked = p._authoritative_block("", None)
+            self.assertFalse(blocked, "只读查询排队不应判 runs_active")
+            # 只读查询必须还在队列里，不能被清掉
+            kinds = [k for k, _ in p.QUEUES["doubao"]]
+            self.assertEqual(kinds, ["sessions", "session_check"])
+            self.assertEqual([k for k, _ in p.QUEUES["workbuddy"]], ["models"])
+            self.assertEqual(p.QUEUES["control"], [])
+
+    def test_real_directive_or_busy_lane_still_blocks(self):
+        p = self.pb
+        with mock.patch.object(p, "FORK", True):
+            self._set(QUEUES={"control": [], "doubao": [], "workbuddy": [("ask", {"run_id": "r"})]},
+                      LANE_OCCUPY={"doubao": 0, "workbuddy": 0},
+                      LANE_PATCH={"doubao": 0, "workbuddy": 0}, RUNS={}, CREATE_ACTIVE=False)
+            self.assertTrue(p._authoritative_block("", None))
+            self._set(QUEUES={"control": [], "doubao": [], "workbuddy": []},
+                      LANE_OCCUPY={"doubao": 0, "workbuddy": 1}, RUNS={})
+            self.assertTrue(p._authoritative_block("", None))
+            self._set(LANE_OCCUPY={"doubao": 0, "workbuddy": 0},
+                      RUNS={"r1": {"busy": True, "lanes": {}}})
+            self.assertTrue(p._authoritative_block("", None))
+
+    def test_control_directive_still_blocks_but_pending_query_survives(self):
+        p = self.pb
+        with mock.patch.object(p, "FORK", True):
+            self._set(QUEUES={"control": [("next", {"run_id": "r"})],
+                              "doubao": [("sessions", None)], "workbuddy": []},
+                      LANE_OCCUPY={"doubao": 0, "workbuddy": 0},
+                      LANE_PATCH={"doubao": 0, "workbuddy": 0}, RUNS={}, CREATE_ACTIVE=False)
+            self.assertTrue(p._authoritative_block("", None))
+            self.assertEqual([k for k, _ in p.QUEUES["doubao"]], ["sessions"])
+
+    def test_legacy_cmd_drain_keeps_passive_queries(self):
+        p = self.pb
+        keep = [("sessions", ("a", 1, {})), ("models", ("b", 2, {}))]
+        old_cmd = p.CMD
+        try:
+            import queue as _q
+            p.CMD = _q.Queue()
+            p.CMD.put(("ask", {"run_id": "r"}))
+            for item in keep:
+                p.CMD.put(item)
+            p._drain_nonpassive_cmd()
+            left = []
+            while not p.CMD.empty():
+                left.append(p.CMD.get_nowait())
+            self.assertEqual([k for k, _ in left], ["sessions", "models"])
+            self.assertEqual([k for k, _ in left], [k for k, _ in keep])
+        finally:
+            p.CMD = old_cmd
 
 
 if __name__ == "__main__":

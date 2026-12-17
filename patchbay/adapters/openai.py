@@ -84,15 +84,15 @@ class OpenAIAdapter(Adapter):
         s = upstream.settings()
         if not s["base_url"]:
             return False, "内置模型未配置：缺少 builtin.base_url"
-        if not s["model"]:
-            return False, "内置模型未配置：缺少 builtin.model"
+        if not upstream.lane_model(self.name):
+            return False, "内置模型未配置：缺少模型（builtin.model / builtin.lane_models）"
         return True, "ok"
 
     def current_model(self):
-        return upstream.settings()["model"]
+        return upstream.lane_model(self.name)
 
     def models(self):
-        model = upstream.settings()["model"]
+        model = upstream.lane_model(self.name)
         return [model] if model else []
 
     # ---------- 工具 ----------
@@ -153,7 +153,7 @@ class OpenAIAdapter(Adapter):
         prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
         cfg = upstream.settings()
         base_url = cfg["base_url"]
-        model = str(model or "").strip() or cfg["model"]
+        model = str(model or "").strip() or upstream.lane_model(self.name)
         timeout = int(timeout or self.default_timeout or cfg.get("timeout") or 900)
         usage = {"prompt_chars": prompt_chars}
 

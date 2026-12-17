@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from .guard import Workspace, truncate
@@ -222,6 +223,19 @@ def tools_status() -> dict:
             "approval_timeout": int(getattr(config, "TOOLS_APPROVAL_TIMEOUT", 300) or 300),
             "readonly_tools": list(READONLY_TOOLS),
             "approval_tools": ["write", "edit", "shell"],
+            "web": {
+                "fetch": True,
+                "search": {
+                    "provider": str(getattr(config, "TOOLS_SEARCH_PROVIDER", "") or ""),
+                    "key_env": str(getattr(config, "TOOLS_SEARCH_KEY_ENV", "")
+                                   or "PATCHBAY_SEARCH_KEY"),
+                    "key_set": bool(os.environ.get(
+                        str(getattr(config, "TOOLS_SEARCH_KEY_ENV", "")
+                            or "PATCHBAY_SEARCH_KEY"))),
+                    "endpoint": str(getattr(config, "TOOLS_SEARCH_ENDPOINT", "") or ""),
+                    "timeout": int(getattr(config, "TOOLS_SEARCH_TIMEOUT", 15) or 15),
+                },
+            },
         }
     except Exception as exc:
         return {"enabled": False, "error": str(exc)}

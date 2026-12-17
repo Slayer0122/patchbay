@@ -102,11 +102,15 @@ class _StubServer:
 
 class _BaseHTTPTest(unittest.TestCase):
     def setUp(self):
+        from patchbay import gateway
         self._patches = [
             mock.patch.object(config, "BUILTIN_BASE_URL", ""),
             mock.patch.object(config, "BUILTIN_MODEL", "test-model"),
+            mock.patch.object(config, "BUILTIN_LANE_MODELS", {}),
             mock.patch.object(config, "BUILTIN_KEY_ENV", "PATCHBAY_TEST_KEY"),
             mock.patch.object(config, "BUILTIN_TIMEOUT", 10),
+            mock.patch.object(config, "GATEWAY_ENABLED", False),
+            mock.patch.object(gateway, "_CONFIGURED", False),
         ]
         for p in self._patches:
             p.start()
@@ -644,3 +648,19 @@ class CtxWiringTest(unittest.TestCase):
         self.worker._ask_now("doubao", "问", store=self.store)
         self.assertFalse(os.path.exists(
             os.path.join(self.store.dir, "ctx", "left.jsonl")))
+
+    def test_direct_mention_turn_works_on_builtin_lane(self):
+        """@ 直连在内置 harness（openai）槽位同样生效：直连轮次照常写 ctx。"""
+        adapter = self.Fake([self._ok_turn("直连回复")])
+        self.worker._ad = lambda name, driver="": adapter
+        turn = self.worker._ask_now("workbuddy", "只问小陈", store=self.store, direct=True)
+        self.assertEqual(turn.status, "ok")
+        self.assertEqual(turn.output, "直连回复")
+        self.assertTrue((turn.extra or {}).get("direct"))
+        recs = self._ctx_records()
+        self.assertTrue(any(r.get("t") == "msg" and r.get("role") == "user"
+                            and "只问小陈" in str(r.get("content") or "")
+                            for r in recs if isinstance(r, dict)))
+        self.assertTrue(any(r.get("t") == "msg" and r.get("role") == "assistant"
+                            and "直连回复" in str(r.get("content") or "")
+                            for r in recs if isinstance(r, dict)))

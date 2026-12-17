@@ -149,9 +149,10 @@ class LocalToolsTest(_TmpWs):
         r = self._call("nope")
         self.assertFalse(r["ok"])
 
-    def test_tool_defs_have_six(self):
+    def test_tool_defs_names(self):
         names = [d["function"]["name"] for d in TOOL_DEFS]
-        self.assertEqual(names, ["read", "glob", "grep", "write", "edit", "shell"])
+        self.assertEqual(names, ["read", "glob", "grep", "write", "edit", "shell",
+                                 "web_fetch", "web_search"])
 
 
 def _call(name, args=None, cid="c1"):
@@ -298,6 +299,8 @@ class AdapterProtocolTest(unittest.TestCase):
         self.p.start(); self.addCleanup(self.p.stop)
         self.pm = mock.patch.object(config, "BUILTIN_MODEL", "m")
         self.pm.start(); self.addCleanup(self.pm.stop)
+        self.pl = mock.patch.object(config, "BUILTIN_LANE_MODELS", {})
+        self.pl.start(); self.addCleanup(self.pl.stop)
 
     def test_tool_calls_only_is_not_empty_error(self):
         class Resp:
@@ -321,7 +324,7 @@ class AdapterProtocolTest(unittest.TestCase):
         self.assertEqual(res["status"], "ok")
         self.assertEqual(res["tool_calls"][0]["function"]["name"], "read")
         self.assertEqual(json.loads(res["tool_calls"][0]["function"]["arguments"]), {"path": "a.txt"})
-        self.assertEqual(len(captured["body"]["tools"]), 6)
+        self.assertEqual(len(captured["body"]["tools"]), 8)
         self.assertIn("tools", captured["body"])
 
     def test_no_tools_key_when_tools_none(self):
@@ -341,7 +344,8 @@ class AdapterProtocolTest(unittest.TestCase):
 
     def test_tools_status(self):
         st = tools_status()
-        self.assertIn("enabled", st); self.assertEqual(st["readonly_tools"], ["read", "glob", "grep"])
+        self.assertIn("enabled", st)
+        self.assertEqual(st["readonly_tools"], ["read", "glob", "grep", "web_fetch", "web_search"])
 
 
 class AskNowToolsTest(unittest.TestCase):

@@ -34,7 +34,8 @@ Patchbay 内置了一份反代网关内核（开源 [cty1735/wb-proxy](https://g
 - `builtin` 的 `openai` driver 在网关启用、且未显式配置其他 `builtin.base_url` 时，
   自动使用内置网关地址 `http://127.0.0.1:<port>/v1`；若用户显式配了外部 `base_url`，仍用外部配置。
 - 网关的 `/v1/models` 提供模型清单（本次实测在空账号池下已有 33 个条目，含 `route/*` 路由模型与
-  WorkBuddy/Qoder/Trae 的模型名）；前端/设置里可把它作为 `builtin.model` 的候选来源。
+  WorkBuddy/Qoder/Trae 的模型名）；在「更多 → 配置 → 第三方模型」里点「获取可用模型」即可从上游读取并勾选
+  加入内置 harness 的模型清单，主界面顶部两槽各自从这份清单里选当前模型。
 - 网关面板默认密码 `admin`（内核默认）。内置使用时建议用户在面板里改密码；Patchbay 不代改。
 
 ## 给前端的后端支撑（接口/字段）
@@ -42,7 +43,7 @@ Patchbay 内置了一份反代网关内核（开源 [cty1735/wb-proxy](https://g
 - `GET /api/state` → `gateway` 对象：
   `enabled / running / owned / kind(disabled|embedded|external|stopped|failed) / port / url / panel_url / pid / started_at / accounts / accounts_ready / providers / error / log`
 - `GET /api/gateway`：同上快照。
-- `POST /api/gateway/toggle`：`{"enabled": true|false}`（不带则取反；仅本机老板可调）。
+- `POST /api/gateway/toggle`：`{"enabled": true|false}`（不带则取反；仅本机 UI 可调）。
   返回 `{"ok": true, "gateway": {...}}`；启动失败返回 502 和错误信息。
 - `gateway_core` 自带 Web 管理面板（`panel_url`），前端可在设置里给一个「打开网关面板」入口（新标签页）。
 
@@ -54,10 +55,10 @@ Patchbay 内置了一份反代网关内核（开源 [cty1735/wb-proxy](https://g
 
 ## 能力边界：工具集（M1 / M2 已实现，默认关闭）
 
-> 更新（2026-12-17）：工具集 **M1 / M2 已实现，默认关闭**；在 `patchbay.local.json` 的 `tools` 子对象里设
-> `"enabled": true` 后，内置模型（`openai` driver）可以调用本地只读工具 `read` / `glob` / `grep`，
-> 以及需要用户审批的 `write` / `edit` / `shell`。未开启时行为与纯文本版本完全一致。
-> MCP（M3）与 Skills（M4）尚未实现，见 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md)。
+> 更新（2026-12-17）：工具集 **M1 / M2 与网页工具已实现，默认关闭**；在 `patchbay.local.json` 的 `tools` 子对象里设
+> `"enabled": true` 后，内置模型（`openai` driver）可以调用本地只读工具 `read` / `glob` / `grep`、
+> 网页工具 `web_fetch` / `web_search`，以及需要用户审批的 `write` / `edit` / `shell`。未开启时行为与纯文本版本完全一致。
+> MCP（M3）与 Skills（M4）尚未实现。
 
 - 网关仍是模型反向代理，只转发模型请求/响应，不提供也不执行工具；工具的定义、审批与执行都在 Patchbay 本地完成。
 - 工具循环只在 `openai` 驱动的槽位生效（CDP 槽位由桌面客户端自带工具负责）；`quiet` 的复盘/互评回合不启用。
@@ -65,4 +66,5 @@ Patchbay 内置了一份反代网关内核（开源 [cty1735/wb-proxy](https://g
   可改成 `"auto"`（自动放行）或 `"deny"`（一律拒绝）。
 - 工具只能访问 `tools.workspace` 配置的目录（默认仓库根）；越界路径、符号链接逃逸、UNC 路径都会被拒绝。
 - 工具调用轨迹记在最终回答那一轮的 `extra.tool_trace` 里（界面显示为几行小字）；中间的工具消息不写入上下文真源（ctx）。
-- 当前是 M1/M2；`web_search` / `web_fetch` 等内置网页工具不在本阶段，后续阶段才考虑。MCP、Skills 同样留待后续。
+- `web_fetch` 抓取公开网页正文；`web_search` 联网搜索（在「更多 → 配置 → 网页搜索」里选择搜索服务并设置密钥环境变量，
+  未配置时返回可读提示）；两者自动放行，返回内容按不可信外部数据处理。MCP、Skills 同样留待后续。

@@ -8,6 +8,14 @@
   "workbuddy_cdp_port": 9223,
   "edge_cdp_port": 9222,
   "leader_label": "组长（Codex）",
+  "builtin": {
+    "base_url": "",
+    "api_key_env": "PATCHBAY_LLM_KEY",
+    "model": "",
+    "timeout": 900,
+    "models": [],
+    "lane_models": {}
+  },
   "gateway": {
     "enabled": false,
     "port": 8788,
@@ -19,6 +27,10 @@
     "workspace": ".",
     "max_rounds": 20,
     "shell_timeout": 120,
-    "approval_timeout": 300
+    "approval_timeout": 300,
+    "search_provider": "",
+    "search_endpoint": "",
+    "search_key_env": "PATCHBAY_SEARCH_KEY",
+    "search_timeout": 15
   }
 }

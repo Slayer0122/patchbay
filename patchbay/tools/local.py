@@ -15,6 +15,7 @@ import sys
 import time
 
 from .guard import MAX_RESULT_CHARS, Workspace, truncate
+from .web import WEB_TOOL_DEFS, call_web_tool
 
 MAX_READ_LINES = 500
 MAX_GLOB_RESULTS = 200
@@ -24,7 +25,8 @@ _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
               ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 
 # 只读工具自动放行；写/改/执行工具按审批策略处理（tools.approval）。
-READONLY_TOOLS = ("read", "glob", "grep")
+# web_fetch / web_search 也属只读（纯外部查询，不写本机文件）；内容按不可信数据处理。
+READONLY_TOOLS = ("read", "glob", "grep", "web_fetch", "web_search")
 NEEDS_APPROVAL_TOOLS = ("write", "edit", "shell")
 
 TOOL_DEFS = [
@@ -125,6 +127,9 @@ TOOL_DEFS = [
         },
     },
 ]
+
+
+TOOL_DEFS = TOOL_DEFS + list(WEB_TOOL_DEFS)
 
 
 def _ok(data) -> str:
@@ -363,6 +368,9 @@ def call_tool(ws: Workspace, name: str, args: dict, *,
             return _edit(ws, args)
         if name == "shell":
             return _shell(ws, args, timeout=shell_timeout)
+        web = call_web_tool(name, args)
+        if web is not None:
+            return web
         return _err(f"未知工具：{name}")
     except PermissionError as exc:
         return _err(str(exc))

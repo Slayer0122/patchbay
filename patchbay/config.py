@@ -138,6 +138,29 @@ BUILTIN_MODEL = str(_value("model", "PB_BUILTIN_MODEL", "", section="builtin")
 BUILTIN_TIMEOUT = _int("timeout", "PB_BUILTIN_TIMEOUT", 900, section="builtin")
 if not _value("timeout", "PB_BUILTIN_TIMEOUT", "", section="builtin"):
     BUILTIN_TIMEOUT = _int("builtin_timeout", "PB_BUILTIN_TIMEOUT", BUILTIN_TIMEOUT)
+# 模型清单：[{"id": "...", "name": "显示名（可空）"}]。精简版只存 id 与显示名；
+# 主界面顶部的模型下拉只从这份清单里选。旧配置没有 models（空）时保持旧行为：
+# 顶部回退到上游探测的完整列表；在配置弹窗保存一份清单后才只列清单里的模型。
+BUILTIN_MODELS = []
+for _m in ((_LOCAL.get("builtin") or {}).get("models")
+           if isinstance(_LOCAL.get("builtin"), dict) else []) or []:
+    if isinstance(_m, str):
+        _m = {"id": _m}
+    if isinstance(_m, dict) and str(_m.get("id") or "").strip():
+        BUILTIN_MODELS.append({"id": str(_m["id"]).strip(),
+                               "name": str(_m.get("name") or "").strip()})
+if not BUILTIN_MODEL and BUILTIN_MODELS:
+    BUILTIN_MODEL = BUILTIN_MODELS[0]["id"]
+# 两槽各自的活动模型：{"doubao": "...", "workbuddy": "..."}（只有走内置 harness 的槽位用）。
+# 没有配的槽位回落到 builtin.model；旧配置没有这个对象时两槽都回落到 builtin.model。
+BUILTIN_LANE_MODELS = {}
+_builtin_sec = _LOCAL.get("builtin") if isinstance(_LOCAL.get("builtin"), dict) else {}
+_raw_lane_models = _builtin_sec.get("lane_models") if isinstance(
+    _builtin_sec.get("lane_models"), dict) else {}
+for _ln in ("doubao", "workbuddy"):
+    _mv = str(_raw_lane_models.get(_ln) or "").strip()
+    if _mv:
+        BUILTIN_LANE_MODELS[_ln] = _mv
 
 # ---------- 内置反代网关（可选，默认关闭；SPEC §6.7） ----------
 # patchbay.local.json 的 "gateway" 子对象，或 PB_GATEWAY_* 环境变量：
@@ -165,6 +188,18 @@ TOOLS_MAX_ROUNDS = _int("max_rounds", "PB_TOOLS_MAX_ROUNDS", 20, section="tools"
 TOOLS_SHELL_TIMEOUT = _int("shell_timeout", "PB_TOOLS_SHELL_TIMEOUT", 120, section="tools")
 TOOLS_APPROVAL_TIMEOUT = _int("approval_timeout", "PB_TOOLS_APPROVAL_TIMEOUT", 300,
                               section="tools")
+# 联网搜索（web_search）：provider / 搜索服务地址 / 存放 API key 的环境变量名
+#   {"tools": {"search_provider": "tavily", "search_key_env": "PATCHBAY_SEARCH_KEY",
+#              "search_endpoint": "", "search_timeout": 15}}
+TOOLS_SEARCH_PROVIDER = str(_value("search_provider", "PB_TOOLS_SEARCH_PROVIDER", "",
+                                   section="tools") or "").strip().lower()
+TOOLS_SEARCH_ENDPOINT = str(_value("search_endpoint", "PB_TOOLS_SEARCH_ENDPOINT", "",
+                                   section="tools") or "").strip()
+TOOLS_SEARCH_KEY_ENV = str(_value("search_key_env", "PB_TOOLS_SEARCH_KEY_ENV",
+                                  "PATCHBAY_SEARCH_KEY", section="tools")
+                           or "PATCHBAY_SEARCH_KEY").strip()
+TOOLS_SEARCH_TIMEOUT = _int("search_timeout", "PB_TOOLS_SEARCH_TIMEOUT", 15,
+                            section="tools")
 
 # ---------- runs/ 保留策略（SPEC §4.7；只提示与手动清理，不自动删） ----------
 RUNS_KEEP_DAYS = _int("runs_keep_days", "PB_RUNS_KEEP_DAYS", 90)

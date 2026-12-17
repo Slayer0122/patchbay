@@ -128,6 +128,80 @@ def probe(base_url: str = "", timeout: float = 1.0, env_name: str = ""):
     return out
 
 
+def configured_models():
+    """已配置的模型清单 [{"id", "name"}]（规范化、去重）。
+
+    优先读 config.BUILTIN_MODELS（patchbay.local.json 的 builtin.models）。
+    清单为空（旧配置没配过清单）时返回 []，调用方回退到上游探测的完整列表。
+    清单非空时当前活动模型必须出现在里面：若没有它（外部改写），把它补到最前面，
+    免得下拉里看不到当前值。
+    """
+    raw = getattr(config, "BUILTIN_MODELS", None) or []
+    out = []
+    seen = set()
+    if isinstance(raw, list):
+        for it in raw:
+            if isinstance(it, str):
+                it = {"id": it}
+            if not isinstance(it, dict):
+                continue
+            mid = str(it.get("id") or "").strip()
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            out.append({"id": mid, "name": str(it.get("name") or "").strip()})
+    cur = str(getattr(config, "BUILTIN_MODEL", "") or "").strip()
+    if out and cur and cur not in seen:
+        out.insert(0, {"id": cur, "name": ""})
+    return out
+
+
+def lane_model(lane: str) -> str:
+    """某个槽位当前生效的模型：builtin.lane_models[lane] 优先，没有则回落 builtin.model。"""
+    lm = getattr(config, "BUILTIN_LANE_MODELS", None)
+    if isinstance(lm, dict):
+        m = str(lm.get(str(lane or "")) or "").strip()
+        if m:
+            return m
+    return settings()["model"]
+
+
+def available_models(timeout: float = 8.0):
+    """「获取可用模型」：GET {base_url}/models，返回 [{"id", "name"}]；失败 None。
+
+    与启动探测 probe() 的区别：超时更长、带回上游给的显示名（没有则空串），
+    供配置弹窗勾选加入模型清单。只读，不改任何配置。
+    """
+    url = models_url()
+    if not url:
+        return None
+    try:
+        resp = requests.get(url, headers=auth_headers(), timeout=timeout)
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        data = resp.json()
+    except Exception:
+        return None
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    out = []
+    seen = set()
+    for it in items:
+        if isinstance(it, dict) and it.get("id"):
+            mid = str(it["id"])
+            if mid in seen:
+                continue
+            seen.add(mid)
+            name = it.get("name")
+            name = name.strip() if isinstance(name, str) else ""
+            out.append({"id": mid, "name": "" if name == mid else name})
+        elif isinstance(it, str) and it and it not in seen:
+            seen.add(it)
+            out.append({"id": it, "name": ""})
+    return out
+
+
 def looks_too_long(text: str) -> bool:
     low = str(text or "").lower()
     return any(w in low for w in TOO_LONG_WORDS)

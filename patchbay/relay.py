@@ -129,6 +129,13 @@ def get_adapter(name: str, driver: str = ""):
         ad = WorkBuddyAdapter()
     else:
         raise ValueError(f"未知 driver：{driver}")
+    # 槽位名（左/右 · 小林/小陈）跟位置走，不跟 driver 走：
+    # 右槽选豆包桌面端、左槽选 WorkBuddy 桌面端时，适配器产出的回合必须归到当前槽位，
+    # 否则存盘/上下文会写错 lane。只有 openai 之前按 name 传了槽位。
+    try:
+        ad.name = name
+    except Exception:
+        pass
     _CACHE[key] = ad
     return ad
 

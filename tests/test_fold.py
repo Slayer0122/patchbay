@@ -275,7 +275,8 @@ class FoldTest(_Case):
 
     def test_switch_model_lists_and_queues_with_override(self):
         raw, _, _ = self._setup_failed_turn()
-        with mock.patch.object(pb_web.upstream, "probe",
+        with mock.patch.object(pb_web.upstream, "configured_models", return_value=[]), \
+             mock.patch.object(pb_web.upstream, "probe",
                                return_value=["m-a", "m-b"]) as probe:
             code, body = pb_web._retry_action(
                 {"run_id": self.store.run_id, "turn_id": raw.id,
