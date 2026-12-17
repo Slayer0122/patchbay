@@ -263,6 +263,9 @@ class Adapter:
 - `driver` 取值三种：`cdp:doubao` / `cdp:workbuddy` / `openai`。
 - **老档案没有 `driver` 字段 → 按位置推断默认值**（左 `cdp:doubao`、右 `cdp:workbuddy`），
   **不迁移、不改写老文件**。这样现有 `runs/` 全部能打开，行为与改造前完全一致（A1 的判据）。
+  这里**固定按位置默认**，不受 `builtin`/网关配置影响（`load_bind` 读回时用 `honor_config=False`）：
+  旧 CDP run 没有 ctx，如果因为后来配了内置模型就把它切成 `openai`，`build_view` 会从空开始、
+  看起来像失忆。要改用内置模型，只能新建会话时选 `openai`（或显式另做迁移，不在本版范围）。
 - `driver` **创建后不可改**。改它等于换记忆，上下文全丢。UI 只读展示，不给编辑入口。
 
 **`get_adapter` 的签名必须变**（这是唯一一个「改了但名字没改」的地方）：
@@ -1054,9 +1057,12 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
    这条修的是存量 bug（A17 就是验它），不依赖网关，可单独落地。
 4. **「默认先启动网关」**：不存在「启动网关」这个动作——patchbay 不托管网关（§1 第 5 条、§9）。
    老板原话的字面意思应理解为「**配了内置 harness 就默认用它，不用每场再点一次**」。
-   处理：`bind.json` 里 driver 缺失时，**如果 `builtin.base_url` 已配且原位置是右槽**，
-   右槽默认给 `openai`（左槽仍默认 `cdp:doubao`）。这条是唯一一处「配置影响默认 driver」的地方，
-   写在这里备查。
+   处理：**只对新建会话的输入**（bind 里 driver 缺失且还没落盘）：如果 `builtin.base_url` 已配
+   （或内置网关启用）且原位置是右槽，右槽默认给 `openai`（左槽仍默认 `cdp:doubao`）。
+   这条是唯一一处「配置影响默认 driver」的地方，写在这里备查。
+   **已落盘的旧档案（v1.0.3 的 `bind.json` 没有 `driver`）读回时固定按位置默认**
+   （`load_bind` 传 `honor_config=False`）：不会因为后来配了 builtin/网关而把旧 CDP 会话
+   自动切成 `openai`。旧 run 没有 `ctx/`，切 driver 会从空视图开始（失忆）。
 
 **备案（只记录，不实现）**：网关不可用时**二次拉起 WB 客户端**回落到 CDP。
 这是老板说的「六号」备选方案。**第一版不做**，理由：回落意味着两套 driver 之间的上下文不连续
@@ -1224,7 +1230,9 @@ run 首条 ctx 记录落 `key_env`，后续轮次读它。
   槽位解耦后含义变成「左槽且左槽用 `cdp:doubao`」，不改就会在左槽选了 WB 时仍空转探豆包端口（§3.2）。
 - **默认行为**：
   - 未配 `builtin` → 左 `cdp:doubao`、右 `cdp:workbuddy`（= 改造前，A1 判据）。
-  - 已配 `builtin` → 右槽默认 `openai`，左槽仍 `cdp:doubao`（§6.6 第 4 条）。
+  - 已配 `builtin` → 新建会话时右槽默认 `openai`，左槽仍 `cdp:doubao`（§6.6 第 4 条）。
+  - **已落盘的旧档案**（缺 `driver`）读回固定按位置默认（左 `cdp:doubao`、右 `cdp:workbuddy`），
+    不随当前 builtin/网关配置切换（§3.5）。
   - 无论哪种，用户建会话时都能改；**建完不可改**（§3.5）。
 - **验收底线**：§5.5 的 S1–S3 三条断言全过，不允许出现「看起来成功、内容为空或还是上一轮」的静默失败。
   S2/S3 按 §5.5 v2.3 的写法（失败轮不写 assistant 消息、`send_text` 取 `prompt`、出口可点）。

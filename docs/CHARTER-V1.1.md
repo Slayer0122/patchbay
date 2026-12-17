@@ -62,7 +62,7 @@ Patchbay v1.0.3 的能力是「让豆包桌面端与 WorkBuddy 桌面端轮流�
 | 工作包 | 具体改动 | 交付状态 |
 |---|---|---|
 | A1 驱动与能力分层 | 新增 `openai` driver（`patchbay/adapters/openai.py`）；适配器声明 `kind` / `has_sessions` / `can_recover`；`relay.get_adapter(name, driver)` 按 `(name, driver)` 缓存；缺少会话能力的槽位跳过会话检查、不拉起 CDP 客户端；`_wb.ensure` 默认 `allow_kill=False`，不再杀掉用户正在运行的 WorkBuddy | 已实现 |
-| A2 槽位与 driver 解耦 | `bind.json` 每条 lane 记录 `driver`（`cdp:doubao` / `cdp:workbuddy` / `openai`），缺失时按位置默认；两槽可任意组合，也允许同 driver；同 driver 按全局 driver 锁串行，同 run 两槽不能共用同一 `session_id`；旧档案不迁移、不改写；未配 `builtin` 默认不变 | 已实现 |
+| A2 槽位与 driver 解耦 | `bind.json` 每条 lane 记录 `driver`（`cdp:doubao` / `cdp:workbuddy` / `openai`）；新建会话输入缺 driver 时按位置默认（已配 builtin 时右槽默认 `openai`），已落盘的旧档案缺 driver 读回固定按位置默认（`cdp:*`），不随 builtin/网关配置切换；两槽可任意组合，也允许同 driver；同 driver 按全局 driver 锁串行，同 run 两槽不能共用同一 `session_id`；旧档案不迁移、不改写；未配 `builtin` 默认不变 | 已实现 |
 | A3 上下文真源 ctx | 新增 `patchbay/ctx.py`：`runs/<run_id>/ctx/left.jsonl` / `right.jsonl`（按位置命名），append-only；记录类型 `run` / `sys` / `msg` / `fold` / `unfold` / `fork`；`build_view()` 纯函数（C1 字节稳定 / C2 压缩可逆 / C3 只追加）；fork 前缀复制；失败轮不写 assistant 行，通知永远不进 ctx | 已实现 |
 | A4 失败状态化与决策 | 新增 `Turn.layer`；`error_kind_of` / `layer_of` 兜底；新增 `patchbay/decide.py`：`plan()`（纯函数，`recover/retry/ask_user/stop/ignore` 五动作、固定五键）、`plan_safe()`、`breaker_limit()`、`retry_target()`；`plan()` 异常时降级为 `ask_user`；熔断按层分级，`auto_stop.reason` 带 layer/kind；取消归 `user/cancelled`，不计熔断；空内容/空成功判 `upstream/server_error`；失败轮写 `extra.incomplete` 元数据，成功轮清除 | 已实现 |
 | A5 失败出口与重试分叉 | CDP：capture 失败（timeout / extract_failed）先自动补抓，补到改判 `ok` 并清 `incomplete`，期间界面显示「正在重新读取页面…（最多 8 秒）」；`client_unavailable` 先 `ready()` 拉起再重试，失败给 `ask_user`。openai：按 1s/2s/4s 退避重试，429 处理，`too_long` 不自动重试；`retry_turn` 按 driver 分叉（CDP `recover`、openai 真重发 `resend`）；失败接力取原 turn.prompt，不拿旧输出顶替 | 已实现 |
@@ -105,7 +105,7 @@ Patchbay v1.0.3 的能力是「让豆包桌面端与 WorkBuddy 桌面端轮流�
 - 不设上下文长度上限或预算保护；超限交给上游报错，再由用户选择 `switch_model` 或 `fold_now`。
 - 不实现记忆系统（Provider/召回/推理）、不做 RAG/向量库、不做第三条 lane、不做跨机分布式、不做全自动多 agent 蜂群。
 - 不将反代网关做成默认开启或 LAN/公网服务；不代用户登录/签到/管账号；不保证第三方上游接口长期可用。
-- 不修改旧 run 的历史绑定与 driver（老档案按位置默认推断，不迁移、不改写）。
+- 不修改旧 run 的历史绑定与 driver；旧档案缺 driver 读回固定按位置默认（`cdp:*`），不因后来配置 builtin 或启用网关而切到 `openai`（不迁移、不改写旧文件；如需用内置模型请新建会话）。
 - 不改 v1.0.3 的 Release 与安装包；本版本不开放下载，只以 Beta 预览存在。
 - 前端界面（新建时 driver 选择、内置模型/网关设置面板、失败 UI 细化、runs 清理页等）由前端负责人实现；后端只交付接口、字段与交接说明。
 - 不承诺替代 CDP 客户端自身的上下文或模型管理能力；CDP 槽位与 `openai` 槽位各自管理各自上下文。

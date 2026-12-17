@@ -119,7 +119,7 @@ def _builtin_configured(builtin=None) -> bool:
         return bool(builtin)
     try:
         from . import config, gateway
-        if bool(getattr(config, "BUILTIN_BASE_URL", "") or "").strip():
+        if str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip():
             return True
         return bool(gateway.enabled())
     except Exception:
@@ -130,11 +130,15 @@ def _builtin_configured(builtin=None) -> bool:
             return False
 
 
-def driver_for(lane: str, explicit: str = "", builtin=None) -> str:
+def driver_for(lane: str, explicit: str = "", builtin=None,
+               honor_config: bool = True) -> str:
     """一个槽的 driver：显式合法值优先；否则按位置默认。
 
-    唯一一处配置影响默认 driver 的地方（SPEC §6.6）：右槽（workbuddy）在
-    builtin.base_url 已配且档案没写 driver 时默认 openai。老档案不迁移、不改写。
+    配置影响默认 driver 只发生在「新建会话的输入没有指定 driver」时（SPEC §6.6）：
+    右槽（workbuddy）在 builtin 已配置（或内置网关启用）时默认 openai。
+    对已经落盘的旧档案（bind.json 缺 driver）读回时必须传 honor_config=False，
+    固定用位置默认（cdp），不能因为后来改了配置就把旧 CDP 会话切成 openai
+    （那会让旧会话换记忆载体、看不到历史）。读取不改写旧文件。
     """
     lane = str(lane or "").strip()
     explicit = str(explicit or "").strip()
@@ -142,7 +146,7 @@ def driver_for(lane: str, explicit: str = "", builtin=None) -> str:
         if explicit in DRIVERS:
             return explicit
         logging.warning("未知 driver %r（槽 %s），按位置默认", explicit, lane)
-    if lane == "workbuddy" and _builtin_configured(builtin):
+    if honor_config and lane == "workbuddy" and _builtin_configured(builtin):
         return "openai"
     return DRIVER_DEFAULT.get(lane, "cdp:doubao")
 
@@ -155,10 +159,12 @@ def lane_driver(name: str, info: dict, builtin=None) -> str:
     return driver_for(name, "", builtin=builtin)
 
 
-def bind_lanes(info: dict) -> list:
+def bind_lanes(info: dict, honor_config: bool = True) -> list:
     """把新式 lanes[] 或旧式 bind.{doubao,workbuddy} 统一成 lanes 列表。
 
     每项都带 driver：显式值合法就保留；缺失/非法按位置默认推断（不改写原文件）。
+    honor_config=False 用于读取已落盘的旧档案：缺 driver 时固定按位置默认（cdp），
+    不跟随当前 builtin/网关配置；新建会话的输入仍用默认 True。
     """
     if not isinstance(info, dict):
         return []
@@ -173,7 +179,8 @@ def bind_lanes(info: dict) -> list:
                 continue
             lanes.append({
                 "lane": lane,
-                "driver": driver_for(lane, item.get("driver") or ""),
+                "driver": driver_for(lane, item.get("driver") or "",
+                                     honor_config=honor_config),
                 "session_id": str(item.get("session_id") or item.get("id") or ""),
                 "title": str(item.get("title") or ""),
             })
@@ -188,7 +195,8 @@ def bind_lanes(info: dict) -> list:
             item = {}
         lanes.append({
             "lane": lane,
-            "driver": driver_for(lane, item.get("driver") or ""),
+            "driver": driver_for(lane, item.get("driver") or "",
+                                 honor_config=honor_config),
             "session_id": str(item.get("session_id") or item.get("id") or ""),
             "title": str(item.get("title") or ""),
         })
@@ -208,7 +216,11 @@ def bind_sessions(info: dict) -> dict:
 
 
 def load_bind(run_dir: str) -> dict:
-    """读 bind.json 并规整为 4.4 结构；不迁移、不改写旧文件。"""
+    """读 bind.json 并规整为 4.4 结构；不迁移、不改写旧文件。
+
+    已落盘档案里缺 driver 的 lane（v1.0.3 老档案）固定按位置默认 cdp，
+    不随当前 builtin/网关配置切换（防旧 CDP 会话被静默切到 openai 丢上下文）。
+    """
     try:
         with open(os.path.join(run_dir, "bind.json"), encoding="utf-8") as f:
             raw = json.load(f)
@@ -221,7 +233,7 @@ def load_bind(run_dir: str) -> dict:
         "topic": str(raw.get("topic") or ""),
         "at": str(raw.get("at") or ""),
         "ts": ts if isinstance(ts, (int, float)) else 0,
-        "lanes": bind_lanes(raw),
+        "lanes": bind_lanes(raw, honor_config=False),
         "broadcast_shared": list(raw.get("broadcast_shared") or []),
     }
 
