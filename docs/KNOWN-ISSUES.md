@@ -105,6 +105,22 @@
 
 ---
 
+## KI-005 · 网关版本不能调用工具（2026-12-17 收录；老板拍板：**本版不实现，后续版本增强**）
+
+**现象**：内置 harness 接上网关（或外部 OpenAI 兼容网关）后只能纯文本对话；`read` / `write`、网页搜索、PPT 等工具与技能都调不了。
+
+**机制**（已核代码）：`patchbay/adapters/openai.py` 的请求只发 `model` / `messages` / `stream`，不发送 `tools`；响应只收集正文，不解析、不执行 `tool_calls`。网关是模型反向代理，不提供也不执行工具——工具定义、调用与执行是客户端职责。网关 `/v1/models` 中的 `tool_calls: true` 只代表模型能力，不代表 Patchbay 已接入工具。
+
+**临时绕法**：需要工具的任务先用 WorkBuddy 桌面端（CDP 槽位）；内置 harness 只当纯文本对话用。
+
+**修法预案**：后续版本按 [TOOLSET-DESIGN.md](TOOLSET-DESIGN.md) 实施：Agent 工具循环 + 本地核心工具 + MCP client + Skills 加载器。
+
+**待决点**：模型源与协议冒烟验证、搜索 API 选型、MCP 配置与审批粒度、技能包筛选与许可。
+
+**关联**：`docs/TOOLSET-DESIGN.md`、`docs/BUILTIN-GATEWAY.md`。
+
+---
+
 ## 已关闭
 
 （暂无）

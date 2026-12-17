@@ -156,6 +156,8 @@ def _spawn(env_extra=None):
     env["WB_PROXY_CATALOG_DIR"] = catalog
     env["PORT"] = str(port())
     env["HOST"] = "127.0.0.1"
+    # 默认走国内版出口；外部显式设了 WB_PROXY_DEFAULT_REALM 则以外部为准
+    env.setdefault("WB_PROXY_DEFAULT_REALM", "cn")
     # 内置网关在本机只绑回环；不自动生成 LAN key、不跟随 HOST 环境
     env.pop("API_KEY", None)
     env.pop("WB_PROXY_KEY", None)
@@ -312,9 +314,16 @@ def status() -> dict:
         proc = _PROC
         alive = proc is not None and proc.poll() is None
         owned = _OWNED and alive
-        kind = _KIND if alive else ("stopped" if enabled() else "disabled")
         health = _probe_health(0.6) if enabled() else None
         running = health is not None or alive
+        # 外部常驻实例不是我们拉起的，_PROC 恒为 None；只看 health 判 external，
+        # 否则「外部在跑」会一直显示成 stopped（2026-12-17 重整网关时发现）。
+        if alive:
+            kind = _KIND
+        elif health is not None:
+            kind = "external"
+        else:
+            kind = "stopped" if enabled() else "disabled"
         if not enabled():
             kind = "disabled"
         elif not running:

@@ -290,6 +290,10 @@ patchbay/
 - **无自动化测试 / CI**：目前靠 `python pb.py check` 与实跑验证。
 - **`runs/` 不会自动清理**：长期使用请自行归档或删除。
 - 端口冲突时请改 `PB_*_CDP_PORT` / `PB_PORT`，并确保客户端以对应端口启动。
+- **网关版本不能调用工具（后续版本增强）**：内置 harness 连网关模型时目前只支持纯文本对话；
+  不会向模型发送工具定义，也不会执行 `read` / `write`、网页搜索、PPT 等工具/技能。
+  模型本身具备工具调用能力不等于 Patchbay 已接入工具。后续版本按
+  [docs/TOOLSET-DESIGN.md](docs/TOOLSET-DESIGN.md) 设计工具循环、MCP 与 skills。
 
 ---
 
@@ -297,6 +301,7 @@ patchbay/
 
 - [docs/MANUAL.md](docs/MANUAL.md) —— 完整说明书：安装、新建对话、分支合并、组长、排障、备份
 - [docs/BUILTIN-GATEWAY.md](docs/BUILTIN-GATEWAY.md) —— 内置反代网关（可选、默认关）的开关、接口与风险说明
+- [docs/TOOLSET-DESIGN.md](docs/TOOLSET-DESIGN.md) —— 工具集（MCP / Skills）初版设计文档（当前网关版本不能调用工具）
 - [docs/RELEASE.md](docs/RELEASE.md) —— 发版清单：版本号、更新提示与附带脚本同步
 - [docs/PROJECT.md](docs/PROJECT.md) —— 初版立项书（2026-11-17，历史沿革）
 - [docs/CHARTER-V1.1.md](docs/CHARTER-V1.1.md) —— v1.1 迭代立项书：自 v1.0.3 基线以来全部改动、范围、里程碑、验收与风险

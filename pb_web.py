@@ -25,6 +25,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 from patchbay import relay, auto as automode, config, sponsors, _proc, upstream, ctx  # noqa: E402
+from patchbay import _wb  # noqa: E402
 from patchbay.adapters.base import Turn, error_kind_of, layer_of  # noqa: E402
 from patchbay import decide, gateway  # noqa: E402
 from patchbay.store import (  # noqa: E402
@@ -151,6 +152,7 @@ CORE = None                                       # fork 拓扑下共享的业�
 LANE_KINDS = {
     "bind", "open", "sessions", "models", "model", "doubao_mode",
     "recover", "resend", "fold", "ask", "fork_lane", "session_check", "rename",
+    "switch_desktop", "drop_cdp_adapter",
 }
 RUN_FIELDS = (
     "status", "turns", "speaker", "last_output", "busy", "busy_agent",
@@ -856,6 +858,15 @@ def _run_lane_cmd(lane: str, kind: str, payload):
             box["ok"] = False
             box["why"] = str(e)
         return
+    if kind == "drop_cdp_adapter":
+        try:
+            relay.drop_adapter(lane, "cdp:workbuddy")
+        except Exception:
+            pass
+        return
+    if kind == "switch_desktop":
+        CORE.on_switch_desktop(payload)
+        return
     if kind == "open":
         CORE.on_open(payload)
     elif kind == "bind":
@@ -1305,6 +1316,269 @@ def _sync_drivers(data: dict, run_id: str = ""):
     else:
         data.pop("drivers", None)
     return data
+
+
+def _gateway_v1_url() -> str:
+    try:
+        return f"http://127.0.0.1:{gateway.port()}/v1".rstrip("/")
+    except Exception:
+        return ""
+
+
+def _third_party_model_configured() -> bool:
+    """是否显式配置了内置网关以外的第三方模型上游（base_url 非空且不是本机网关）。"""
+    try:
+        base = str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip().rstrip("/")
+    except Exception:
+        base = ""
+    if not base:
+        return False
+    return base != _gateway_v1_url()
+
+
+def _write_bind_lane_gateway(rdir: str) -> bool:
+    """把 run 的 workbuddy 槽改回内置模型（openai）通道，保留原桌面会话 id 以便再切回。"""
+    path = os.path.join(rdir, "bind.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raw = {}
+    except Exception:
+        raw = {}
+    lanes = raw.get("lanes")
+    if not isinstance(lanes, list):
+        lanes = bind_lanes(raw)
+    hit = False
+    out = []
+    for item in lanes:
+        if not isinstance(item, dict):
+            continue
+        it = dict(item)
+        if str(it.get("lane") or "") == "workbuddy":
+            hit = True
+            it["driver"] = "openai"
+        out.append(it)
+    if not hit:
+        out.append({"lane": "workbuddy", "driver": "openai",
+                    "session_id": "", "title": ""})
+    raw["lanes"] = out
+    if "topic" not in raw:
+        raw["topic"] = ""
+    if "at" not in raw:
+        raw["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if "broadcast_shared" not in raw:
+        raw["broadcast_shared"] = []
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def _switch_workbuddy_to_gateway(rid: str = "") -> dict:
+    """开启内置网关后把小陈从本地 WorkBuddy 桌面端切回网关（openai）连接。"""
+    rid = str(rid or "").strip()
+    if not rid:
+        with LOCK:
+            rid = str(STATE.get("run_id") or "")
+    if not rid:
+        return {"changed": False}
+    rdir = os.path.join(ROOT, "runs", rid)
+    if not os.path.isdir(rdir):
+        return {"changed": False}
+    try:
+        bind = load_bind(rdir)
+        wb = next((x for x in bind.get("lanes", []) if x.get("lane") == "workbuddy"), {})
+        if str(wb.get("driver") or "") == "openai":
+            return {"changed": False, "driver": "openai"}
+        if not _write_bind_lane_gateway(rdir):
+            return {"changed": False, "error": "写入 bind.json 失败"}
+    except Exception as e:
+        return {"changed": False, "error": str(e)}
+    msg = "内置网关已开启，小陈已切回网关连接"
+    try:
+        cur_model = str(upstream.settings().get("model") or "")
+    except Exception:
+        cur_model = ""
+    with LOCK:
+        STATE["bound"]["workbuddy"] = {"ok": True, "why": "内置 driver，无客户端会话",
+                                       "id": "", "builtin": True}
+        MODEL_CACHE.pop("workbuddy", None)
+        STATE["models"]["workbuddy"] = cur_model
+        if STATE.get("run_id") == rid:
+            STATE["fail_hint"] = None
+            STATE["status"] = msg
+        rec = RUNS.get(rid)
+        if rec is not None:
+            rec["fail_hint"] = None
+            rec["status"] = msg
+    _sync_active()
+    if FORK:
+        _q_push("workbuddy", ("drop_cdp_adapter", {"lane": "workbuddy"}))
+    return {"changed": True, "driver": "openai", "status": msg}
+
+
+def _lane_drivers_snapshot() -> dict:
+    """当前会话每个槽位实际生效的 driver（cdp:doubao / cdp:workbuddy / openai）。"""
+    with LOCK:
+        rid = str(STATE.get("run_id") or "")
+    bound = {}
+    if rid:
+        try:
+            rdir = os.path.join(ROOT, "runs", rid)
+            if os.path.isdir(rdir):
+                for it in load_bind(rdir).get("lanes", []):
+                    bound[it.get("lane")] = it.get("driver") or ""
+        except Exception:
+            pass
+    out = {}
+    for lane in LANE_NAMES:
+        drv = bound.get(lane) or ""
+        if not drv:
+            try:
+                drv = driver_for(lane)
+            except Exception:
+                drv = ""
+        out[lane] = drv
+    return out
+
+
+def _lane_channels_snapshot(gw=None) -> dict:
+    """顶部栏用：两个角色当前各走什么模型通道（只给中文可读标签）。"""
+    try:
+        g = gw if isinstance(gw, dict) else gateway.status()
+    except Exception:
+        g = {}
+    try:
+        third = _third_party_model_configured()
+    except Exception:
+        third = False
+    with LOCK:
+        rid = str(STATE.get("run_id") or "")
+        doubao_ch = str(STATE.get("doubao_channel") or "")
+    drivers = {}
+    if rid:
+        try:
+            rdir = os.path.join(ROOT, "runs", rid)
+            if os.path.isdir(rdir):
+                for it in load_bind(rdir).get("lanes", []):
+                    drivers[it.get("lane")] = it.get("driver") or ""
+        except Exception:
+            pass
+    out = {}
+    for lane in LANE_NAMES:
+        drv = drivers.get(lane) or ""
+        if not drv:
+            try:
+                drv = driver_for(lane)
+            except Exception:
+                drv = ""
+        if drv == "openai":
+            if third:
+                label = "第三方模型"
+            elif g.get("running"):
+                label = "内置网关"
+            else:
+                label = "内置模型（未就绪）"
+        elif lane == "doubao":
+            label = "豆包桌面端"
+            if doubao_ch and ("未就绪" in doubao_ch or "启动中" in doubao_ch):
+                label = doubao_ch
+        else:
+            label = "WorkBuddy 桌面端"
+        out[lane] = label
+    return out
+
+
+def _right_idle_snapshot(gw=None) -> dict:
+    """右槽（小陈）是否空载：网关没在跑、也没配第三方模型，且该槽仍绑着 openai。"""
+    try:
+        g = gw if isinstance(gw, dict) else gateway.status()
+    except Exception:
+        g = {}
+    with LOCK:
+        rid = str(STATE.get("run_id") or "")
+    drv = ""
+    if rid:
+        try:
+            rdir = os.path.join(ROOT, "runs", rid)
+            if os.path.isdir(rdir):
+                drv = lane_driver("workbuddy", load_bind(rdir))
+        except Exception:
+            drv = ""
+    if not drv:
+        try:
+            drv = driver_for("workbuddy")
+        except Exception:
+            drv = ""
+    third = _third_party_model_configured()
+    running = bool(g.get("running"))
+    idle = (drv == "openai") and (not running) and (not third)
+    return {
+        "idle": idle,
+        "driver": drv,
+        "gateway_running": running,
+        "gateway_enabled": bool(g.get("enabled")),
+        "third_party": third,
+    }
+
+
+def _write_bind_lane_desktop(rdir: str, sid: str, title: str = "") -> bool:
+    """把 run 的 workbuddy 槽改绑到 cdp:workbuddy（只改这一个槽，其余字段保留）。"""
+    path = os.path.join(rdir, "bind.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raw = {}
+    except Exception:
+        raw = {}
+    lanes = raw.get("lanes")
+    if not isinstance(lanes, list):
+        lanes = bind_lanes(raw)
+    hit = False
+    out = []
+    for item in lanes:
+        if not isinstance(item, dict):
+            continue
+        it = dict(item)
+        if str(it.get("lane") or "") == "workbuddy":
+            hit = True
+            it["driver"] = "cdp:workbuddy"
+            it["session_id"] = str(sid or "")
+            if title:
+                it["title"] = str(title)
+        out.append(it)
+    if not hit:
+        out.append({"lane": "workbuddy", "driver": "cdp:workbuddy",
+                    "session_id": str(sid or ""), "title": str(title or "")})
+    raw["lanes"] = out
+    if "topic" not in raw:
+        raw["topic"] = ""
+    if "at" not in raw:
+        raw["at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    if "broadcast_shared" not in raw:
+        raw["broadcast_shared"] = []
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        return False
 
 
 def _session_busy_locked(sid: str, lane: str | None = None) -> str:
@@ -1825,6 +2099,21 @@ class Worker(threading.Thread):
                     self.on_recover(payload)
                 elif kind == "resend":
                     self.on_resend(payload)
+                elif kind == "switch_desktop":
+                    self.on_switch_desktop(payload)
+                elif kind == "ask":
+                    payload["_ask_started"] = True
+                    turn = self._ask_now(
+                        payload.get("lane") or "workbuddy",
+                        payload.get("text") or "",
+                        direct=bool(payload.get("direct")),
+                        quiet=bool(payload.get("quiet")),
+                        store=_store_of(payload),
+                        timeout=int(payload.get("timeout") or 0),
+                        persist=bool(payload.get("persist", True)),
+                    )
+                    if payload.get("box") is not None:
+                        payload["box"]["turn"] = turn
                 elif kind == "fold":
                     self.on_fold(payload)
                 elif kind == "fork":
@@ -2108,12 +2397,21 @@ class Worker(threading.Thread):
     def on_models(self, payload):
         target, ev, box = payload
         try:
-            ad = self._ad(target, self._driver_for_lane(target))
-            # 内置 driver 的模型由配置给出，没有下拉列表可列
+            drv = self._driver_for_lane(target)
+            ad = self._ad(target, drv)
+            # 内置 driver 的模型：网关/上游能探到就列全部模型，否则退回配置里的单个模型
             fn_cur = getattr(ad, "current_model", None)
             fn_items = getattr(ad, "models", None)
             box["current"] = str(fn_cur() or "") if callable(fn_cur) else ""
-            box["items"] = list(fn_items() or []) if callable(fn_items) else []
+            items = list(fn_items() or []) if callable(fn_items) else []
+            if drv == "openai":
+                try:
+                    ids = upstream.probe(timeout=1.0)
+                except Exception:
+                    ids = None
+                if ids:
+                    items = ids
+            box["items"] = items
             box["builtin"] = not getattr(ad, "has_sessions", True)
             with LOCK:
                 if box["current"]:
@@ -2127,7 +2425,26 @@ class Worker(threading.Thread):
     def on_model(self, payload):
         target, name, ev, box = payload
         try:
-            ad = self._ad(target, self._driver_for_lane(target))
+            drv = self._driver_for_lane(target)
+            ad = self._ad(target, drv)
+            if drv == "openai":
+                name = str(name or "").strip()
+                if not name:
+                    raise RuntimeError("模型名不能为空")
+                ids = None
+                try:
+                    ids = upstream.probe(timeout=1.0)
+                except Exception:
+                    ids = None
+                if ids and name not in ids:
+                    raise RuntimeError("上游没有这个模型：" + name)
+                if not _save_builtin_model(name):
+                    raise RuntimeError("写入内置模型配置失败")
+                box["current"] = name
+                with LOCK:
+                    STATE["models"][target] = name
+                    STATE["status"] = f"{target} 模型：{name}"
+                return
             fn = getattr(ad, "set_model", None)
             if not callable(fn):
                 raise RuntimeError("这个 driver 不支持在界面里切模型")
@@ -2141,6 +2458,128 @@ class Worker(threading.Thread):
                 STATE["status"] = f"切换模型失败：{e}"
         finally:
             ev.set()
+
+    def on_switch_desktop(self, payload):
+        """把右槽（小陈）切到本地 WorkBuddy 桌面端（CDP 入口），供失败提示条
+        的「切到 WorkBuddy 桌面端」和空载提示框的「拉起 WorkBuddy 桌面端」共用。"""
+        payload = payload or {}
+        rid = str(payload.get("run_id") or "").strip()
+        box = payload.get("box")
+        if box is None:
+            box = payload["box"] = {}
+        try:
+            ok = _wb.ensure(port=config.WORKBUDDY_CDP_PORT, wait=45, minimize_window=True)
+            if not ok:
+                why = _wb.last_reason() or "调试端口没起来"
+                box.update({"ok": False, "code": 502,
+                            "error": f"WorkBuddy 桌面端没起来：{why}"})
+                return
+            ad = self._ad("workbuddy", "cdp:workbuddy")
+            ok_ready, why_ready = ad.ready()
+            if not ok_ready:
+                box.update({"ok": False, "code": 503,
+                            "error": f"WorkBuddy 桌面端还没就绪：{why_ready or '未知原因'}"})
+                return
+            rdir = os.path.join(ROOT, "runs", rid) if rid else ""
+            existing_sid = ""
+            existing_title = ""
+            if rdir and os.path.isdir(rdir):
+                try:
+                    for it in load_bind(rdir)["lanes"]:
+                        if it.get("lane") == "workbuddy":
+                            existing_sid = str(it.get("session_id") or "")
+                            existing_title = str(it.get("title") or "")
+                            break
+                except Exception:
+                    pass
+            sid = str(payload.get("sid") or existing_sid or "").strip()
+            title = str(payload.get("title") or existing_title or "").strip()
+
+            def usable(s):
+                s = str(s or "").strip()
+                if not s:
+                    return False
+                try:
+                    return bool(ad.session_exists(s))
+                except Exception:
+                    return False
+
+            try:
+                cur = str(ad.current_session() or "").strip()
+            except Exception:
+                cur = ""
+            if not usable(sid):
+                sid = ""
+                if usable(cur):
+                    sid = cur
+                else:
+                    occ = occupation_map(ROOT)
+                    try:
+                        cands = ad.sessions() or []
+                    except Exception:
+                        cands = []
+                    for c in cands:
+                        if not isinstance(c, dict):
+                            continue
+                        cid = str(c.get("id") or "").strip()
+                        if not cid:
+                            continue
+                        busy = occ.get("workbuddy:" + cid) or ""
+                        if busy and busy != rid:
+                            continue
+                        if usable(cid):
+                            sid = cid
+                            title = str(c.get("title") or title)
+                            break
+            if not sid or not usable(sid):
+                box.update({"ok": False, "code": 404,
+                            "error": "WorkBuddy 桌面端里没有可用会话，请先在桌面端打开或新建一条小陈会话"})
+                return
+            need_switch = True
+            if cur == sid:
+                need_switch = False
+            if need_switch:
+                ad.open_session(sid)
+                try:
+                    cur2 = str(ad.current_session() or "").strip()
+                except Exception:
+                    cur2 = ""
+                if cur2 != sid:
+                    box.update({"ok": False, "code": 409,
+                                "error": f"切换 WorkBuddy 会话失败：当前 {cur2 or '未知'} != 目标 {sid}"})
+                    return
+            if rdir and os.path.isdir(rdir):
+                if not _write_bind_lane_desktop(rdir, sid, title):
+                    box.update({"ok": False, "code": 500,
+                                "error": "写入会话绑定失败（bind.json）"})
+                    return
+            try:
+                relay.drop_adapter("workbuddy", "openai")
+            except Exception:
+                pass
+            try:
+                cur_model = str(ad.current_model() or "")
+            except Exception:
+                cur_model = ""
+            msg = f"已切到 WorkBuddy 桌面端（小陈 · {sid[:8]}）"
+            with LOCK:
+                STATE["bound"]["workbuddy"] = {
+                    "ok": True, "why": "已切到 WorkBuddy 桌面端", "id": sid}
+                MODEL_CACHE.pop("workbuddy", None)
+                STATE["models"]["workbuddy"] = cur_model
+                if rid and STATE.get("run_id") == rid:
+                    STATE["fail_hint"] = None
+                    STATE["status"] = msg
+                rec = RUNS.get(rid) if rid else None
+                if rec is not None:
+                    rec["fail_hint"] = None
+                    rec["status"] = msg
+            _sync_active()
+            box.update({"ok": True, "sid": sid, "title": title,
+                        "driver": "cdp:workbuddy", "status": msg})
+        except Exception as e:
+            box.update({"ok": False, "code": 500,
+                        "error": f"切到 WorkBuddy 桌面端失败：{e}"})
 
     def on_open(self, payload):
         target, sid = payload["target"], payload["id"]
@@ -3027,6 +3466,15 @@ class Worker(threading.Thread):
                 if rec.get("layer") != layer or rec.get("kind") != kind:
                     attempt = 0
         hint = decide.plan_safe(layer, kind, driver, attempt)
+        if (str(getattr(turn, "agent", "") or "") == "workbuddy"
+                and str(driver) == "openai" and layer == "transport"
+                and hint.get("visible")
+                and str(hint.get("action")) == "ask_user"):
+            btns = list(hint.get("buttons") or [])
+            if not any(b.get("id") == "switch_desktop" for b in btns):
+                btns.insert(0, {"id": "switch_desktop",
+                                "label": decide.BUTTONS["switch_desktop"]})
+                hint = dict(hint, buttons=btns)
         if kind == "too_long":
             try:
                 chars = int((getattr(turn, "usage", None) or {}).get("prompt_chars") or 0)
@@ -4108,6 +4556,24 @@ def _turn_recoverable(raw) -> bool:
     return layer == "capture" and kind in ("timeout", "extract_failed")
 
 
+def _switch_workbuddy_desktop(run_id: str = "", sid: str = "", title: str = ""):
+    """同步切换到 WorkBuddy 桌面端（在线程安全的 lane/worker 线程里执行）。"""
+    payload = {"lane": "workbuddy", "run_id": str(run_id or ""),
+               "sid": str(sid or ""), "title": str(title or ""),
+               "ev": threading.Event(), "box": {}}
+    ev, box = payload["ev"], payload["box"]
+    if FORK:
+        _q_push("workbuddy", ("switch_desktop", payload))
+    else:
+        CMD.put(("switch_desktop", payload))
+    if not ev.wait(90):
+        return 504, {"ok": False, "error": "切换 WorkBuddy 桌面端超时"}
+    if not box.get("ok"):
+        return int(box.get("code") or 500), {
+            "ok": False, "error": box.get("error") or "切换 WorkBuddy 桌面端失败"}
+    return 200, {"ok": True, **{k: v for k, v in box.items() if k != "ok"}}
+
+
 def _retry_action(payload, root=None):
     """POST /api/retry 的后端逻辑（§5.7）。
 
@@ -4141,6 +4607,44 @@ def _retry_action(payload, root=None):
     except Exception:
         drv = driver_for(lane)
     target = decide.retry_target(button, drv)
+
+    if button == "switch_desktop":
+        if lane != "workbuddy" or str(drv) != "openai":
+            return 409, {"ok": False, "error": "只有走内置模型的小陈槽位支持切到 WorkBuddy 桌面端"}
+        with LOCK:
+            rec = RUNS.get(rid) or {}
+            busy = bool(rec.get("busy")
+                        or (rec.get("lanes") or {}).get(lane, {}).get("busy"))
+            if STATE.get("run_id") == rid and STATE.get("busy"):
+                busy = True
+        if busy:
+            return 409, {"ok": False, "error": "这个会话还在跑，等这一轮结束再切"}
+        code, body = _switch_workbuddy_desktop(rid)
+        if code != 200:
+            return code, body
+        text = str(raw.get("prompt") or "")
+        direct = bool((raw.get("extra") or {}).get("direct"))
+        queued = bool(text.strip())
+        if queued:
+            store = RunStore(ROOT, run_id=rid)
+            if FORK:
+                CORE._enqueue_ask("workbuddy", text, store=store, direct=direct)
+            else:
+                CMD.put(("ask", {"lane": "workbuddy", "run_id": rid,
+                                 "text": text, "direct": direct,
+                                 "persist": True, "active": False}))
+            with LOCK:
+                tip = "已切到 WorkBuddy 桌面端，正在让小陈继续上一轮…"
+                if STATE.get("run_id") == rid:
+                    STATE["status"] = tip
+                rec = RUNS.get(rid)
+                if rec is not None:
+                    rec["status"] = tip
+            body = dict(body, queued=True, status=tip)
+        else:
+            body = dict(body, queued=False,
+                        status=body.get("status") or "已切到 WorkBuddy 桌面端")
+        return 200, {"ok": True, "action": "switch_desktop", **body}
 
     if target == "refresh":
         return 200, {"ok": True, "action": "refresh"}
@@ -4397,10 +4901,25 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 data["gateway"] = {"enabled": False, "running": False,
                                    "error": str(e)}
+            try:
+                data["right_idle"] = _right_idle_snapshot(data["gateway"])
+            except Exception:
+                data["right_idle"] = {"idle": False}
+            try:
+                data["channels"] = _lane_channels_snapshot(data["gateway"])
+            except Exception:
+                data["channels"] = {}
+            try:
+                data["lane_drivers"] = _lane_drivers_snapshot()
+            except Exception:
+                data["lane_drivers"] = {}
             self._json(data)
             return
         if path == "/api/gateway":
             self._json({"ok": True, **gateway.status()})
+            return
+        if path == "/api/builtin/config":
+            self._json({"ok": True, **_builtin_config_payload()})
             return
         if path == "/api/runs":
             self._json({"ok": True, "items": RunStore.list_runs(ROOT)})
@@ -4628,6 +5147,28 @@ class Handler(BaseHTTPRequestHandler):
                           flush=True)
             self._json({"ok": True, "title": meta.topic, "harness": harness})
             return
+        elif path == "/api/workbuddy/desktop":
+            rid = str(payload.get("run_id") or "").strip()
+            if not rid:
+                with LOCK:
+                    rid = str(STATE.get("run_id") or "")
+            if rid:
+                if (rid in (".", "..") or not _TURN_ID_RE.fullmatch(rid)
+                        or not os.path.isdir(os.path.join(ROOT, "runs", rid))):
+                    rid = ""
+            if rid:
+                with LOCK:
+                    rec = RUNS.get(rid) or {}
+                    busy = bool(rec.get("busy")
+                                or (rec.get("lanes") or {}).get("workbuddy", {}).get("busy"))
+                    if STATE.get("run_id") == rid and STATE.get("busy"):
+                        busy = True
+                if busy:
+                    self._json({"ok": False, "error": "这个会话还在跑，等这一轮结束再切"}, 409)
+                    return
+            code, body = _switch_workbuddy_desktop(rid)
+            self._json(body, code if code != 200 else 200)
+            return
         elif path == "/api/gateway/toggle":
             if role != "boss":
                 self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
@@ -4638,6 +5179,7 @@ class Handler(BaseHTTPRequestHandler):
             want = bool(want)
             try:
                 gateway.set_enabled(want)
+                switched = None
                 if want:
                     st = gateway.start()
                     if not st.get("running"):
@@ -4646,6 +5188,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._json({"ok": False, "error": st.get("error") or "内置网关启动失败",
                                     "gateway": st}, 502)
                         return
+                    switched = _switch_workbuddy_to_gateway()
                 else:
                     gateway.stop()
                 # 写回本地配置：下次启动沿用（默认仍是关）
@@ -4655,7 +5198,18 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 # 开关变化后重新探测上游模型列表（只读）
                 threading.Thread(target=_probe_upstream_once, daemon=True).start()
-                self._json({"ok": True, "gateway": gateway.status()})
+                self._json({"ok": True, "gateway": gateway.status(),
+                            "switched": switched})
+            except Exception as e:
+                self._json({"ok": False, "error": str(e)}, 500)
+            return
+        elif path == "/api/builtin/config":
+            if role != "boss":
+                self._json({"ok": False, "error": "该操作仅老板可用"}, 403)
+                return
+            try:
+                code, body = _builtin_config_save(payload)
+                self._json(body, code)
             except Exception as e:
                 self._json({"ok": False, "error": str(e)}, 500)
             return
@@ -5129,6 +5683,92 @@ def _recover_watchdog():
                 break
         except Exception:
             pass
+
+
+def _save_builtin_model(name: str) -> bool:
+    """把内置模型选择写回 patchbay.local.json 的 builtin.model（供模型下拉切换）。"""
+    try:
+        config.LOCAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(config.LOCAL_CONFIG.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        b = data.get("builtin")
+        b = dict(b) if isinstance(b, dict) else {}
+        b["model"] = str(name or "").strip()
+        data["builtin"] = b
+        config.LOCAL_CONFIG.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        config._LOCAL = data
+        config.BUILTIN_MODEL = str(name or "").strip()
+        return True
+    except Exception:
+        return False
+
+
+def _builtin_config_payload() -> dict:
+    """内置模型（OpenAI 兼容上游）配置快照：只给变量名与是否已设置，不回传密钥。"""
+    s = upstream.settings()
+    env_name = s.get("api_key_env") or "PATCHBAY_LLM_KEY"
+    up = STATE.get("upstream") or {}
+    models = up.get("models") if up.get("ok") else None
+    return {
+        "builtin": {
+            "base_url": s.get("base_url", ""),
+            "api_key_env": env_name,
+            "model": s.get("model", ""),
+            "timeout": s.get("timeout", 0),
+            "configured": bool(upstream.configured()),
+            "key_set": bool(os.environ.get(env_name)),
+            "gateway_on": bool(gateway.enabled()),
+        },
+        "upstream": {"ok": models is not None, "models": models or []},
+    }
+
+
+def _builtin_config_save(payload: dict):
+    """保存内置模型配置到 patchbay.local.json 的 builtin 子对象，并立即只读探测一次。"""
+    payload = payload if isinstance(payload, dict) else {}
+    base_url = str(payload.get("base_url") or "").strip().rstrip("/")
+    api_key_env = str(payload.get("api_key_env") or "").strip() or "PATCHBAY_LLM_KEY"
+    model = str(payload.get("model") or "").strip()
+    try:
+        timeout = int(payload.get("timeout") or 900)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "超时需为整数秒"}
+    if timeout <= 0:
+        timeout = 900
+    if base_url and not re.match(r"^https?://", base_url):
+        return 400, {"ok": False, "error": "上游地址需以 http:// 或 https:// 开头"}
+    if any(ch.isspace() for ch in base_url):
+        return 400, {"ok": False, "error": "上游地址不能包含空白"}
+    try:
+        config.LOCAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(config.LOCAL_CONFIG.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data["builtin"] = {
+            "base_url": base_url,
+            "api_key_env": api_key_env,
+            "model": model,
+            "timeout": timeout,
+        }
+        config.LOCAL_CONFIG.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        config._LOCAL = data
+    except Exception as e:
+        return 500, {"ok": False, "error": f"写入本地配置失败：{e}"}
+    config.BUILTIN_BASE_URL = base_url
+    config.BUILTIN_KEY_ENV = api_key_env
+    config.BUILTIN_MODEL = model
+    config.BUILTIN_TIMEOUT = timeout
+    threading.Thread(target=_probe_upstream_once, daemon=True).start()
+    return 200, {"ok": True, **_builtin_config_payload()}
 
 
 def _probe_upstream_once():

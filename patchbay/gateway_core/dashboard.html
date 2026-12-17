@@ -5339,13 +5339,30 @@ html.chromeless .app-body{padding-top:14px}
   <!-- 版本中枢控制栏 (三列等高对齐网格) -->
   <div class="realm-cards-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:18px">
     
-    <!-- 卡片 1: 国际版 (Global) -->
-    <div id="tabIntl" class="realm-card active" onclick="switchViewRealm('intl')">
+    <!-- 卡片 1: 国内版 (China) -->
+    <div id="tabCn" class="realm-card active" onclick="switchViewRealm('cn')">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <span class="realm-badge-cn">国内版 (China)</span>
+        <span class="mono" style="font-size:11px;color:var(--dim)" id="tabCnHost">copilot.tencent.com</span>
+        <span id="tabCnDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
+        <span id="tabCnViewBadge" class="badge warn mini" style="display:inline-block">当前视图</span>
+      </div>
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
+          <span id="tabCnAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用且未触发保留/限额护栏的账号之和，与「N/M 账号」同一口径">0</span>
+          <span style="font-size:12px;color:var(--dim)">/ <span id="tabCnCredits" style="color:var(--fg);font-weight:600" title="总积分：全部账号（含停用）之和">0</span> 总积分 · <span id="tabCnAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
+        </div>
+        <span id="tabCnKeyBadge" class="badge ok mini" style="font-weight:600">0 个 Key</span>
+      </div>
+    </div>
+
+    <!-- 卡片 2: 国际版 (Global) -->
+    <div id="tabIntl" class="realm-card" onclick="switchViewRealm('intl')">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
         <span class="realm-badge-intl">国际版 (Global)</span>
         <span class="mono" style="font-size:11px;color:var(--dim)">www.workbuddy.ai</span>
         <span id="tabIntlDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
-        <span id="tabIntlViewBadge" class="badge s mini" style="display:inline-block">当前视图</span>
+        <span id="tabIntlViewBadge" class="badge s mini" style="display:none">当前视图</span>
       </div>
       <div class="mono" style="font-size:11px;color:var(--dim);margin-bottom:8px" id="tabIntlHost">www.workbuddy.ai</div>
       <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
@@ -5354,23 +5371,6 @@ html.chromeless .app-body{padding-top:14px}
           <span style="font-size:12px;color:var(--dim)">/ <span id="tabIntlCredits" style="color:var(--fg);font-weight:600" title="总积分：全部账号（含停用）之和">0</span> 总积分 · <span id="tabIntlAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
         </div>
         <span id="tabIntlKeyBadge" class="badge s mini" style="font-weight:600">0 个 Key</span>
-      </div>
-    </div>
-
-    <!-- 卡片 2: 国内版 (China) -->
-    <div id="tabCn" class="realm-card" onclick="switchViewRealm('cn')">
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px">
-        <span class="realm-badge-cn">国内版 (China)</span>
-        <span class="mono" style="font-size:11px;color:var(--dim)" id="tabCnHost">copilot.tencent.com</span>
-        <span id="tabCnDefaultBadge" class="badge ok mini" style="font-weight:600;display:none">默认出口</span>
-        <span id="tabCnViewBadge" class="badge warn mini" style="display:none">当前视图</span>
-      </div>
-      <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
-        <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
-          <span id="tabCnAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用且未触发保留/限额护栏的账号之和，与「N/M 账号」同一口径">0</span>
-          <span style="font-size:12px;color:var(--dim)">/ <span id="tabCnCredits" style="color:var(--fg);font-weight:600" title="总积分：全部账号（含停用）之和">0</span> 总积分 · <span id="tabCnAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
-        </div>
-        <span id="tabCnKeyBadge" class="badge ok mini" style="font-weight:600">0 个 Key</span>
       </div>
     </div>
 
@@ -5514,8 +5514,8 @@ html.chromeless .app-body{padding-top:14px}
          仍然是网关页那张卡片上的按钮，两者是不同的事。合并模式下账号区块搬到
          网关页，这个开关跟着搬（见 applyAccountsTabLayout），两种布局都在。 -->
     <div id="accountsRealmSwitch" class="realm-switch" role="group" aria-label="版本视图">
+      <button type="button" id="accountsRealmCn" class="active" onclick="switchViewRealm('cn')" aria-pressed="true">国内版</button>
       <button type="button" id="accountsRealmIntl" onclick="switchViewRealm('intl')" aria-pressed="false">国际版</button>
-      <button type="button" id="accountsRealmCn" onclick="switchViewRealm('cn')" aria-pressed="false">国内版</button>
     </div>
   </div>
   <!-- 鸡蛋视图：没有账号可管，用一段说明替代整个账号区（区块由 CSS 收起）。 -->
@@ -7605,7 +7605,7 @@ function openLoginModal(targetRealm){
   if(currentProvider() === 'qoder'){ openQoderLogin(); return; }
   if(currentProvider() === 'trae'){ openTraeLogin(); return; }
   openLogin();
-  const realm = targetRealm || window.VIEW_REALM || "intl";
+  const realm = targetRealm || window.VIEW_REALM || "cn";
   const isCn = (realm === "cn");
   const rCn = document.getElementById("radioCn");
   const rIntl = document.getElementById("radioIntl");
@@ -7624,7 +7624,7 @@ function restartLogin(){
 
 async function triggerLoginForSelectedRealm(){
   const checkedRadio = document.querySelector('input[name="loginRealm"]:checked');
-  const realm = checkedRadio ? checkedRadio.value : (window.VIEW_REALM || "intl");
+  const realm = checkedRadio ? checkedRadio.value : (window.VIEW_REALM || "cn");
   const isCn = (realm === "cn");
 
   if(loginTimer){ clearInterval(loginTimer); loginTimer = null; }
@@ -8306,8 +8306,8 @@ async function loadTraeOverview(force, btn){
   }
 }
 
-window.ACTIVE_GATEWAY_REALM = "intl";
-window.VIEW_REALM = "intl";
+window.ACTIVE_GATEWAY_REALM = "cn";
+window.VIEW_REALM = "cn";
 window.REALM_FILTER = "all";
 window.MODELS_DATA = [];
 // 「网关模型清单」用的那份：固定是总路由池子（``模型名 · 供应商``），不跟
@@ -8940,6 +8940,7 @@ async function initRealm(){
   window.VIEW_REALM = (initial === 'all')
     ? window.ACTIVE_GATEWAY_REALM
     : ((window.PROVIDER_REALMS || {})[initial] || window.ACTIVE_GATEWAY_REALM);
+  if(!window.VIEW_REALM) window.VIEW_REALM = 'cn';
   const viewFromUrl = new URLSearchParams(window.location.search).get('view');
   if(viewFromUrl && ['intl', 'cn'].includes(viewFromUrl)) window.VIEW_REALM = viewFromUrl;
   const limitFromUrl = new URLSearchParams(window.location.search).get('limit');

@@ -119,7 +119,7 @@ def _builtin_configured(builtin=None) -> bool:
         return bool(builtin)
     try:
         from . import config, gateway
-        if bool(getattr(config, "BUILTIN_BASE_URL", "") or "").strip():
+        if str(getattr(config, "BUILTIN_BASE_URL", "") or "").strip():
             return True
         return bool(gateway.enabled())
     except Exception:

@@ -500,9 +500,28 @@ class DoubaoAdapter(Adapter):
                 raise RuntimeError("该会话仅支持豆包桌面端，请切换到桌面版后重试")
             raise RuntimeError("输入框消失")
         want = _norm(prompt)
+
+        # 右侧 aside（bu-webview）偶尔会盖住输入区，Playwright 的 click 会被
+        # 命中检测挡下并等满 20 秒。输入框是 contenteditable，直接 DOM focus
+        # 就能接管键盘，不必依赖鼠标命中；click 只作为兜底。
+        def focus_composer() -> bool:
+            try:
+                if composer.evaluate(
+                    "e => { e.focus(); return document.activeElement === e"
+                    " || e.contains(document.activeElement); }"
+                ):
+                    return True
+            except Exception:
+                pass
+            try:
+                composer.click(timeout=3000)
+                return True
+            except Exception:
+                return False
+
         # 豆包发完后编辑器偶尔会留草稿；不清掉会把新旧提问粘在一起
         for attempt in range(2):
-            composer.click()
+            focus_composer()
             time.sleep(0.2)
             page.keyboard.press("Control+A")
             page.keyboard.press("Delete")
@@ -561,7 +580,7 @@ class DoubaoAdapter(Adapter):
                     return "button"
             # 2) 回车兜底（豆包桌面端 Enter 发送）
             try:
-                composer.click()
+                focus_composer()
                 page.keyboard.press("Control+End")
                 page.keyboard.press("Enter")
             except Exception:

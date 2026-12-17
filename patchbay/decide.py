@@ -23,6 +23,7 @@ BUTTONS = {
     "refresh": "刷新页面",
     "open_settings": "打开设置",
     "edit_prompt": "改说法重发",
+    "switch_desktop": "切到 WorkBuddy 桌面端",
 }
 
 _RECOVER = "recover"

@@ -102,6 +102,11 @@
     margin-top:4px; padding-top:9px; }
   .model-pop .mi.danger:hover { background:#2a1d1d; }
   .model-pop .mh { padding:6px 10px 8px; color:#6f7276; font-size:11px; }
+  .model-pop .mf-toggle { display:flex; align-items:center; gap:7px; padding:5px 10px 6px;
+    font-size:11.5px; color:#a9b6c6; border-bottom:1px solid #2a2d31; cursor:pointer;
+    user-select:none; }
+  .model-pop .mf-toggle input { margin:0; accent-color:#5fa87f; }
+  .model-pop .mf-toggle:hover { color:#dfe2e6; }
   .model-pop .mi.refresh { color:#6f7276; font-size:11px; border-top:1px solid #2a2d31;
     margin-top:4px; flex:0 0 auto; }
   .model-pop .merr { padding:10px; color:#e08a8a; white-space:normal; }
@@ -553,6 +558,66 @@
   .upd-actions button.upd-primary:hover { background:#377d56; }
   .upd-actions button:disabled { opacity:.45; cursor:default; }
 
+  /* 小陈空载提示弹窗 */
+  .idle-panel { width:480px; max-width:94vw; }
+  .idle-body { font-size:12.5px; color:#c8c9cc; line-height:1.8; padding:2px 2px 8px; }
+  .idle-body b { color:#e6c07b; font-weight:600; }
+  .idle-msg { font-size:11.5px; min-height:18px; color:#c98a8a; margin-top:4px; }
+  .idle-msg.ok { color:#8fd0aa; }
+  .idle-actions { display:flex; gap:8px; align-items:center; margin-top:10px;
+    padding-top:10px; border-top:1px solid #202225; }
+  .idle-actions .sp { flex:1; }
+  .idle-actions button.primary { background:#2f6b4a; border-color:#3f8a60; color:#e8f5ee; }
+  .idle-actions button.primary:hover { background:#377d56; }
+  .idle-actions button:disabled { opacity:.45; cursor:default; }
+
+  /* 配置弹窗（内置模型 + 内置反代网关） */
+  .cfg-panel { width:680px; max-width:94vw; }
+  .cfg-body { overflow-y:auto; max-height:70vh; display:flex; flex-direction:column; gap:12px;
+    padding-right:2px; }
+  .cfg-sec { border:1px solid #262a2e; border-radius:10px; background:#101113;
+    padding:12px 14px 12px; }
+  .cfg-sec-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+  .cfg-sec-head .t { font-size:13px; color:#dcdee2; }
+  .cfg-sec-head .sp { flex:1; }
+  .cfg-badge { font-size:10.5px; line-height:18px; padding:0 8px; border-radius:999px;
+    border:1px solid #303338; color:#9a9da2; background:#1b1d20; white-space:nowrap; }
+  .cfg-badge.ok { color:#8fd0aa; border-color:#3d7f5c; background:#1d2a22; }
+  .cfg-badge.bad { color:#e08a8a; border-color:#5a3434; background:#241717; }
+  .cfg-badge.warn { color:#e6c07b; border-color:#5a3a24; background:#221a12; }
+  .cfg-row { display:flex; align-items:center; gap:10px; margin-top:10px; }
+  .cfg-row label { width:96px; flex:0 0 auto; font-size:12px; color:#9a9da2; text-align:right; }
+  .cfg-row input { flex:1; min-width:0; height:32px; background:#17181a; border:1px solid #2a2c30;
+    border-radius:7px; color:#e6e8ea; padding:0 10px; outline:none;
+    font:12.5px "Consolas","Cascadia Mono","Microsoft YaHei UI",monospace; }
+  .cfg-row input:focus { border-color:#3f444a; }
+  .cfg-row input::placeholder { color:#4f5257; }
+  .cfg-hint { margin:6px 0 0; font-size:11px; color:#6f7276; line-height:1.65; }
+  .cfg-row + .cfg-hint { margin-left:106px; }
+  .cfg-kv { display:flex; gap:10px; font-size:12px; margin-top:8px; }
+  .cfg-kv .k { width:96px; flex:0 0 auto; color:#9a9da2; text-align:right; }
+  .cfg-kv .v { flex:1; min-width:0; color:#c8c9cc; word-break:break-all; line-height:1.6; }
+  .cfg-kv .v a { color:#8fd3ae; text-decoration:none; }
+  .cfg-kv .v a:hover { text-decoration:underline; }
+  .cfg-actions { display:flex; align-items:center; gap:8px; margin-top:12px; }
+  .cfg-actions .sp { flex:1; }
+  .cfg-actions button { height:30px; padding:0 14px; border-radius:7px; font-size:12px; }
+  .cfg-actions button.primary { background:#2f6b4a; border-color:#3f8a60; color:#e8f5ee; }
+  .cfg-actions button.primary:hover:not(:disabled) { background:#377d56; }
+  .cfg-msg { font-size:11.5px; color:#6f7276; }
+  .cfg-msg.ok { color:#8fd0aa; }
+  .cfg-msg.err { color:#c98a8a; }
+  .cfg-err { font-size:11.5px; color:#c98a8a; }
+  .cfg-switch { position:relative; width:38px; height:22px; flex:0 0 auto; padding:0;
+    border-radius:999px; border:1px solid #303338; background:#1b1d20; cursor:pointer;
+    transition:background .15s, border-color .15s; }
+  .cfg-switch::after { content:''; position:absolute; top:2px; left:2px; width:16px; height:16px;
+    border-radius:50%; background:#8b8d91; transition:transform .15s, background .15s; }
+  .cfg-switch.on { background:#2f6b4a; border-color:#3f8a60; }
+  .cfg-switch.on::after { transform:translateX(16px); background:#e8f5ee; }
+  .cfg-switch:disabled { opacity:.45; cursor:default; }
+  .cfg-foot { font-size:11px; color:#5b5e63; line-height:1.7; padding:0 2px; }
+
   /* 窄窗：双列转上下 */
   @media (max-width: 520px) {
     .fork-cols { flex-direction:column; }
@@ -584,6 +649,7 @@
     <span><span class="dot" id="dot-workbuddy"></span>小陈</span>
     <button class="model-btn" id="model-workbuddy" data-target="workbuddy" title="切换小陈模型">模型 ▾</button>
     <span class="sep"></span>
+    <button id="config-btn" title="配置内置模型与反代网关">配置</button>
     <button id="update-btn" title="检查是否有新版本">检查更新</button>
     <button id="sponsor-btn" title="赞助名单与支持方式">赞助</button>
     <button id="help-btn" title="使用说明与反馈入口">帮助</button>
@@ -760,18 +826,25 @@ let modelLoadingTarget = null;
 function paintModels(s) {
   if (s && s.models) {
     for (const k of ['doubao', 'workbuddy']) {
-      if (s.models[k]) MODELS[k] = s.models[k];
+      if (Object.prototype.hasOwnProperty.call(s.models, k)) {
+        MODELS[k] = s.models[k] || '';
+      }
     }
   }
   for (const k of ['doubao', 'workbuddy']) {
     if (MODEL_BUSY[k]) continue;
     const b = document.getElementById('model-' + k);
     if (!b) continue;
+    // 走桌面端（豆包 / WorkBuddy）时模型由桌面端自己管，不显示选择按钮
     const label = MODELS[k] || '模型';
     b.textContent = label + ' ▾';
     b.title = MODELS[k] ? ('切换' + NAMES[k] + '模型：' + MODELS[k])
                         : ('切换' + NAMES[k] + '模型');
   }
+}
+
+function closeModelPopIfTarget(target) {
+  if (modelPop && modelPop.dataset.target === target) closeModelPop();
 }
 
 function closeModelPop() {
@@ -823,42 +896,73 @@ function openModelPop(target, chip, force) {
     head.className = 'mh';
     head.textContent = NAMES[target] + ' · 选择模型';
     pop.appendChild(head);
+    let showFree = false;
+    const wbDriver = (STATE_SNAP && STATE_SNAP.lane_drivers
+                      && STATE_SNAP.lane_drivers.workbuddy) || laneDriverNow('workbuddy');
+    const isGatewayLane = (target !== 'workbuddy') || !wbDriver || wbDriver === 'openai';
+    if (target === 'workbuddy') {
+      // 免费车道开关只在走网关时才有意义；桌面端模型由桌面端自己管，不显示
+      try { showFree = isGatewayLane && localStorage.getItem('pb.showFreeModels') === '1'; } catch (e) {}
+      if (isGatewayLane) {
+        const tog = document.createElement('label');
+        tog.className = 'mf-toggle';
+        tog.onclick = (e) => e.stopPropagation();
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = showFree;
+        cb.onchange = () => {
+          showFree = cb.checked;
+          try { localStorage.setItem('pb.showFreeModels', showFree ? '1' : '0'); } catch (e) {}
+          renderList();
+        };
+        tog.appendChild(cb);
+        tog.appendChild(document.createTextNode('显示免费版 / 免费车道'));
+        pop.appendChild(tog);
+      }
+    }
     const list = document.createElement('div');
     list.className = 'model-list';
     pop.appendChild(list);
-    const items = r.items || [];
-    if (!items.length) {
-      const d = document.createElement('div');
-      d.className = 'merr';
-      d.textContent = '没有读到模型选项';
-      list.appendChild(d);
-    }
-    items.forEach(name => {
-      const it = document.createElement('div');
-      it.className = 'mi' + (name === MODELS[target] ? ' cur' : '');
-      it.textContent = name;
-      it.title = name;
-      it.onclick = async (ev) => {
-        ev.stopPropagation();
-        closeModelPop();
-        if (name === MODELS[target]) return;
-        MODEL_BUSY[target] = true;
-        chip.classList.add('loading');
-        chip.textContent = '切换中…';
-        const res = await api('/api/model', {target, name});
-        MODEL_BUSY[target] = false;
-        chip.classList.remove('loading');
-        if (!res || res.ok === false || res.error) {
+    const allItems = r.items || [];
+    const isFreeModel = (name) => /free|免费/i.test(String(name || ''));
+    function renderList() {
+      list.innerHTML = '';
+      const shown = allItems.filter(name => showFree || !isFreeModel(name) || name === MODELS[target]);
+      if (!shown.length) {
+        const d = document.createElement('div');
+        d.className = 'merr';
+        d.textContent = '没有读到模型选项';
+        list.appendChild(d);
+        return;
+      }
+      shown.forEach(name => {
+        const it = document.createElement('div');
+        it.className = 'mi' + (name === MODELS[target] ? ' cur' : '');
+        it.textContent = name;
+        it.title = name;
+        it.onclick = async (ev) => {
+          ev.stopPropagation();
+          closeModelPop();
+          if (name === MODELS[target]) return;
+          MODEL_BUSY[target] = true;
+          chip.classList.add('loading');
+          chip.textContent = '切换中…';
+          const res = await api('/api/model', {target, name});
+          MODEL_BUSY[target] = false;
+          chip.classList.remove('loading');
+          if (!res || res.ok === false || res.error) {
+            paintModels();
+            addSys('切换模型失败：' + ((res && res.error) || '未知'), true);
+            return;
+          }
+          MODELS[target] = res.current || name;
           paintModels();
-          addSys('切换模型失败：' + ((res && res.error) || '未知'), true);
-          return;
-        }
-        MODELS[target] = res.current || name;
-        paintModels();
-        addSys(NAMES[target] + ' 模型已切到：' + MODELS[target]);
-      };
-      list.appendChild(it);
-    });
+          addSys(NAMES[target] + ' 模型已切到：' + MODELS[target]);
+        };
+        list.appendChild(it);
+      });
+    }
+    renderList();
     const rf = document.createElement('div');
     rf.className = 'mi refresh';
     rf.textContent = '重新读取选项';
@@ -1967,6 +2071,11 @@ function onFailButton(button, runId, turnId, hint) {
       addSys(r.status || '正在压缩前文…');
       return;
     }
+    if (r.action === 'switch_desktop') {
+      addSys(r.status || '已切到 WorkBuddy 桌面端');
+      clearFailHint();
+      return;
+    }
     if (r.action === 'resend') {
       addSys(r.status || '正在重新发送本轮…');
       return;
@@ -2314,6 +2423,7 @@ function renderPending(agent, sinceTs, progress) {
 let sessionsLoading = false;
 let syncQueued = false;     // 检测在跑时又收到一次请求：跑完立刻补一轮，别丢
 let STATE_SNAP = null;      // 最近一次 /api/state，用于刷新时比对绑定
+let LAST_DRIVER_SIG = '';   // 两侧 driver 指纹：切换通道后关掉旧模型弹层
 
 /* 当前 run 在这一侧绑定的 session_id；没有 run 就退回 STATE.bound 的 id */
 function expectedSessionFor(target) {
@@ -3479,6 +3589,333 @@ function openUpdate() {
   runUpdateCheck(body);
 }
 
+/* ---------- 配置弹窗：内置模型（OpenAI 兼容）+ 内置反代网关 ---------- */
+let cfgMask = null;
+let cfgBuiltin = null;
+let cfgModels = [];
+let cfgGw = null;
+let cfgBusy = false;
+
+function closeConfig() {
+  if (!cfgMask) return;
+  cfgMask.remove();
+  cfgMask = null;
+  document.removeEventListener('keydown', cfgEsc);
+}
+function cfgEsc(e) { if (e.key === 'Escape') closeConfig(); }
+
+function cfgSet(id, text) {
+  const d = document.getElementById(id);
+  if (d) d.textContent = text;
+}
+
+function cfgRow(labelText, inputId, placeholder, type) {
+  const row = el('div', 'cfg-row');
+  const lab = el('label', '', labelText);
+  lab.htmlFor = inputId;
+  const inp = document.createElement('input');
+  inp.id = inputId;
+  inp.type = type || 'text';
+  inp.placeholder = placeholder || '';
+  inp.spellcheck = false;
+  inp.autocomplete = 'off';
+  row.appendChild(lab);
+  row.appendChild(inp);
+  return row;
+}
+
+function cfgKv(k, vId) {
+  const row = el('div', 'cfg-kv');
+  row.appendChild(el('span', 'k', k));
+  const v = el('span', 'v');
+  v.id = vId;
+  row.appendChild(v);
+  return row;
+}
+
+/* 网关状态：poll() 每次拿到 /api/state 都会调这里，弹窗开着时实时刷新 */
+function paintCfgGateway(gw) {
+  if (gw) cfgGw = gw;
+  const badge = document.getElementById('cfg-gw-badge');
+  const sw = document.getElementById('cfg-gw-switch');
+  if (!badge || !sw) return;
+  const g = cfgGw || {};
+  let text = '未启用', cls = '';
+  if (g.running) {
+    text = g.kind === 'external' ? '运行中 · 外部实例' : '运行中';
+    cls = 'ok';
+  } else if (g.enabled && g.error) {
+    text = '启动失败'; cls = 'bad';
+  } else if (g.enabled) {
+    text = '已启用 · 未就绪'; cls = 'warn';
+  }
+  badge.textContent = text;
+  badge.className = 'cfg-badge ' + cls;
+  sw.classList.toggle('on', !!(g.enabled || g.running));
+  sw.setAttribute('aria-checked', g.enabled ? 'true' : 'false');
+  sw.title = g.enabled ? '点击关闭内置反代网关' : '点击启用内置反代网关';
+  sw.disabled = cfgBusy;
+  cfgSet('cfg-gw-state', g.running
+    ? (g.kind === 'external' ? '运行中（复用已在运行的外部网关）' : '运行中（随 Patchbay 启停）')
+    : (g.enabled ? (g.error || '已启用，正在等待就绪…') : '未启用（不占端口、不访问网络）'));
+  cfgSet('cfg-gw-url', g.url || (g.port ? 'http://127.0.0.1:' + g.port + '/v1' : '—'));
+  cfgSet('cfg-gw-acc', g.running
+    ? (g.accounts ? '已载入 ' + g.accounts + ' 个（就绪 ' + (g.accounts_ready || 0) + '）'
+                  : '空（在网关面板里登录后导入）')
+    : '—');
+  const link = document.getElementById('cfg-gw-panel');
+  if (link) {
+    const href = g.panel_url || (g.port ? 'http://127.0.0.1:' + g.port + '/' : '');
+    link.hidden = !(g.running && href);
+    if (href) link.href = href;
+  }
+  cfgSet('cfg-gw-err', g.error ? ('错误：' + g.error) : '');
+}
+
+function fillCfgForm(b, models) {
+  const bd = b || {};
+  cfgModels = models || [];
+  const setVal = (id, v) => { const d = document.getElementById(id); if (d) d.value = v == null ? '' : v; };
+  setVal('cfg-base-url', bd.base_url);
+  setVal('cfg-key-env', bd.api_key_env || 'PATCHBAY_LLM_KEY');
+  setVal('cfg-model', bd.model);
+  setVal('cfg-timeout', bd.timeout || 900);
+  const dl = document.getElementById('cfg-model-list');
+  if (dl) {
+    dl.innerHTML = '';
+    cfgModels.forEach(m => {
+      const o = document.createElement('option');
+      o.value = m;
+      dl.appendChild(o);
+    });
+  }
+  paintCfgHints(bd, cfgModels);
+}
+
+/* 只刷新提示/徽标与模型候选项，不动用户正在编辑的输入框 */
+function paintCfgHints(bd, models) {
+  const b = bd || cfgBuiltin || {};
+  cfgModels = models || cfgModels;
+  const badge = document.getElementById('cfg-bi-badge');
+  if (badge) {
+    badge.textContent = b.configured ? '已配置' : '未配置';
+    badge.className = 'cfg-badge ' + (b.configured ? 'ok' : '');
+  }
+  const envName = b.api_key_env || 'PATCHBAY_LLM_KEY';
+  cfgSet('cfg-key-hint', '只存变量名，不存密钥本身。环境变量 ' + envName
+    + (b.key_set ? ' 已设置（不显示内容）。' : ' 尚未设置，调用会报 auth 失败。'));
+  const listEl = document.getElementById('cfg-model-list');
+  if (listEl && (models || []).length) {
+    cfgModels = models;
+    listEl.innerHTML = '';
+    cfgModels.forEach(m => {
+      const o = document.createElement('option');
+      o.value = m;
+      listEl.appendChild(o);
+    });
+  }
+  if (cfgModels.length) {
+    cfgSet('cfg-up-hint', '上游可用模型 ' + cfgModels.length + ' 个：'
+      + cfgModels.slice(0, 4).join('、') + (cfgModels.length > 4 ? '…' : ''));
+  } else if (b.configured) {
+    cfgSet('cfg-up-hint', '上游暂未探测到可用模型（网关未启动或连接失败），不影响保存。');
+  } else {
+    cfgSet('cfg-up-hint', '上游地址留空且内置反代网关启用时，自动使用内置网关地址。');
+  }
+}
+
+async function refreshCfg(fill) {
+  let r = null;
+  try { r = await api('/api/builtin/config'); } catch (e) { r = {ok: false, error: String(e)}; }
+  if (!cfgMask) return;
+  if (!r || r.ok === false) {
+    const msg = document.getElementById('cfg-bi-msg');
+    if (msg) {
+      msg.className = 'cfg-msg err';
+      msg.textContent = '读取配置失败：' + ((r && r.error) || '后端未提供 /api/builtin/config');
+    }
+    return;
+  }
+  cfgBuiltin = r.builtin || cfgBuiltin;
+  const models = (r.upstream && r.upstream.models) || [];
+  if (fill) fillCfgForm(cfgBuiltin, models);
+  else paintCfgHints(cfgBuiltin, models);
+}
+
+async function saveCfgBuiltin() {
+  if (cfgBusy) return;
+  const msg = document.getElementById('cfg-bi-msg');
+  const btn = document.getElementById('cfg-bi-save');
+  const payload = {
+    base_url: document.getElementById('cfg-base-url').value.trim(),
+    api_key_env: document.getElementById('cfg-key-env').value.trim(),
+    model: document.getElementById('cfg-model').value.trim(),
+    timeout: document.getElementById('cfg-timeout').value.trim(),
+  };
+  cfgBusy = true;
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  msg.className = 'cfg-msg';
+  msg.textContent = '';
+  try {
+    const r = await api('/api/builtin/config', payload);
+    if (!r || r.ok === false) throw new Error((r && r.error) || '保存失败');
+    cfgBuiltin = r.builtin || cfgBuiltin;
+    fillCfgForm(cfgBuiltin, (r.upstream && r.upstream.models) || []);
+    msg.className = 'cfg-msg ok';
+    msg.textContent = '已保存，新建会话生效';
+    setTimeout(() => { if (cfgMask) refreshCfg(false); }, 1500);
+  } catch (e) {
+    msg.className = 'cfg-msg err';
+    msg.textContent = String((e && e.message) || e);
+  } finally {
+    cfgBusy = false;
+    btn.disabled = false;
+    btn.textContent = '保存';
+  }
+}
+
+async function toggleCfgGateway() {
+  if (cfgBusy) return;
+  const g = cfgGw || {};
+  const want = !(g.enabled || g.running);
+  const msg = document.getElementById('cfg-gw-msg');
+  cfgBusy = true;
+  paintCfgGateway(cfgGw);
+  msg.className = 'cfg-msg';
+  msg.textContent = want ? '正在启动内置网关…' : '正在停止…';
+  try {
+    const r = await api('/api/gateway/toggle', {enabled: want});
+    if (!r || r.ok === false) throw new Error((r && r.error) || '切换失败');
+    cfgGw = r.gateway || cfgGw;
+    msg.className = 'cfg-msg ok';
+    const sw = r.switched || {};
+    msg.textContent = want
+      ? (sw.changed ? '内置网关已启动，小陈已切回网关连接' : '内置网关已启动')
+      : '内置网关已关闭';
+  } catch (e) {
+    msg.className = 'cfg-msg err';
+    msg.textContent = String((e && e.message) || e);
+  } finally {
+    cfgBusy = false;
+    paintCfgGateway(cfgGw);
+    setTimeout(() => { if (cfgMask) refreshCfg(false); }, 800);
+  }
+}
+
+function openConfig() {
+  if (cfgMask) return;
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel cfg-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '配置'));
+  head.appendChild(el('span', 'sub', '内置模型 · 反代网关'));
+  const x = el('button', '', '关闭');
+  x.onclick = closeConfig;
+  head.appendChild(x);
+
+  const body = el('div', 'cfg-body');
+
+  // 1) 内置模型
+  const sec1 = el('div', 'cfg-sec');
+  const h1 = el('div', 'cfg-sec-head');
+  h1.appendChild(el('span', 't', '内置模型（OpenAI 兼容）'));
+  const biBadge = el('span', 'cfg-badge', '未配置');
+  biBadge.id = 'cfg-bi-badge';
+  h1.appendChild(biBadge);
+  sec1.appendChild(h1);
+  sec1.appendChild(cfgRow('上游地址', 'cfg-base-url', 'http://127.0.0.1:8788/v1'));
+  const upHint = el('div', 'cfg-hint', '上游地址留空且内置反代网关启用时，自动使用内置网关地址。');
+  upHint.id = 'cfg-up-hint';
+  sec1.appendChild(upHint);
+  sec1.appendChild(cfgRow('密钥环境变量', 'cfg-key-env', 'PATCHBAY_LLM_KEY'));
+  const keyHint = el('div', 'cfg-hint', '只存变量名，不存密钥本身。');
+  keyHint.id = 'cfg-key-hint';
+  sec1.appendChild(keyHint);
+  const rowModel = cfgRow('模型', 'cfg-model', '模型 id（原样透传）');
+  const dl = document.createElement('datalist');
+  dl.id = 'cfg-model-list';
+  rowModel.appendChild(dl);
+  sec1.appendChild(rowModel);
+  sec1.appendChild(cfgRow('超时（秒）', 'cfg-timeout', '900', 'number'));
+  const act1 = el('div', 'cfg-actions');
+  const biMsg = el('span', 'cfg-msg', '');
+  biMsg.id = 'cfg-bi-msg';
+  act1.appendChild(biMsg);
+  act1.appendChild(el('span', 'sp'));
+  const saveBtn = el('button', 'primary', '保存');
+  saveBtn.id = 'cfg-bi-save';
+  saveBtn.onclick = saveCfgBuiltin;
+  act1.appendChild(saveBtn);
+  sec1.appendChild(act1);
+
+  // 2) 内置反代网关
+  const sec2 = el('div', 'cfg-sec');
+  const h2 = el('div', 'cfg-sec-head');
+  h2.appendChild(el('span', 't', '内置反代网关'));
+  const gwBadge = el('span', 'cfg-badge', '未启用');
+  gwBadge.id = 'cfg-gw-badge';
+  h2.appendChild(gwBadge);
+  h2.appendChild(el('span', 'sp'));
+  const sw = el('button', 'cfg-switch', '');
+  sw.id = 'cfg-gw-switch';
+  sw.setAttribute('role', 'switch');
+  sw.setAttribute('aria-label', '启用内置反代网关');
+  sw.onclick = toggleCfgGateway;
+  h2.appendChild(sw);
+  sec2.appendChild(h2);
+  sec2.appendChild(cfgKv('运行状态', 'cfg-gw-state'));
+  sec2.appendChild(cfgKv('上游地址', 'cfg-gw-url'));
+  sec2.appendChild(cfgKv('账号池', 'cfg-gw-acc'));
+  const rowPanel = el('div', 'cfg-kv');
+  rowPanel.appendChild(el('span', 'k', '管理面板'));
+  const vPanel = el('span', 'v');
+  const link = document.createElement('a');
+  link.id = 'cfg-gw-panel';
+  link.href = '#';
+  link.target = '_blank';
+  link.rel = 'noreferrer noopener';
+  link.textContent = '打开网关面板 ↗';
+  link.hidden = true;
+  vPanel.appendChild(link);
+  rowPanel.appendChild(vPanel);
+  sec2.appendChild(rowPanel);
+  const act2 = el('div', 'cfg-actions');
+  const gwMsg = el('span', 'cfg-msg', '');
+  gwMsg.id = 'cfg-gw-msg';
+  act2.appendChild(gwMsg);
+  act2.appendChild(el('span', 'sp'));
+  const gwErr = el('span', 'cfg-err', '');
+  gwErr.id = 'cfg-gw-err';
+  act2.appendChild(gwErr);
+  sec2.appendChild(act2);
+  sec2.appendChild(el('div', 'cfg-hint',
+    '默认关闭；开启后随 Patchbay 启停，只监听 127.0.0.1。账号登录、签到与模型在网关面板里操作'
+    + '（面板默认密码 admin，请自行修改）；第三方订阅接口有失效风险，请按服务条款使用。'));
+
+  body.appendChild(sec1);
+  body.appendChild(sec2);
+  body.appendChild(el('div', 'cfg-foot',
+    '内置模型配置写入 patchbay.local.json 的 builtin 对象，修改后新开的会话生效；已有会话的 driver 与上下文不受影响。'));
+
+  panel.appendChild(head);
+  panel.appendChild(body);
+  mask.appendChild(panel);
+  mask.addEventListener('mousedown', e => { if (e.target === mask) closeConfig(); });
+  document.body.appendChild(mask);
+  cfgMask = mask;
+  document.addEventListener('keydown', cfgEsc);
+
+  // 先用 /api/state 里最新快照画出网关，再拉一次配置详情
+  paintCfgGateway((STATE_SNAP && STATE_SNAP.gateway) || null);
+  paintCfgHints(null, []);
+  refreshCfg(true);
+  api('/api/gateway').then(g => {
+    if (cfgMask && g && g.ok !== false) paintCfgGateway(g);
+  }).catch(() => {});
+}
+
+document.getElementById('config-btn').onclick = openConfig;
 document.getElementById('update-btn').onclick = openUpdate;
 
 /* ---------- 主循环 ---------- */
@@ -3503,11 +3940,93 @@ async function refreshCurrentDirect() {
     await openRun(CUR_RUN, false, true);
   } catch (e) { /* 读不到就等下一次 */ }
 }
+let idleMask = null;
+function closeIdlePrompt() {
+  if (idleMask) { idleMask.remove(); idleMask = null; }
+}
+function maybePromptIdle(s) {
+  const info = s && s.right_idle;
+  if (!info || !info.idle) { closeIdlePrompt(); return; }
+  if (idleMask) return;
+  if (cfgMask || pickMask) return;   // 等用户回到主界面再弹
+  const fb = document.getElementById('failbar');
+  if (fb && fb.classList.contains('open')) return;  // 失败提示条已有切桌面按钮时不重复弹
+  const mask = el('div', 'mask');
+  const panel = el('div', 'mem-panel idle-panel');
+  const head = el('div', 'mem-head');
+  head.appendChild(el('span', 't', '小陈目前空载'));
+  head.appendChild(el('span', 'sub', '请选择让小陈就位的方式'));
+  panel.appendChild(head);
+  const body = el('div', 'idle-body');
+  body.innerHTML = '内置网关已关闭，也没有配置第三方模型，<b>小陈现在没有可用的模型通道</b>。'
+    + '可以选择拉起本地 WorkBuddy 桌面端，或者重新开启内置网关。';
+  panel.appendChild(body);
+  const msg = el('div', 'idle-msg');
+  panel.appendChild(msg);
+  const foot = el('div', 'idle-actions');
+  const sp = el('span', 'sp');
+  foot.appendChild(sp);
+  const bDesktop = el('button', 'primary', '拉起 WorkBuddy 桌面端');
+  const bGateway = el('button', '', '开启网关');
+  foot.appendChild(bDesktop);
+  foot.appendChild(bGateway);
+  panel.appendChild(foot);
+  mask.appendChild(panel);
+  document.body.appendChild(mask);
+  idleMask = mask;
+
+  const setBusy = (busy) => {
+    bDesktop.disabled = busy;
+    bGateway.disabled = busy;
+  };
+  bDesktop.onclick = async () => {
+    setBusy(true);
+    msg.className = 'idle-msg';
+    msg.textContent = '正在拉起 WorkBuddy 桌面端并接入小陈…';
+    try {
+      const rid = (STATE_SNAP && STATE_SNAP.run_id) || CUR_RUN || '';
+      const r = await api('/api/workbuddy/desktop', {run_id: rid});
+      if (!r || r.ok === false) throw new Error((r && r.error) || '拉起失败');
+      msg.className = 'idle-msg ok';
+      msg.textContent = r.status || '已切到 WorkBuddy 桌面端';
+      addSys(r.status || '已切到 WorkBuddy 桌面端，小陈已就位');
+      setTimeout(closeIdlePrompt, 400);
+    } catch (e) {
+      msg.textContent = String((e && e.message) || e);
+      setBusy(false);
+    }
+  };
+  bGateway.onclick = async () => {
+    setBusy(true);
+    msg.className = 'idle-msg';
+    msg.textContent = '正在开启内置网关…';
+    try {
+      const r = await api('/api/gateway/toggle', {enabled: true});
+      if (!r || r.ok === false) throw new Error((r && r.error) || '开启失败');
+      if (STATE_SNAP) STATE_SNAP.gateway = r.gateway || STATE_SNAP.gateway;
+      cfgGw = r.gateway || cfgGw;
+      msg.className = 'idle-msg ok';
+      msg.textContent = '内置网关已开启，小陈已就位';
+      addSys('内置网关已开启，小陈已就位');
+      setTimeout(closeIdlePrompt, 400);
+    } catch (e) {
+      msg.textContent = String((e && e.message) || e);
+      setBusy(false);
+    }
+  };
+}
+
 async function poll() {
   let delay = 700;
   try {
     const s = await api('/api/state');
     STATE_SNAP = s;
+    maybePromptIdle(s);
+    try {
+      const dsig = ['doubao', 'workbuddy'].map(k => laneDriverNow(k)).join('|');
+      if (LAST_DRIVER_SIG && dsig !== LAST_DRIVER_SIG) closeModelPop();
+      LAST_DRIVER_SIG = dsig;
+    } catch (e) {}
     if (NEW_PENDING && !s.run_id) NEW_PENDING = false;
     if (s.busy || (s.pending || 0) > 0) delay = 300;
     if (CUR_RUN_LANE) {
@@ -3518,14 +4037,10 @@ async function poll() {
       document.getElementById('runid').textContent = s.run_id ? 'run ' + s.run_id : '';
     }
     document.getElementById('golive').hidden = FOLLOW_LIVE || !s.run_id;
-    const upModels = (s.upstream && Array.isArray(s.upstream.models))
-      ? s.upstream.models : [];
+    const ch = (s && s.channels) || {};
     document.getElementById('chinfo').textContent =
-      (s.doubao_channel ? NAMES.doubao + '通道：' + s.doubao_channel : '')
-      + (upModels.length
-         ? (s.doubao_channel ? ' · ' : '') + '上游可用：'
-           + upModels.slice(0, 4).join('、') + (upModels.length > 4 ? '…' : '')
-         : '');
+      '小林通道：' + (ch.doubao || '未就绪')
+      + ' · 小陈通道：' + (ch.workbuddy || '未就绪');
     for (const k of ['doubao', 'workbuddy']) {
       const dot = document.getElementById('dot-' + k);
       if (laneDriverNow(k) === 'openai') {
@@ -3539,6 +4054,7 @@ async function poll() {
                     : '未检测，点「刷新」可检查';
     }
     paintModels(s);
+    if (cfgMask && s.gateway) paintCfgGateway(s.gateway);
     updateForkUI(s);
     const queued = (s.pending || 0) > 0;
     document.getElementById('next').disabled = READ_ONLY || queued;
